@@ -28,20 +28,29 @@ final class EpisodeLauncher: ObservableObject {
         guard !busy(media) else { return }
         // An episode of a previous Mac: this Mac's episode of that number is another one.
         if media.isOtherMac(local) { playing = local; return }
-        guard media.app.macConnection != nil, !media.app.macOffline else { playing = local; return }
+        // Reviews begun for it and left (Cancel) are asked for again whatever the last quick
+        // check said: it said "unavailable" while the Mac answered the reviews, and the episode
+        // played without them. On the local network only the gate's own request decides.
+        let unfinished = media.gateUnfinished(local.id) && media.app.onLocalNetwork
+        guard media.app.macConnection != nil, unfinished || !media.app.macOffline else {
+            AppLog.write("gate", "skipped: Mac offline (episode \(local.id))")
+            playing = local; return
+        }
         checking = local.id
         Task {
             defer { checking = nil }
             // A quick check first: away from the Mac the episode plays at once.
-            guard await media.app.reachMac() else {
-                AppLog.write("gate", "skipped: Mac unavailable")
+            let reached = await media.app.reachMac()
+            guard reached || unfinished else {
+                AppLog.write("gate", "skipped: Mac unavailable (episode \(local.id))")
                 playing = local; return
             }
             do {
-                let status = try await media.gateBegin(local.id)
+                let status = try await media.gateBegin(local.id, within: reached ? nil : 6)
+                AppLog.write("gate", "episode \(local.id): \(status.completed)/\(status.required) blocking=\(status.blocking) granted=\(status.granted)")
                 if status.blocking && !status.granted { gating = local } else { playing = local }
             } catch {
-                AppLog.write("gate", "skipped: \(error.localizedDescription)")
+                AppLog.write("gate", "skipped: \(error.localizedDescription) (episode \(local.id), quick check \(reached))")
                 playing = local
             }
         }
@@ -54,11 +63,17 @@ final class EpisodeLauncher: ObservableObject {
         checking = item.id
         Task {
             var blocked = false
-            do {
-                let status = try await media.gateBegin(item.id)
-                blocked = status.blocking && !status.granted
-            } catch {
-                AppLog.write("gate", "skipped: \(error.localizedDescription)")
+            // One more try after a moment (a request lost while the network settled skipped
+            // the reviews).
+            for attempt in 0..<2 {
+                do {
+                    let status = try await media.gateBegin(item.id)
+                    blocked = status.blocking && !status.granted
+                    break
+                } catch {
+                    AppLog.write("gate", "begin failed: \(error.localizedDescription) (episode \(item.id), try \(attempt + 1))")
+                    if attempt == 0 { try? await Task.sleep(nanoseconds: 1_000_000_000) }
+                }
             }
             checking = nil
             guard !blocked else {
@@ -191,7 +206,12 @@ struct WatchScreen: View {
             }
         }
         .fullScreenCover(item: $launcher.gating, onDismiss: { launcher.gateClosed(media: media) }) { item in
-            ReviewGateScreen(media: media, episode: item) { launcher.granted = item; launcher.gating = nil }
+            ReviewGateScreen(media: media, episode: item) {
+                // Only the episode whose reviews are open (a grant of a closed screen's last
+                // grade arriving later played that episode, or closed another one's reviews).
+                guard launcher.gating?.id == item.id else { return }
+                launcher.granted = item; launcher.gating = nil
+            }
         }
         // The end of an anime watched here: the score wheel, then the next entry (FinaleSheet).
         .animeFinale(media.finales)
@@ -540,7 +560,7 @@ struct EpisodeAction: View {
                 // Cancel on the left, with the episode's other actions.
                 HStack {
                     Button("Cancel") { media.cancelDownload(item.id) }.buttonStyle(.borderless).font(.caption)
-                    Text("Ep \(item.number): " + job.phase).font(.caption)
+                    Text("Ep \(item.number): " + MacCardText.job(phase: job.phase, fraction: job.fraction)).font(.caption)
                     Spacer()
                     // The copy is coming: Play starts now from the part here, the rest from the Mac.
                     if media.downloadingCopies[item.id] != nil {
@@ -565,7 +585,7 @@ struct EpisodeAction: View {
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Button("Cancel") { media.cancelStream(item.id) }.buttonStyle(.borderless).font(.caption)
-                    Text("Ep \(item.number): " + job.phase).font(.caption)
+                    Text("Ep \(item.number): " + MacCardText.job(phase: job.phase, fraction: job.fraction)).font(.caption)
                     Spacer()
                 }
                 ProgressView(value: job.fraction)
@@ -884,6 +904,9 @@ struct SubtitleLine {
     let onTap: (Int) -> Void
     let onSelect: () -> Void
     let onDeselect: () -> Void
+    /// Upright: where the line begins (window coordinates, under the picture); nil: it ends
+    /// above the Skip button and the controls.
+    var top: CGFloat? = nil
 }
 
 /// The video's taps, pinch and pan as UIKit recognizers on a clear view over the picture (under
@@ -1040,6 +1063,7 @@ final class PlayerTouchView: UIView {
     private let box = UIView()
     private var base = CGRect.zero
     private var bottomGap: CGFloat = 8
+    private var top: CGFloat?
     private var traced: TimeInterval = -1
 
     override init(frame: CGRect) {
@@ -1069,6 +1093,7 @@ final class PlayerTouchView: UIView {
             line.onSelect = subtitle.onSelect
             line.onDeselect = subtitle.onDeselect
             bottomGap = subtitle.bottomGap
+            top = subtitle.top
             box.isHidden = !subtitle.boxed
         } else {
             // No line (a gap between lines): nothing of it stays selected.
@@ -1088,7 +1113,8 @@ final class PlayerTouchView: UIView {
         let outer = area.insetBy(dx: 24, dy: 0)
         let width = max(1, outer.width - 28)
         let height = line.height(for: width)
-        let frame = CGRect(x: outer.minX + 14, y: bottom - height, width: width, height: height)
+        let y = top.map { fromWindow(CGPoint(x: 0, y: $0)).y } ?? bottom - height
+        let frame = CGRect(x: outer.minX + 14, y: y, width: width, height: height)
         if line.frame != frame { line.frame = frame }
         box.frame = CGRect(x: outer.minX, y: frame.minY, width: outer.width, height: height)
     }
@@ -1250,6 +1276,12 @@ final class VideoController: ObservableObject {
     private var diagnostics: [NSObjectProtocol] = []
     private var itemLog: [NSKeyValueObservation] = []
     private var playerLog: NSKeyValueObservation?
+    /// Now Playing (lock screen, Control Center) and the headphones while the episode is open.
+    private var nowPlayingTitle = ""
+    private var nowPlayingSubtitle = ""
+    private var remoteTargets: [(command: MPRemoteCommand, token: Any)] = []
+    private var lastNowPlaying = 0.0
+    private var shownPaused: Bool?
 
     convenience init(url: URL, startMs: Int64) { self.init(item: AVPlayerItem(url: url), stream: nil, startMs: startMs) }
     convenience init(stream: MacVideoStream, startMs: Int64) { self.init(item: nil, stream: stream, startMs: startMs) }
@@ -1258,6 +1290,10 @@ final class VideoController: ObservableObject {
         player = AVPlayer()
         opened = OpenedPlace(position: Double(startMs), tolerance: 5000)
         startSeconds = Double(startMs) / 1000
+        // iOS 27 pauses a video (YouTube's and Apple TV's too) when Control Center or the
+        // Notification Center opens over it: it plays on there, and with the app in the
+        // background (sound; pause from the lock screen or the headphones).
+        player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
         // Off the main thread: the media server's answer can take long (PlayerAudioSession).
         PlayerAudioSession.activate()
         if let stream { attach(stream) }
@@ -1276,6 +1312,7 @@ final class VideoController: ObservableObject {
                 self.track(time.seconds)
                 if let item = self.player.currentItem, item.duration.isNumeric { self.durationMs = Int64(item.duration.seconds * 1000) }
                 self.updateBuffered()
+                self.refreshNowPlaying()
                 // Stopped by itself at the end (a stream whose end notice did not come).
                 if self.streamProblem == nil, !self.waitingForMac,
                    PlaybackEnd.reached(positionMs: self.timeMs, durationMs: self.durationMs, playing: self.playing, wasPlaying: self.wasPlaying) {
@@ -1325,6 +1362,82 @@ final class VideoController: ObservableObject {
         let target = max(0, durationMs > 0 ? min(durationMs, ms) : ms)
         timeMs = target
         player.seek(to: CMTime(value: target, timescale: 1000), toleranceBefore: .zero, toleranceAfter: .zero)
+        showNowPlaying()
+    }
+
+    // MARK: Now Playing and the headphones
+
+    /// The episode takes the lock screen / Control Center and the headphones' presses (the
+    /// audiobook is forgotten when an episode opens: a press on the AirPods started it).
+    func takeRemoteCommands(title: String, number: Int) {
+        guard !closed else { return }
+        nowPlayingTitle = title
+        nowPlayingSubtitle = VideoNowPlaying.subtitle(number: number)
+        releaseRemoteTargets()
+        let commands = MPRemoteCommandCenter.shared()
+        NowPlayingCommands.setEnabled(false)
+        let step = NSNumber(value: VideoNowPlaying.skipSeconds)
+        commands.skipForwardCommand.preferredIntervals = [step]
+        commands.skipBackwardCommand.preferredIntervals = [step]
+        let stepMs = VideoNowPlaying.skipSeconds * 1000
+        remote(commands.playCommand) { $0.player.play(); $0.playing = true }
+        remote(commands.pauseCommand) { $0.pause() }
+        remote(commands.togglePlayPauseCommand) { $0.toggle() }
+        remote(commands.skipForwardCommand) { $0.seek($0.timeMs + stepMs) }
+        remote(commands.skipBackwardCommand) { $0.seek($0.timeMs - stepMs) }
+        let scrub = commands.changePlaybackPositionCommand
+        scrub.isEnabled = true
+        remoteTargets.append((scrub, scrub.addTarget { [weak self] event in
+            guard let event = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            let seconds = event.positionTime
+            Task { @MainActor in
+                guard let self, !self.closed else { return }
+                self.seek(VideoNowPlaying.scrubTarget(seconds: seconds, durationMs: self.durationMs))
+            }
+            return .success
+        }))
+        showNowPlaying()
+    }
+
+    private func remote(_ command: MPRemoteCommand, _ action: @escaping @MainActor (VideoController) -> Void) {
+        command.isEnabled = true
+        let token = command.addTarget { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.closed else { return }
+                action(self)
+                self.showNowPlaying()
+            }
+            return .success
+        }
+        remoteTargets.append((command, token))
+    }
+
+    private func releaseRemoteTargets() {
+        for target in remoteTargets { target.command.removeTarget(target.token) }
+        remoteTargets = []
+    }
+
+    /// From the clock: again when it pauses or plays, and every 5 s (the system runs the time on).
+    private func refreshNowPlaying() {
+        let paused = player.timeControlStatus == .paused
+        if paused != shownPaused || ProcessInfo.processInfo.systemUptime - lastNowPlaying >= 5 { showNowPlaying() }
+    }
+
+    private func showNowPlaying() {
+        guard !closed, !remoteTargets.isEmpty else { return }
+        let paused = player.timeControlStatus == .paused
+        shownPaused = paused
+        lastNowPlaying = ProcessInfo.processInfo.systemUptime
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: nowPlayingTitle,
+            MPMediaItemPropertyArtist: nowPlayingSubtitle,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: Double(timeMs) / 1000,
+            MPNowPlayingInfoPropertyPlaybackRate: VideoNowPlaying.shownRate(paused: paused, rate: player.rate),
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
+            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.video.rawValue,
+        ]
+        if durationMs > 0 { info[MPMediaItemPropertyPlaybackDuration] = Double(durationMs) / 1000 }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
     /// The item played to its end (AVPlayerItem.didPlayToEndTimeNotification).
     private func watchEnd(_ item: AVPlayerItem?) {
@@ -1377,8 +1490,10 @@ final class VideoController: ObservableObject {
         itemStatus = nil
         stream?.close()
         player.replaceCurrentItem(with: nil)
+        releaseRemoteTargets()
         if releaseAudio {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            NowPlayingCommands.setEnabled(false)
             PlayerAudioSession.deactivate()
         }
         monitor?.stop(); monitor = nil
@@ -1594,7 +1709,7 @@ final class VideoController: ObservableObject {
 }
 
 /// The orientations the app allows now (PlayerOrientation), asked by the app delegate. On the
-/// iPhone the video player is landscape on its own, as in video apps; the iPad is unchanged.
+/// iPhone the video player follows the phone or the side its lock keeps; the iPad is unchanged.
 @MainActor
 enum PlayerOrientationGate {
     private(set) static var allowed: PlayerOrientation.Allowed = .app
@@ -1635,7 +1750,8 @@ enum PlayerOrientationGate {
     }
 
     /// The player opened, closed or its lock changed: the allowed orientations follow, and the
-    /// screen turns to them now (landscape for the player; back to the device's way after it).
+    /// screen turns to a locked side now (following the phone: no turn, the player opens the way
+    /// the phone is held).
     static func apply(playerOnScreen: Bool, lock: PlayerRotationLock) {
         allowed = PlayerOrientation.allowed(isPad: isPad, playerOnScreen: playerOnScreen, lock: lock)
         guard let scene else { return }
@@ -1660,7 +1776,7 @@ struct VideoPlayerScreen: View {
     let stream: StreamPlayback?
     @StateObject private var video: VideoController
     @State private var retrying = false
-    /// The player's own rotation lock (iPhone): one landscape side, or follow the device.
+    /// The player's own rotation lock (iPhone): the side shown when locked, or follow the phone.
     @State private var rotationLock: PlayerRotationLock = .followDevice
     @Environment(\.dismiss) private var dismiss
     @State private var track: SubtitleTrack?
@@ -1680,6 +1796,9 @@ struct VideoPlayerScreen: View {
     /// without the Mac's look): its own wheel and panel (not with the timing), kept on this device for all episodes.
     @AppStorage(SubtitleTextSize.defaultsKey) private var textPercent = SubtitleTextSize.standard
     @State private var screenBox: CGSize = .zero
+    /// Upright (iPhone): the bottom of the picture at the top (window coordinates): the subtitle
+    /// line begins under it.
+    @State private var pictureBottom: CGFloat = 0
     /// The Skip button and the controls (window coordinates): the subtitle line ends above them.
     @State private var subtitleBase: CGRect = .zero
     @AppStorage("pudge.subtitleFurigana") private var furigana = "off"
@@ -1719,9 +1838,13 @@ struct VideoPlayerScreen: View {
             Color.black.ignoresSafeArea()
                 .background(GeometryReader { proxy in Color.clear.onAppear { screenBox = proxy.size }
                     .onChange(of: proxy.size) { _, size in screenBox = size } })
-            VideoSurface(player: video.player, onFirstFrame: { video.firstFrame() }).ignoresSafeArea()
+            // Upright (iPhone held so): the picture at the top, the subtitles under it.
+            VideoSurface(player: video.player, onFirstFrame: { video.firstFrame() })
+                .frame(height: upright ? pictureHeight(screenBox) : nil)
                 .scaleEffect(zoom.scale)
                 .offset(x: zoom.offsetX, y: zoom.offsetY)
+                .frame(maxHeight: .infinity, alignment: upright ? .top : .center)
+                .ignoresSafeArea(edges: upright ? Edge.Set.horizontal : Edge.Set.all)
             // The video's gestures, over the picture and under the subtitles and controls (a tap on
             // a subtitle word still opens the word): UIKit recognizers, see VideoGestureLayer.
             // The subtitle line with words is drawn in this layer too (its selection handles drag
@@ -1732,10 +1855,13 @@ struct VideoPlayerScreen: View {
                 .ignoresSafeArea()
                 .accessibilityHidden(true)
             if let ripple { rippleView(ripple) }
+            if upright { uprightSubtitle }
             VStack {
                 if chrome { topBar }
                 Spacer()
-                if let index = shownCue, let cue = track?.cues[index], cue.tokens.isEmpty { subtitle(cue, index: index) }
+                if !upright {
+                    if let index = shownCue, let cue = track?.cues[index], cue.tokens.isEmpty { subtitle(cue, index: index) }
+                }
                 // Where the line with words ends: above the Skip button and the controls.
                 VStack(spacing: 8) {
                     Color.clear.frame(height: 0)
@@ -1763,6 +1889,8 @@ struct VideoPlayerScreen: View {
             withAnimation(.easeInOut(duration: 0.2)) { chrome = false }
         }
         .onChange(of: textPercent) { _, _ in touched() }
+        // Turned: the picture is laid out anew (no zoom carried over).
+        .onChange(of: upright) { _, _ in zoom = VideoZoom() }
         .onChange(of: delayMs) { _, _ in touched() }
         // Played to the end: closes as Close does (onDisappear saves the place, the watched
         // credit and the final place for the Mac) back to where the player was opened from.
@@ -1787,7 +1915,9 @@ struct VideoPlayerScreen: View {
             // On screen (again): the read below may start the player.
             playerClosed = false
             PlayerOrientationGate.apply(playerOnScreen: true, lock: rotationLock)
-            media.app.player.pause()
+            // The audiobook is forgotten (its place saved): the headphones and the lock screen are
+            // the episode's now. The audio session stays for the video.
+            media.app.player.stop(releaseSession: false)
             Task { await media.loadReaderLook() }
             Task { await media.loadSubtitleLook() }
             Task {
@@ -1802,6 +1932,7 @@ struct VideoPlayerScreen: View {
                     : stream?.stream.video.sizeBytes
                 video.begin(episodeId: episode.id, local: stream == nil, fileBytes: fileBytes, expectedMs: episode.durationMs,
                             subtitles: track?.cues.count)
+                video.takeRemoteCommands(title: episode.title, number: episode.number)
                 video.player.play()
                 // Fresh Jiten states for the subtitle words (the downloaded ones may be old); they are
                 // kept with the episode, so without the Mac words keep the colours of the last update.
@@ -1841,6 +1972,8 @@ struct VideoPlayerScreen: View {
         // The app goes to the background (Home, another app, the screen locked): the place goes
         // now; a closed app never ran onDisappear.
         .onChange(of: phase) { _, newPhase in
+            // Plays on behind Control Center and in the background (VideoController's policy): logged.
+            AppLog.write("player", "scene \(newPhase) at \(video.timeMs) ms, \(video.player.timeControlStatus == .paused ? "paused" : "playing")")
             if newPhase == .background, positionSync.event(.background, at: Date().timeIntervalSince1970) {
                 syncPlace(video.timeMs, background: true)
             }
@@ -2104,6 +2237,28 @@ struct VideoPlayerScreen: View {
 
     private var viewSize: ZoomSize { ZoomSize(width: Double(screenBox.width), height: Double(screenBox.height)) }
 
+    /// The iPhone held upright: the picture at the top, the subtitles under it, the controls at
+    /// the bottom (the iPad keeps its layout).
+    private var upright: Bool { UIDevice.current.userInterfaceIdiom != .pad && screenBox.height > screenBox.width }
+
+    /// Upright: the room of the picture (it marks where the subtitles begin) and a plain line
+    /// under it; a line with words is drawn by the touch layer from `pictureBottom`.
+    private var uprightSubtitle: some View {
+        VStack(spacing: 0) {
+            Color.clear.frame(height: pictureHeight(screenBox))
+                .background(GeometryReader { proxy in
+                    Color.clear
+                        .onAppear { pictureBottom = proxy.frame(in: .global).maxY }
+                        .onChange(of: proxy.frame(in: .global).maxY) { _, bottom in pictureBottom = bottom }
+                })
+            if let index = shownCue, let cue = track?.cues[index], cue.tokens.isEmpty {
+                subtitle(cue, index: index).padding(.top, 4)
+            }
+            Spacer(minLength: 0)
+        }
+        .ignoresSafeArea(edges: .horizontal)
+    }
+
     /// The picture inside the view (fitted, as AVPlayerLayer draws it).
     private var pictureSize: ZoomSize {
         let height = pictureHeight(screenBox)
@@ -2114,6 +2269,8 @@ struct VideoPlayerScreen: View {
 
     /// A pinch or a drag on the video (VideoGestureLayer); released, it settles with an animation.
     private func zoomGesture(_ gesture: VideoZoomGesture) {
+        // Upright the picture is a strip at the top: no zoom there.
+        guard !upright else { return }
         if gesture == .pinchEnded {
             withAnimation(.easeOut(duration: 0.2)) { zoom.apply(gesture, picture: pictureSize, view: viewSize) }
         } else {
@@ -2132,7 +2289,9 @@ struct VideoPlayerScreen: View {
     /// Mac's look) at the text size wheel's percentage; furigana is half of it.
     private var subtitleFontSize: CGFloat {
         var base = 24.0
-        if let look = media.subtitleLook, screenBox.height > 0 { base = Double(pictureHeight(screenBox)) * Double(look.fontSize) / 720 }
+        // Upright the subtitles are under the picture: as large as on the side.
+        let box = upright ? CGSize(width: screenBox.height, height: screenBox.width) : screenBox
+        if let look = media.subtitleLook, box.height > 0 { base = Double(pictureHeight(box)) * Double(look.fontSize) / 720 }
         return CGFloat(SubtitleTextSize.fontSize(base: base, percent: textPercent))
     }
 
@@ -2159,7 +2318,7 @@ struct VideoPlayerScreen: View {
             }
             Spacer()
             if UIDevice.current.userInterfaceIdiom != .pad {
-                // Keeps the landscape side shown now; again: follows the device (either landscape side).
+                // Keeps the side shown now (upright or on its side); again: follows the phone.
                 Button { touched(); rotationLock = PlayerOrientation.toggled(rotationLock, current: PlayerOrientationGate.currentSide) } label: {
                     Image(systemName: PlayerOrientation.isLocked(rotationLock) ? "lock.rotation" : "lock.open.rotation")
                         .font(.title3).frame(width: 44, height: 44)
@@ -2219,7 +2378,8 @@ struct VideoPlayerScreen: View {
                             boxed: media.subtitleLook == nil, bottomGap: chrome ? 8 : 28, handleRoom: Self.subtitlePadding,
                             onTap: { token in lookUp(cue, token: token) },
                             onSelect: { heldCue = index; if video.playing { resumeAfterLookup = true }; video.pause() },
-                            onDeselect: { if heldCue == index { heldCue = nil } })
+                            onDeselect: { if heldCue == index { heldCue = nil } },
+                            top: upright && pictureBottom > 0 ? pictureBottom + 4 : nil)
     }
 
     /// The subtitle box's padding above and below the line.
@@ -2484,49 +2644,70 @@ struct CompactWheel: UIViewRepresentable {
 }
 
 /// Jiten reviews the Mac requires before an episode (the strict review gate).
+/// A card graded in this gate: it shows as Previous at once and the next card comes at once;
+/// its grade goes to the Mac in the background, one at a time in order (waiting → sending →
+/// counted). The last one can be taken back (Undo, as on the Mac).
+private struct GateGraded: Identifiable {
+    enum Sent { case waiting, sending, counted }
+    let id = UUID()
+    let card: GateCard
+    let grade: String
+    var sent: Sent = .waiting
+}
+
 struct ReviewGateScreen: View {
     @ObservedObject var media: MediaModel
     let episode: LocalEpisode
     let onGranted: () -> Void
     @Environment(\.dismiss) private var dismiss
+    /// iPhone in landscape: the word and its answer side by side (under the large word the
+    /// answer was below the fold).
+    @Environment(\.verticalSizeClass) private var verticalSize
     @State private var status: GateStatus?
     @State private var queue: [GateCard] = []
+    @State private var graded: [GateGraded] = []
+    @State private var sender: Task<Void, Never>?
     @State private var revealed = false
     @State private var working = false
+    @State private var undoing = false
+    @State private var finished = false
+    /// The Mac granted the episode while a grade was being taken back: it waits for that answer.
+    @State private var heldGrant = false
     @State private var message: String?
     @State private var failure: String?
 
+    private var wide: Bool { verticalSize == .compact }
+    /// Graded here, not yet counted by the Mac.
+    private var unsent: Int { graded.filter { $0.sent != .counted }.count }
+    /// Enough graded here for the episode: no further card while the Mac counts them.
+    private var enoughGraded: Bool {
+        guard let status, unsent > 0 else { return false }
+        return unsent >= status.remaining
+    }
+
     var body: some View {
         NavigationStack {
-            VStack(spacing: 18) {
-                if let status {
-                    Text("Reviewed \(status.completed) of \(status.required)").font(.subheadline).foregroundStyle(.secondary)
-                    ProgressView(value: Double(status.completed), total: Double(max(1, status.required)))
-                }
-                if let card = queue.first {
-                    ScrollView {
-                        VStack(spacing: 14) {
-                            Text(card.word).font(JapaneseType.font(size: 46, bold: true)).multilineTextAlignment(.center).padding(.top, 24)
-                            if revealed {
-                                if !card.reading.isEmpty { Text(card.reading).font(JapaneseType.font(.title2)).foregroundStyle(.secondary) }
-                                VStack(alignment: .leading, spacing: 6) {
-                                    ForEach(Array(card.meanings.enumerated()), id: \.offset) { index, meaning in Text("\(index + 1). \(meaning)") }
-                                }.frame(maxWidth: .infinity, alignment: .leading)
-                                if !card.sentence.isEmpty { Text(card.sentence).font(.title3).foregroundStyle(.secondary).multilineTextAlignment(.center) }
-                            }
-                        }.frame(maxWidth: .infinity)
-                    }
-                    if revealed {
-                        HStack(spacing: 8) {
-                            ForEach(status?.grades ?? []) { grade in
-                                Button(grade.label) { Task { await review(card, grade: grade.id) } }
-                                    .buttonStyle(.borderedProminent).tint(StudyStyle.tone(grade.tone)).frame(maxWidth: .infinity)
-                            }
-                        }.disabled(working)
+            VStack(spacing: wide ? 10 : 18) {
+                if let status { progress(status) }
+                if enoughGraded || (queue.isEmpty && unsent > 0) {
+                    Spacer(); ProgressView("Sending the reviews to the Mac…"); Spacer()
+                    if let last = graded.last { previous(last) }
+                } else if let card = queue.first {
+                    if wide {
+                        HStack(alignment: .top, spacing: 24) {
+                            ScrollView { front(card).frame(maxWidth: .infinity) }
+                            ScrollView { answer(card).frame(maxWidth: .infinity, alignment: .leading) }
+                        }
                     } else {
-                        Button { revealed = true } label: { Text("Show answer").frame(maxWidth: .infinity).padding(.vertical, 6) }
-                            .buttonStyle(.borderedProminent)
+                        ScrollView {
+                            VStack(spacing: 14) {
+                                front(card)
+                                answer(card)
+                            }.frame(maxWidth: .infinity)
+                        }
                     }
+                    if let last = graded.last { previous(last) }
+                    buttons(card)
                 } else if let failure {
                     Spacer()
                     Text(failure).multilineTextAlignment(.center).foregroundStyle(.orange)
@@ -2537,13 +2718,82 @@ struct ReviewGateScreen: View {
                 }
                 if let message { Text(message).font(.caption).foregroundStyle(.orange).multilineTextAlignment(.center) }
             }
-            .padding(20)
+            .padding(.horizontal, 20).padding(.vertical, wide ? 8 : 20)
             .background(PudgeTheme.background)
             .navigationTitle("Reviews before the episode").navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
+            // Closed: grades still on their way go on, but grant nothing and ask for no more cards.
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { finished = true; dismiss() } } }
             .task { await begin() }
         }
         .tint(PudgeTheme.accent).preferredColorScheme(.dark)
+    }
+
+    /// The Mac's count with the grades on their way to it.
+    @ViewBuilder private func progress(_ status: GateStatus) -> some View {
+        let done = min(status.required, status.completed + unsent)
+        let bar = ProgressView(value: Double(done), total: Double(max(1, status.required)))
+        let text = Text("Reviewed \(done) of \(status.required)").font(.subheadline).foregroundStyle(.secondary)
+        if wide {
+            HStack(spacing: 12) { text; bar }
+        } else {
+            text; bar
+        }
+    }
+
+    /// The word (and its reading once shown).
+    @ViewBuilder private func front(_ card: GateCard) -> some View {
+        VStack(spacing: 10) {
+            Text(card.word).font(JapaneseType.font(size: wide ? 38 : 46, bold: true)).multilineTextAlignment(.center)
+                .padding(.top, wide ? 4 : 24)
+            if revealed, !card.reading.isEmpty { Text(card.reading).font(JapaneseType.font(.title2)).foregroundStyle(.secondary) }
+        }
+    }
+
+    /// The meanings and the example, once shown.
+    @ViewBuilder private func answer(_ card: GateCard) -> some View {
+        if revealed {
+            VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(card.meanings.enumerated()), id: \.offset) { index, meaning in Text("\(index + 1). \(meaning)") }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                if !card.sentence.isEmpty {
+                    Text(card.sentence).font(.title3).foregroundStyle(.secondary)
+                        .multilineTextAlignment(wide ? .leading : .center)
+                        .frame(maxWidth: .infinity, alignment: wide ? .leading : .center)
+                }
+            }
+            .padding(.top, wide ? 4 : 0)
+        }
+    }
+
+    /// The card graded last, its grade, and Undo (as on the Mac); a small spinner while the
+    /// Mac has not counted it yet.
+    private func previous(_ last: GateGraded) -> some View {
+        let grade = status?.grades.first { $0.id == last.grade }
+        return HStack(spacing: 8) {
+            Text("Previous").foregroundStyle(.secondary)
+            Text(last.card.word).font(JapaneseType.font(.subheadline)).bold().lineLimit(1)
+            Text(grade?.label ?? last.grade).foregroundStyle(StudyStyle.tone(grade?.tone ?? last.grade))
+            if last.sent != .counted { ProgressView().controlSize(.mini) }
+            Spacer(minLength: 8)
+            Button("Undo") { Task { await undo() } }.buttonStyle(.bordered).controlSize(.small).disabled(undoing)
+                .accessibilityIdentifier("gate-undo")
+        }
+        .font(.subheadline)
+    }
+
+    @ViewBuilder private func buttons(_ card: GateCard) -> some View {
+        if revealed {
+            HStack(spacing: 8) {
+                ForEach(status?.grades ?? []) { grade in
+                    Button(grade.label) { review(card, grade: grade.id) }
+                        .buttonStyle(.borderedProminent).tint(StudyStyle.tone(grade.tone)).frame(maxWidth: .infinity)
+                }
+            }.disabled(undoing)
+        } else {
+            Button { revealed = true } label: { Text("Show answer").frame(maxWidth: .infinity).padding(.vertical, wide ? 2 : 6) }
+                .buttonStyle(.borderedProminent)
+        }
     }
 
     private func begin() async {
@@ -2555,30 +2805,104 @@ struct ReviewGateScreen: View {
 
     private func apply(_ value: GateStatus) {
         status = value
-        if !value.blocking || value.granted { onGranted(); return }
-        let known = Set(queue.map(\.id))
+        if !value.blocking || value.granted {
+            if undoing { heldGrant = true; return }
+            if !finished { finished = true; onGranted() }
+            return
+        }
+        // Cards graded here and not yet counted stay out (an earlier answer still lists them).
+        let known = Set(queue.map(\.id)).union(graded.filter { $0.sent != .counted }.map(\.card.id))
         queue += value.cards.filter { !known.contains($0.id) }
-        if queue.isEmpty && failure == nil {
+        if queue.isEmpty && unsent == 0 && failure == nil {
             failure = value.reason.isEmpty ? (value.message.isEmpty ? "The Mac has no review cards for this episode right now." : value.message) : value.reason
         }
     }
 
-    private func review(_ card: GateCard, grade: String) async {
-        working = true; revealed = false; message = nil
+    /// The next card at once; the grade goes to the Mac behind it.
+    private func review(_ card: GateCard, grade: String) {
+        // Two grade buttons in one tap: the card once.
+        guard queue.first?.id == card.id else { return }
+        revealed = false; message = nil
         queue.removeAll { $0.id == card.id }
-        switch await media.gateReview(episode.id, card: card, grade: grade) {
-        case .success(let value):
-            if value.outcome == "unknown" {
-                message = value.message.isEmpty ? "The Mac could not confirm that review; it is not repeated automatically." : value.message
+        graded.append(GateGraded(card: card, grade: grade))
+        if sender == nil { sender = Task { await send() } }
+    }
+
+    /// Sends the waiting grades one at a time, in order. Each is sent once: an unknown
+    /// outcome or an error is said, never repeated.
+    private func send() async {
+        while let next = graded.first(where: { $0.sent == .waiting }) {
+            mark(next.id, .sending)
+            let result = await media.gateReview(episode.id, card: next.card, grade: next.grade)
+            switch result {
+            case .success(let value):
+                // Counted on the Mac: it can be taken back.
+                if value.outcome == "confirmed" || value.outcome == "already_counted" {
+                    mark(next.id, .counted)
+                } else {
+                    graded.removeAll { $0.id == next.id }
+                    // Not sent (the Mac's Jiten budget, or still pending): the card comes again.
+                    if ["retry", "pending"].contains(value.outcome), !queue.contains(where: { $0.id == next.card.id }) {
+                        queue.append(next.card)
+                    }
+                    if value.outcome == "unknown" {
+                        message = value.message.isEmpty ? "The Mac could not confirm that review; it is not repeated automatically." : value.message
+                    } else if !value.message.isEmpty {
+                        message = value.message
+                    }
+                }
+                apply(value)
+            case .failure(let error):
+                graded.removeAll { $0.id == next.id }
+                message = error.localizedDescription + " The review is not repeated automatically."
             }
-            working = false
-            apply(value)
-            if queue.isEmpty && value.blocking && !value.granted { await begin() }
-        case .failure(let error):
-            message = error.localizedDescription + " The review is not repeated automatically."
-            working = false
-            if queue.isEmpty { await begin() }
         }
+        sender = nil
+        if !finished, queue.isEmpty, status.map({ $0.blocking && !$0.granted }) ?? true { await begin() }
+    }
+
+    private func mark(_ id: UUID, _ sent: GateGraded.Sent) {
+        guard let index = graded.firstIndex(where: { $0.id == id }) else { return }
+        graded[index].sent = sent
+    }
+
+    /// Takes the last grade back on the Mac (and in Jiten); the card comes first again. Not
+    /// sent yet: taken back here. On its way: once the Mac has answered.
+    private func undo() async {
+        guard let last = graded.last, !undoing else { return }
+        undoing = true; message = nil
+        var undone = false
+        defer {
+            undoing = false
+            // A grant that came meanwhile starts the episode unless its grade was taken back
+            // (it played while the Mac locked it again).
+            if heldGrant { heldGrant = false; if !undone, !finished { finished = true; onGranted() } }
+        }
+        if last.sent == .waiting {
+            graded.removeLast()
+            putBack(last.card)
+            return
+        }
+        if last.sent == .sending { await sender?.value }
+        guard let counted = graded.last, counted.id == last.id, counted.sent == .counted else { return }
+        switch await media.gateUndo(episode.id, card: last.card) {
+        case .success(let value) where value.outcome == "undone":
+            undone = true
+            graded.removeLast()
+            putBack(last.card)
+            status = value
+        case .success(let value):
+            message = value.message.isEmpty ? "The Mac could not take that review back (\(value.outcome))." : value.message
+        case .failure(let error):
+            message = "Could not undo: " + error.localizedDescription
+        }
+    }
+
+    private func putBack(_ card: GateCard) {
+        queue.removeAll { $0.id == card.id }
+        queue.insert(card, at: 0)
+        revealed = false
+        failure = nil
     }
 }
 

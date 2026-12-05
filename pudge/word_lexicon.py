@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import re
 import time
+
+from .jiten_ruby import ruby_reading
 from typing import Any, Iterable
 
 Pair = tuple[int, int]
@@ -36,7 +38,6 @@ NAME_TAGS = frozenset(
         "proper noun",
     }
 )
-_KANJI_RUBY = re.compile(r"[㐀-鿿々〆ヵヶ]+\[([^\]]*)\]")
 _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS word_lexicon("
     "word_id INTEGER NOT NULL, reading_index INTEGER NOT NULL, spelling TEXT NOT NULL DEFAULT '',"
@@ -72,8 +73,24 @@ def _parts_of_speech(card: dict[str, Any]) -> list[str]:
     return list(dict.fromkeys(str(value).strip() for value in values if str(value or "").strip()))
 
 
+# Jiten spells JMnedict's tags out ("family or surname", "female name", "place name", "railway
+# station"): the short tags alone missed every name it sent, and "Hide proper names" hid none.
+NAME_DESCRIPTIONS = (
+    "family or surname",
+    "given name",
+    "full name",
+    "railway station",
+    "unclassified name",
+    "work of art",
+)
+
+
 def is_proper_name(parts_of_speech: Iterable[Any]) -> bool:
-    return any(str(value or "").strip().casefold() in NAME_TAGS for value in parts_of_speech or [])
+    for value in parts_of_speech or []:
+        text = str(value or "").strip().casefold()
+        if text in NAME_TAGS or text.endswith(" name") or text.startswith(("name-", *NAME_DESCRIPTIONS)):
+            return True
+    return False
 
 
 def word_info(card: Any) -> dict[str, Any]:
@@ -83,7 +100,7 @@ def word_info(card: Any) -> dict[str, Any]:
     spelling = re.sub(r"\[[^\]]*\]", "", spelling).replace(" ", "")
     reading = str(card.get("reading") or card.get("primary_reading") or "")
     # Bracket notation 漢字[かんじ]: keep only the kana.
-    reading = _KANJI_RUBY.sub(r"\1", reading).replace(" ", "")
+    reading = ruby_reading(reading).replace(" ", "")
     pos = _parts_of_speech(card)
     rank = card.get("frequencyRank", card.get("frequency_rank"))
     try:

@@ -206,11 +206,11 @@ def test_normal_mode_intro_pass_and_statistics_use_workers(tmp_path, monkeypatch
         )
         api.consumption_statistics_query({"period": "7d"})
         assert tasks == ["intro_pass", "statistics_query"]
-        # The worker failing: the same answer from here.
+        # The worker failing: the same answer from here (another period: 7d is kept now).
         monkeypatch.setattr(
             low_ram, "run_worker", lambda *_a, **_k: (_ for _ in ()).throw(low_ram.WorkerFailed("boom"))
         )
-        result = api.consumption_statistics_query({"period": "7d"})
+        result = api.consumption_statistics_query({"period": "30d"})
         assert "summary" in result and "journal" in result
     finally:
         api.close()

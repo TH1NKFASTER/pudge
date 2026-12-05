@@ -211,7 +211,7 @@ end
 -- mpv runs a hook (on_unload: the file is still open) and waits for its handlers.
 function sim.hook(name)
     for _, fn in ipairs(hooks[name] or {}) do
-        fn({defer = function() end, cont = function() end})
+        fn({defer = function() record('hook.defer', name) end, cont = function() record('hook.cont', name) end})
     end
 end
 function sim.run_timers()

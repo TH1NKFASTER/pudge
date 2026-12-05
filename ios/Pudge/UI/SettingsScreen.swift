@@ -167,6 +167,12 @@ struct SettingsScreen: View {
                     }
                     .disabled(streamCacheBytes == 0)
                 }
+                Section {
+                    DirectKeyRow(media: model.media, provider: .jiten)
+                    DirectKeyRow(media: model.media, provider: .jpdb)
+                } header: { Text("Study without the Mac") } footer: {
+                    Text("With the Mac, words and grades go through it. When it cannot be reached, a tapped word's meanings and your grade go from this \(PudgeTheme.device) straight to \(model.media.studyProvider.title) (your Mac's words are \(model.media.studyProvider.title)'s) with your key; the Mac hears of the grades later. The Mac's keys are copied here by themselves (over the paired connection, kept in this \(PudgeTheme.device)'s Keychain); a key typed or removed here stays so. Jiten: jiten.moe → Settings → API key. jpdb: jpdb.io → Settings → API key.")
+                }
                 Section("Diagnostics") {
                     // One tap: the report is written and the share sheet opens (anchored to the
                     // button on iPad). The former ShareLink in this sheet did nothing on iPad.
@@ -384,5 +390,78 @@ struct DownloadedEpisodesScreen: View {
         }
         .scrollContentBackground(.hidden).background(PudgeTheme.background)
         .navigationTitle("Episodes")
+    }
+}
+
+/// A Jiten or jpdb API key for study without the Mac, kept in this device's Keychain.
+struct DirectKeyRow: View {
+    @ObservedObject var media: MediaModel
+    let provider: DirectProvider
+    @State private var key = ""
+    @State private var status: String?
+    @State private var checking = false
+
+    /// A key is in the Keychain (read each time: the Mac's key can be copied while this is open).
+    private var saved: Bool { media.directKey(provider) != nil }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                SecureField(saved ? "\(provider.title) key saved: paste a new one" : "\(provider.title) API key", text: $key)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled().privacySensitive()
+                    .accessibilityIdentifier("direct-key-\(provider.rawValue)")
+                if saved { Image(systemName: "checkmark.seal.fill").foregroundStyle(PudgeTheme.good).accessibilityLabel("Saved") }
+            }
+            HStack(spacing: 16) {
+                // Blank (a pasted space or line break) would remove the key: not a save.
+                Button(saved ? "Replace" : "Save") { save() }
+                    .disabled(key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                if media.macHasKey(provider) == true && !media.app.macOffline && !media.keyIsTheMacs(provider) {
+                    Button("Use the Mac's key") { Task { await copy() } }.disabled(checking)
+                }
+                if saved {
+                    Button("Check") { Task { await check() } }.disabled(checking)
+                    Button("Remove", role: .destructive) { remove() }
+                }
+                if checking { ProgressView() }
+            }
+            .buttonStyle(.borderless)
+            if let status { Text(status).font(.caption).foregroundStyle(.secondary) }
+            else if saved && media.keyIsTheMacs(provider) {
+                Text("The Mac's key, copied from it (a new key on the Mac comes here too).").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .task { await media.loadOptions() }
+    }
+
+    private func copy() async {
+        checking = true; defer { checking = false }
+        do {
+            try await media.copyMacKey(provider)
+            status = "The Mac's \(provider.title) key is now on this \(PudgeTheme.device)."
+        } catch { status = error.localizedDescription }
+    }
+
+    private func save() {
+        do {
+            try media.saveDirectKey(key, for: provider)
+            key = ""; status = "Saved on this \(PudgeTheme.device)."
+        } catch { status = error.localizedDescription }
+    }
+
+    private func remove() {
+        do {
+            try media.saveDirectKey("", for: provider)
+            status = "Removed."
+        } catch { status = error.localizedDescription }
+    }
+
+    private func check() async {
+        guard let saved = media.directKey(provider) else { return }
+        checking = true; defer { checking = false }
+        do {
+            try await DirectStudyClient(provider: provider, key: saved).check()
+            status = "\(provider.title) accepted the key."
+        } catch { status = error.localizedDescription }
     }
 }

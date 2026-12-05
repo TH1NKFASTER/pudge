@@ -195,6 +195,7 @@ def test_tempo_filter_is_kept_for_runtime_speed_changes(tmp_path: Path, monkeypa
         "duration": 10,
         "path": str(tmp_path / "audio.wav"),
     }
+    (tmp_path / "audio.wav").write_bytes(b"audio")  # play() refuses files that are not there
     service._file_rows = lambda book: [
         {"file_index": 0, "path": str(tmp_path / "audio.wav"), "start": 0, "end": 10}
     ]

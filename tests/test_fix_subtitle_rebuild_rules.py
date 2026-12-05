@@ -555,7 +555,9 @@ def test_one_pass_records_every_rule_and_later_passes_read_only_new_selections(
     assert reads == [0]  # one query for every rule
     top = manager.db.subtitle_history_max_id()
     for rule in subtitle_migrations.RULES:
-        expected = rule.generation if rule.kind == "generation" else f"{rule.generation}:{top}"
+        expected = (
+            rule.current_generation if rule.kind == "generation" else f"{rule.current_generation}:{top}"
+        )
         assert manager.db.get_state(rule.progress_key, "") == expected, rule.id
 
     # Playback heartbeats and refreshes change episode rows: nothing to read.

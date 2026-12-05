@@ -197,6 +197,7 @@ def test_speed_change_while_the_player_starts_keeps_the_resume_point(
         "duration": 600,
         "path": str(tmp_path / "audio.m4b"),
     }
+    (tmp_path / "audio.m4b").write_bytes(b"audio")  # play() refuses files that are not there
     service._file_rows = lambda book: [
         {"file_index": 0, "path": str(tmp_path / "audio.m4b"), "start": 0, "end": 600}
     ]

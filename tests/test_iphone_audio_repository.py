@@ -331,9 +331,9 @@ def test_resolution_fences_late_events_from_chosen_session(service):
     service.register_manifest(manifest)
     first = checkpoint(manifest, device, position=1000)
     service.record_checkpoint(device, first)
-    stale = checkpoint(manifest, device, position=2000)
-    stale["playbackSessionId"] = str(uuid.uuid4())
-    assert service.record_checkpoint(device, stale)["status"] == "conflict"
+    # Another device (here the Mac) moved meanwhile: a conflict to resolve.
+    stale = checkpoint(manifest, "mac", position=2000)
+    assert service.record_checkpoint("mac", stale)["status"] == "conflict"
     service.resolve_progress(manifest["assetId"], 1, first["checkpointId"])
     late = {
         **first,

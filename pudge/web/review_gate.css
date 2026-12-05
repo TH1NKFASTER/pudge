@@ -12,7 +12,7 @@
 @media(max-width:560px){.pudge-review-gate{padding:10px}.pudge-review-gate-card{width:100%;max-height:calc(100vh - 20px);padding:14px}.pudge-review-gate-front{min-height:240px;padding-inline:4px}.pudge-review-gate-front .pudge-review-gate-word{font-size:34px}.pudge-review-gate-answer-word{font-size:30px}.pudge-review-gate-grades{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .pudge-review-gate-pitch{display:flex;align-items:center;margin-top:10px;min-height:24px}.pudge-review-gate-pitch .pudge-inline-pitch{font-size:16px;color:#9ec5ff}
 
-.pudge-review-gate-image{margin-top:12px;display:flex;justify-content:center;overflow:hidden;border:1px solid #243a54;border-radius:10px;background:#07101b}.pudge-review-gate-image img{display:block;max-width:100%;max-height:320px;width:auto;height:auto;object-fit:contain}
+.pudge-review-gate-image{margin-top:12px;display:flex;justify-content:center;overflow:hidden;border:1px solid #243a54;border-radius:10px;background:#07101b}.pudge-review-gate-image img{display:block;max-width:100%;max-height:320px;width:auto;height:clamp(160px,30vh,320px);object-fit:contain;cursor:zoom-in}
 .pudge-review-gate-card{isolation:isolate}
 .pudge-review-gate-grades button,.pudge-review-gate-grades button:hover,.pudge-review-gate-grades button:active{transform:none!important;filter:none!important;transition:none!important;box-shadow:none!important}
 /* G10 stable word slot + optimistic previous-review undo */
@@ -153,3 +153,9 @@
    answer (review_gate.js alignAnswerUnderWord sets the scrollbar's width). */
 .pudge-review-gate-back .pudge-review-gate-pitch,
 .pudge-review-gate-back .pudge-review-gate-reading{box-sizing:border-box;padding-left:var(--pudge-gate-gutter,0px)}
+/* "Don't confuse with": other words of the review spelled the same; stays with the answer. */
+.pudge-review-gate-dont-confuse{display:grid;gap:4px;max-width:720px;color:#b7c7db;font-size:15px;line-height:1.4}.pudge-review-gate-dont-confuse small{color:#e0b35a;font-size:10px;font-weight:800;text-transform:uppercase;letter-spacing:.06em}.pudge-review-gate-dont-confuse span{overflow-wrap:anywhere}.pudge-review-gate-dont-confuse b{color:#e8eef8;font-weight:800}
+/* With the answer the front keeps only its 70 px word slot, so the note moves under the
+   reading and the pitch (in the slot it ran over the pitch line). */
+.pudge-review-gate-card.answer-shown .pudge-review-gate-front .pudge-review-gate-dont-confuse{display:none!important}
+.pudge-review-gate-back-dont-confuse{box-sizing:border-box;width:100%;max-width:none;justify-items:center;text-align:center;margin:2px 0 12px;padding-left:var(--pudge-gate-gutter,0px)}

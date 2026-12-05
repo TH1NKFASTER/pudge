@@ -357,7 +357,7 @@ def _payload(video: str = "/media/Show - 05.mkv") -> TrackingPayload:
 def test_old_tracking_files_are_removed_at_the_next_launch(tmp_path: Path) -> None:
     stale = create_tracking_file(tmp_path, _payload())
     recent = create_tracking_file(tmp_path, _payload("/media/Show - 06.mkv"))
-    old = time.time() - 2 * 24 * 3600
+    old = time.time() - 8 * 24 * 3600  # older than a week (a player left open overnight keeps its file)
     os.utime(stale, (old, old))
     current = create_tracking_file(tmp_path, _payload("/media/Show - 07.mkv"))
     assert not stale.exists() and recent.exists() and current.exists()

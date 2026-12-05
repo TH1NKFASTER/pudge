@@ -109,24 +109,41 @@
     status.textContent = line;
     status.classList.toggle('paused', state.status === 'paused');
     $('screenTextRefresh').disabled = !state.running;
+    // Translate / Explain grammar of all the text shown (grammar needs the LLM).
+    const hasText = Boolean(String(state.text || '').trim());
+    if ($('screenTextTranslateAll')) $('screenTextTranslateAll').disabled = !hasText;
+    const grammar = $('screenTextGrammarAll');
+    if (grammar) { grammar.hidden = !g.PudgeReadingTools?.llmAvailable?.(); grammar.disabled = !hasText; }
     $('screenTextHint').hidden = !state.permission_hint || hintDismissed;
+  }
+
+  function joinRows(value) {
+    const rows = String(value || '').split(/\r?\n/).map(row => row.trim()).filter(Boolean);
+    let out = '';
+    for (const row of rows) out += (out && /[A-Za-z0-9]$/.test(out) && /^[A-Za-z0-9]/.test(row) ? ' ' : '') + row;
+    return out;
   }
 
   async function renderText(state) {
     const body = $('screenTextBody');
     const id = Number(state.text_id || 0);
     if (id === shownId) { if (Number(state.frame_id || 0)) lineContext.frame_id = Number(state.frame_id); return; }
+    // Rows of a dialogue box joined: a word wrapped over two rows was split as two halves.
+    const text = joinRows(state.text);
+    // The same words read again (a new OCR pass of the same line): kept as drawn, so a word card
+    // open on it stays.
+    if (text && text === body.dataset.shownText) { shownId = id; return; }
     shownId = id;
     lineContext = {kind:'vn', frame_id:Number(state.frame_id || 0)};
-    const text = String(state.text || '');
     const token = ++renderToken;
+    delete body.dataset.shownText;
     if (!text) { body.textContent = ''; return; }
     body.textContent = text; // shown at once; words become clickable once parsed
     try {
       const payload = await g.pywebview.api.visual_novel_parse(text);
       if (token !== renderToken) return;
       const html = g.PudgeReadingTools?.study?.renderParsedText(payload, {backend:String(settings.study_backend || 'jiten'), contextText:text, mediaContext:lineContext});
-      if (html) body.innerHTML = html;
+      if (html) { body.innerHTML = html; body.dataset.shownText = text; }
     } catch (error) { console.debug?.('screen text parse', error); }
   }
 

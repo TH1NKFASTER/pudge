@@ -1,12 +1,12 @@
 /* One lexical model for the word popup, sidebar and pre-episode review. */
 (() => {
   const inflight = new Map(), hydration = new WeakMap(), warmed = new Map();
+  // The Mac's one rule (pudge/jiten_ruby.py): a bracket reads the kanji run before it with its
+  // digits (10万[じゅうまん]), digits alone (2[に]) or one kana (the counter カ in 1[いっ]カ[か]月[げつ]);
+  // kana before a kanji run stay (お茶[ちゃ] → おちゃ), a digit with no bracket of its own too.
   const kana = value => String(value || '').normalize('NFKC')
-    .replace(/([^\[\]]+)\[([^\]]+)\]/g, (_, base, reading) => {
-      // Only kana before the annotated part stay (お茶[ちゃ] → おちゃ); digits are read by it (10万[じゅうまん]).
-      const prefix = base.match(/^[\u3040-\u30ffー]*/u)?.[0] || '';
-      return prefix + reading;
-    }).replace(/\s+/g, '').replace(/[ァ-ヶ]/g, c => String.fromCharCode(c.charCodeAt(0) - 0x60));
+    .replace(/(?:[0-9０-９]*[\u3400-\u9fff々〆ヵヶ]+|[0-9０-９]+|[ぁ-ゖァ-ヺ])\[([^\]]*)\]/gu, '$1')
+    .replace(/\s+/g, '').replace(/[ァ-ヶ]/g, c => String.fromCharCode(c.charCodeAt(0) - 0x60));
   function normalize(card = {}) {
     const rows = [
       ...(card.mainReading && typeof card.mainReading === 'object' ? [card.mainReading] : []),

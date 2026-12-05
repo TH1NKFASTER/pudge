@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 import Combine
 import PudgeCore
 
@@ -30,6 +31,8 @@ struct NovelsScreen: View {
     @ObservedObject var media: MediaModel
     /// The pull-down header: search (title, series, franchise) and "Only on iPhone/iPad".
     @State private var filter = LibraryFilter()
+    /// "+": EPUB files from Files, added to the Mac's library.
+    @State private var adding = false
     @State private var path = NavigationPath()
     @State private var width: CGFloat = 390
     var shelves: [Shelf<LightNovelItem>] {
@@ -44,6 +47,7 @@ struct NovelsScreen: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     if let error = media.readingError { Label(error, systemImage: "wifi.slash").font(.subheadline).foregroundStyle(.secondary) }
+                    LibraryUploadNote(media: media)
                     ReadingNote(media: media)
                     if shelves.isEmpty && !media.loadingReading {
                         if filter.isActive {
@@ -77,7 +81,18 @@ struct NovelsScreen: View {
                     NovelShelfScreen(media: media, shelf: shelf) { book in path.append(NovelRoute(id: book.id, title: book.title)) }
                 }
             }
-            .toolbar { ToolbarItem(placement: .primaryAction) { SettingsButton(model: media.app) } }
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    AddToMacButton(media: media) { adding = true }.accessibilityIdentifier("add-epub")
+                }
+                ToolbarItem(placement: .primaryAction) { SettingsButton(model: media.app) }
+            }
+            .fileImporter(isPresented: $adding, allowedContentTypes: [.epub], allowsMultipleSelection: true) { result in
+                switch result {
+                case .success(let urls): Task { await media.addToMacLibrary(urls) }
+                case .failure(let error): media.app.message = error.localizedDescription
+                }
+            }
             .overlay { if media.loadingReading && media.novels.isEmpty { ProgressView() } }
             .refreshable { await media.refreshReading(forceUpdates: true) }
             // Not loaded from the Mac yet (the volumes on this device may be listed meanwhile).
@@ -175,6 +190,8 @@ struct MangaScreen: View {
     @ObservedObject var media: MediaModel
     /// The pull-down header: search (title, series) and "Only on iPhone/iPad".
     @State private var filter = LibraryFilter()
+    /// "+": CBZ files from Files, added to the Mac's library.
+    @State private var adding = false
     @State private var path = NavigationPath()
     @State private var width: CGFloat = 390
     var shelves: [Shelf<MangaItem>] {
@@ -189,6 +206,7 @@ struct MangaScreen: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
                     if let error = media.readingError { Label(error, systemImage: "wifi.slash").font(.subheadline).foregroundStyle(.secondary) }
+                    LibraryUploadNote(media: media)
                     ReadingNote(media: media)
                     if shelves.isEmpty && !media.loadingReading {
                         if filter.isActive {
@@ -224,11 +242,52 @@ struct MangaScreen: View {
                     MangaShelfScreen(media: media, shelf: shelf) { book in path.append(MangaRoute(id: book.id)) }
                 }
             }
-            .toolbar { ToolbarItem(placement: .primaryAction) { SettingsButton(model: media.app) } }
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    AddToMacButton(media: media) { adding = true }.accessibilityIdentifier("add-cbz")
+                }
+                ToolbarItem(placement: .primaryAction) { SettingsButton(model: media.app) }
+            }
+            .fileImporter(isPresented: $adding, allowedContentTypes: MangaScreen.archiveTypes, allowsMultipleSelection: true) { result in
+                switch result {
+                case .success(let urls): Task { await media.addToMacLibrary(urls) }
+                case .failure(let error): media.app.message = error.localizedDescription
+                }
+            }
             .overlay { if media.loadingReading && media.manga.isEmpty { ProgressView() } }
             .refreshable { await media.refreshReading(forceUpdates: true) }
             .task { if media.manga.isEmpty { await media.refreshReading() } }
             .popsToRootOnReselect($path)
+        }
+    }
+}
+
+extension MangaScreen {
+    /// CBZ (the type another app declared for it, else the system's own for the extension)
+    /// and ZIP, as the Mac takes them.
+    static let archiveTypes: [UTType] = [UTType(filenameExtension: "cbz"), .zip].compactMap { $0 }
+}
+
+/// "+" on Light Novels and Manga: files from Files go to the Mac's library (it needs the Mac).
+struct AddToMacButton: View {
+    @ObservedObject var media: MediaModel
+    let pick: () -> Void
+    var body: some View {
+        Button(action: pick) { Label("Add to the Mac's library", systemImage: "plus") }
+            .disabled(media.addingToMac != nil || media.app.macConnection == nil || media.app.macOffline)
+    }
+}
+
+/// The file on its way to the Mac's library, and how much of it is sent.
+struct LibraryUploadNote: View {
+    @ObservedObject var media: MediaModel
+    var body: some View {
+        if let upload = media.addingToMac {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Adding “\(upload.name)” to the Mac's library…").font(.subheadline).lineLimit(1)
+                ProgressView(value: upload.fraction)
+            }
+            .accessibilityIdentifier("library-upload")
         }
     }
 }
@@ -540,6 +599,7 @@ struct ReaderAudioBar: View {
 
 struct NovelReaderScreen: View {
     @ObservedObject var media: MediaModel
+    @Environment(\.scenePhase) private var scenePhase
     let player: AudioPlayerService
     let bookId: Int
     let title: String
@@ -642,6 +702,7 @@ struct NovelReaderScreen: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: style.fontSize * 0.6) {
                     if let chapter {
+                        if follower.active { FollowEdgeRoom() }
                         Text(chapter.title).font(.title3.bold()).foregroundStyle(Color(uiColor: style.text)).padding(.bottom, 6)
                             .onTapGesture { tappedEmpty() }
                         if chapter.parsing {
@@ -694,6 +755,7 @@ struct NovelReaderScreen: View {
                             .onDisappear { tracker.visible.remove(index); if isMarkerParagraph(index) { markerShown = false } }
                         }
                         footer
+                        if follower.active { FollowEdgeRoom() }
                     } else if let failure {
                         ContentUnavailableView("Could not open the chapter", systemImage: "wifi.slash", description: Text(failure))
                     } else {
@@ -714,7 +776,9 @@ struct NovelReaderScreen: View {
             }))
             .onChange(of: restoreParagraph) { _, value in
                 guard let value else { return }
-                DispatchQueue.main.async { proxy.scrollTo(value, anchor: .top); restoreParagraph = nil }
+                // With the audio the place comes back a tenth down the screen, not at its very top.
+                let anchor = follower.active ? UnitPoint(x: 0.5, y: ReadFollow.edge) : .top
+                DispatchQueue.main.async { proxy.scrollTo(value, anchor: anchor); restoreParagraph = nil }
             }
             .onChange(of: follower.spoken?.paragraph) { _, value in
                 guard follow, !dragging, let value else { return }
@@ -884,6 +948,11 @@ struct NovelReaderScreen: View {
                 do { try await Task.sleep(for: .seconds(5)) } catch { break }
                 observeReading()
             }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            // The app sent away (and maybe ended by iOS): the place read so far is kept now; only
+            // the first new paragraph of a quick scroll had been saved.
+            if phase == .background { save(force: true) }
         }
         .onDisappear {
             save(force: true); player.embeddedControls = max(0, player.embeddedControls - 1)
@@ -1137,6 +1206,19 @@ private struct MarkerLine: Equatable { let paragraph: Int; let rect: CGRect }
 /// The spoken word's line in its paragraph, and the id of the zero-width view on it.
 private struct SpokenLine: Equatable { let paragraph: Int; let rect: CGRect }
 private enum SpokenLineAnchor { static let id = "pudge.reader.spokenLine" }
+
+/// Room above a chapter's first line and below its last one while the audio is followed:
+/// the spoken text never stands in the top or bottom tenth of the screen (ReadFollow.edge),
+/// also at a chapter's start or end, where centring cannot scroll any further.
+struct FollowEdgeRoom: View {
+    var body: some View {
+        Color.clear
+            .frame(maxWidth: .infinity)
+            .containerRelativeFrame(.vertical) { length, _ in length * ReadFollow.edge }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+}
 
 /// The red ribbon of the read marker in the margin; it pulses when the marker moves.
 struct ReadMarkerRibbon: View {

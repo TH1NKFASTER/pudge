@@ -77,6 +77,10 @@ struct WordDetailView: View {
     /// Shown from the data saved at the last update (the Mac did not answer).
     @State private var outdated = false
     @State private var online = true
+    /// Without the Mac a key in Settings sends lookups and grades to Jiten / jpdb itself.
+    @State private var direct = false
+    /// iPhone in landscape: a smaller word, so the meanings and grades fit the compact panel.
+    @Environment(\.verticalSizeClass) private var verticalSize
 
     /// Without the Mac: the last known state (saved states are newer than the entry's own).
     private var state: Int {
@@ -88,7 +92,8 @@ struct WordDetailView: View {
         List {
             Section {
                 HStack(alignment: .firstTextBaseline, spacing: 12) {
-                    Text(detail?.spelling.isEmpty == false ? detail!.spelling : lookup.surface).font(JapaneseType.font(.largeTitle, bold: true))
+                    Text(detail?.spelling.isEmpty == false ? detail!.spelling : lookup.surface)
+                        .font(JapaneseType.font(verticalSize == .compact ? .title : .largeTitle, bold: true))
                     if let reading = detail?.reading, !reading.isEmpty, reading != detail?.spelling {
                         Text(reading).font(JapaneseType.font(.title3)).foregroundStyle(.secondary)
                     }
@@ -126,9 +131,20 @@ struct WordDetailView: View {
                 }
             }
             Section {
-                if !online || outdated {
-                    // Grades and decks change Jiten through the Mac: not without it.
-                    Label("Grades and decks need the Mac. They come back when the \(PudgeTheme.device) reaches it.", systemImage: "wifi.slash")
+                if !online && direct {
+                    // No Mac, a key of the provider in Settings: the grade goes to it from here.
+                    HStack(spacing: 8) {
+                        ForEach(media.directGradeChoices) { grade in
+                            Button(grade.label) { Task { await act("review", grade: grade.id) } }
+                                .buttonStyle(.bordered).tint(StudyStyle.tone(grade.tone)).frame(maxWidth: .infinity)
+                        }
+                    }.disabled(working)
+                    Label("Without the Mac: sent from this \(PudgeTheme.device) to \(media.studyProvider.title). Adding to a deck waits for the Mac.",
+                          systemImage: "bolt.horizontal.circle")
+                        .font(.caption).foregroundStyle(.secondary).accessibilityIdentifier("study-direct")
+                } else if !online || outdated {
+                    // Grades and decks change Jiten through the Mac: not without it (or a key in Settings).
+                    Label("Grades and decks need the Mac. They come back when the \(PudgeTheme.device) reaches it, or add your \(media.studyProvider.title) key in Settings to grade without it.", systemImage: "wifi.slash")
                         .font(.caption).foregroundStyle(.secondary).accessibilityIdentifier("study-offline")
                 } else if let options = media.options {
                     // The grades come first, right under the word: reachable without scrolling
@@ -155,14 +171,16 @@ struct WordDetailView: View {
                 } else {
                     ProgressView("Study options…")
                 }
-                if working { ProgressView("Sending through the Mac…") }
+                if working { ProgressView(online ? "Sending through the Mac…" : "Sending to \(media.studyProvider.title)…") }
                 if let outcome {
                     Label(outcome.ok ? "Saved" : outcome.message,
                           systemImage: outcome.ok ? "checkmark.circle.fill" : outcome.outcome == "unknown" ? "questionmark.circle" : "exclamationmark.triangle")
                         .foregroundStyle(outcome.ok ? PudgeTheme.good : .orange)
                 }
             } header: { Text("Study") } footer: {
-                Text("The Mac sends it to Jiten. If the answer is unknown, Pudge does not repeat it.")
+                Text(!online && direct
+                     ? "Sent once with your key; if the answer is unknown, Pudge does not repeat it. The Mac hears of it when it answers again."
+                     : "The Mac sends it to \(media.studyProvider.title). If the answer is unknown, Pudge does not repeat it.")
             }
             Section("Meanings") {
                 if let failure { Text(failure).foregroundStyle(.orange) }
@@ -184,8 +202,8 @@ struct WordDetailView: View {
                 if let play = lookup.playFromHere {
                     Button { play() } label: { Label(lookup.playLabel, systemImage: "play.circle") }
                 }
-                if lookup.token.wordId > 0, let url = URL(string: "https://jiten.moe/vocabulary/\(lookup.token.wordId)/\(lookup.token.readingIndex)") {
-                    Link(destination: url) { Label("Open in Jiten", systemImage: "safari") }
+                if lookup.token.wordId > 0, let url = providerPage {
+                    Link(destination: url) { Label("Open in \(media.studyProvider.title)", systemImage: "safari") }
                 }
             }
         }
@@ -195,9 +213,12 @@ struct WordDetailView: View {
         // The word, its readings, meanings and sentence: Japanese forms of the kanji.
         .japaneseTypesetting()
         .listSectionSpacing(.compact)
+        // The word right under the panel's top (a grouped list leaves an empty band above it).
+        .contentMargins(.top, 4, for: .scrollContent)
         .environment(\.defaultMinListRowHeight, 36)
         .task {
             online = !media.app.macOffline
+            direct = media.directClient() != nil
             await media.loadOptions()
             deck = media.deckOverride ?? media.options?.deckId ?? ""
             await load()
@@ -211,6 +232,7 @@ struct WordDetailView: View {
             let next = available || media.app.paired == nil || !media.app.macChecked
             guard next != online else { return }
             online = next
+            direct = media.directClient() != nil
             if next && (outdated || failure != nil) {
                 Task {
                     await media.loadOptions()
@@ -224,9 +246,20 @@ struct WordDetailView: View {
         }
     }
 
+    /// The word's page on the provider of these word IDs (jpdb: vid, then the spelling).
+    private var providerPage: URL? {
+        let token = lookup.token
+        if media.studyProvider == .jpdb {
+            let spelling = (detail?.spelling.isEmpty == false ? detail!.spelling : lookup.surface)
+                .addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? ""
+            return URL(string: "https://jpdb.io/vocabulary/\(token.wordId)/\(spelling)")
+        }
+        return URL(string: "https://jiten.moe/vocabulary/\(token.wordId)/\(token.readingIndex)")
+    }
+
     private func load(refresh: Bool = false) async {
-        // Without the Mac: the entry saved at the last update, no waiting for the network.
-        if media.app.macOffline { showSaved(); return }
+        // Without the Mac and without a key: the entry saved at the last update, no waiting for the network.
+        if media.app.macOffline && !direct { showSaved(); return }
         do {
             detail = try await media.word(lookup.token, surface: lookup.surface, refresh: refresh)
             outdated = false; failure = nil
@@ -242,7 +275,7 @@ struct WordDetailView: View {
     }
 
     private func act(_ action: String, grade: String? = nil) async {
-        guard !working, online, !outdated else { return }
+        guard !working, (online && !outdated) || (!online && direct && action == "review") else { return }
         working = true; outcome = nil
         outcome = await media.study(action, grade: grade, token: lookup.token, sentence: lookup.sentence, deck: deck)
         working = false
@@ -391,9 +424,9 @@ struct BottomPanel<Content: View>: View {
     private var width: CGFloat { wide ? min(440, max(360, space.width * 0.42)) : space.width }
     /// The tallest it gets: a strip of the screen stays visible above it.
     private var tallest: CGFloat { max(140, space.height - (wide ? 24 : 40)) }
-    /// Compact: at most 55% of a short space (an iPhone in landscape), so the video and its
-    /// subtitles stay in view.
-    private var small: CGFloat { min(compact, tallest, space.height < 500 ? space.height * 0.55 : .infinity) }
+    /// Compact: at most 70% of a short space (an iPhone in landscape: a card in the corner, the
+    /// video stays in view beside and above it), enough for the word, its meanings and the grades.
+    private var small: CGFloat { min(compact, tallest, space.height < 500 ? space.height * 0.7 : .infinity) }
     private var resting: CGFloat { expanded ? tallest : small }
     private var height: CGFloat { min(tallest, max(110, resting - pull)) }
     private var shape: UnevenRoundedRectangle {
@@ -425,28 +458,44 @@ struct BottomPanel<Content: View>: View {
 
     private var header: some View {
         VStack(spacing: 4) {
-            Capsule().fill(Color.secondary.opacity(0.6)).frame(width: 36, height: 5).padding(.top, 6)
-                .accessibilityHidden(true)
-            HStack(spacing: 4) {
-                Text(title).font(.headline).lineLimit(1)
-                Spacer(minLength: 8)
-                Button { withAnimation(PanelMotion.spring) { expanded.toggle() } } label: {
-                    Image(systemName: expanded ? "chevron.down" : "chevron.up").font(.subheadline.weight(.semibold))
-                        .frame(width: 36, height: 30)
+            if title.isEmpty {
+                // No title (the word card): the buttons beside the grip, one short row.
+                ZStack(alignment: .top) {
+                    grip
+                    HStack(spacing: 4) { Spacer(minLength: 8); buttons }.padding(.horizontal, 12).padding(.top, 2)
                 }
-                .accessibilityLabel(expanded ? "Make smaller" : "Make larger")
-                Button { onClose() } label: {
-                    Image(systemName: "xmark.circle.fill").font(.title3).symbolRenderingMode(.hierarchical)
-                        .foregroundStyle(.secondary).frame(width: 36, height: 30)
+            } else {
+                grip
+                HStack(spacing: 4) {
+                    Text(title).font(.headline).lineLimit(1)
+                    Spacer(minLength: 8)
+                    buttons
                 }
-                .accessibilityLabel("Close")
+                .padding(.horizontal, 12)
             }
-            .padding(.horizontal, 12)
         }
         .padding(.bottom, 4)
         .frame(maxWidth: .infinity)
         .contentShape(Rectangle())
         .gesture(drag)
+    }
+
+    private var grip: some View {
+        Capsule().fill(Color.secondary.opacity(0.6)).frame(width: 36, height: 5).padding(.top, 6)
+            .accessibilityHidden(true)
+    }
+
+    @ViewBuilder private var buttons: some View {
+        Button { withAnimation(PanelMotion.spring) { expanded.toggle() } } label: {
+            Image(systemName: expanded ? "chevron.down" : "chevron.up").font(.subheadline.weight(.semibold))
+                .frame(width: 36, height: 30)
+        }
+        .accessibilityLabel(expanded ? "Make smaller" : "Make larger")
+        Button { onClose() } label: {
+            Image(systemName: "xmark.circle.fill").font(.title3).symbolRenderingMode(.hierarchical)
+                .foregroundStyle(.secondary).frame(width: 36, height: 30)
+        }
+        .accessibilityLabel("Close")
     }
 
     /// Up: large; down: compact, further down (or flicked): closed.

@@ -35,7 +35,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, fields, is_dataclass, replace
 from datetime import date
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from urllib.parse import quote, urlparse
 
 from . import __version__, js_bridge
@@ -146,6 +146,7 @@ from .manga import MangaService
 from .manga_mokuro_session import close_all as close_mokuro_sessions
 from .memory_diagnostics import MemoryReporter, memory_step, watch_heavy_imports
 from . import low_ram
+from . import statistics_cache
 from .metadata_cache import MetadataCache
 from .notifications import send_native_notification
 from .permissions import request_folder_access, request_notification_permission
@@ -175,8 +176,12 @@ from .review_episode_due import (
 )
 from .review_actions import action_set_payload, normalize_shortcuts, resolve_wire_grade
 from .review_providers import ReviewOutcomeUnknown
+from .review_unknown import RESOLVE_DELAYS, resolve_unknown_review_later
+from .player_focus import install as install_player_focus, note_deliberate_activation
+from .confusable_words import annotate as annotate_confusables
 from .safe_mode import SafeModeController
 from .word_states import word_state_group
+from .jiten_ruby import ruby_reading
 from .secrets_store import SECRET_MASK, keep_masked_secret, masked_secret
 from .private_files import private_directory
 from .url_credentials import mask_url_password, redact_url_credentials, restore_url_password, same_server
@@ -445,6 +450,13 @@ def _url_credentials_redacted(method: Any) -> Any:
             raise clean from None
 
     return call
+
+
+# How long a sidebar grade with an unknown outcome is resent under its own attempt id
+# (as the reader's STUDY_UNKNOWN_REVIEW_WINDOW_SECONDS).
+SIDEBAR_UNKNOWN_ATTEMPT_SECONDS = 600.0
+# One writer at a time of the shared character-voice file (audiobook-speakers/characters).
+_CHARACTER_PROFILES_LOCK = threading.Lock()
 
 
 class WebAppApi(IPhoneApiMixin):
@@ -1549,6 +1561,7 @@ class WebAppApi(IPhoneApiMixin):
                     backend_errors.append("qbittorrent_unconfirmed")
                 observed_at = now if verified else None
                 paused = qbt_paused if verified else None
+                superseded = False
                 with self._torrent_state_guard():
                     if int(getattr(self, "_torrent_toggle_generation", 0)) == generation and not (
                         self._torrent_enabled_state() and self._downloads_configured()
@@ -1561,8 +1574,12 @@ class WebAppApi(IPhoneApiMixin):
                             "backend_errors": backend_errors,
                         }
                     else:
-                        # Never publish a past Off poll after a newer On/Off.
-                        return self.torrent_traffic_status()
+                        superseded = True
+                if superseded:
+                    # Never publish a past Off poll after a newer On/Off. Asked after the state
+                    # lock is let go: the newer state's answer talks to the clients (seconds,
+                    # during which the toggle itself waited for the lock).
+                    return self.torrent_traffic_status()
         result = {
             "enabled": False,
             "desired_enabled": False,
@@ -1821,7 +1838,41 @@ class WebAppApi(IPhoneApiMixin):
         supervisor = getattr(self, "task_supervisor", None)
         if supervisor is not None:
             supervisor.resume()
+            self._start_app_loops()
         self._start_scheduled_agent()
+
+    def _start_app_loops(self) -> None:
+        """Start again the loops that live as long as the app (daily library copies, reading
+        and listening time, schedule notices, background manga OCR, the memory report).
+
+        A quiesce (a restore, an update's preflight) cancels every task, and resume() only
+        lets new ones in: after a refused update or a restore these never ran again."""
+        supervisor = getattr(self, "task_supervisor", None)
+        if supervisor is None:
+            return
+        loops: dict[str, Callable[[], Callable[..., Any]]] = {
+            "database-daily-snapshot": lambda: self._daily_snapshot_loop,
+            "consumption-runtime-recorder": lambda: self._consumption_runtime_loop,
+            "manga-background-ocr": lambda: self._manga_background_ocr_loop,
+            "personal-schedule-notifications": lambda: self._personal_schedule_notify_loop,
+            "memory-report": lambda: self._memory_reporter.run,
+        }
+        # Only the loops this app started (none of them in safe mode), once a quiesce
+        # stopped them or asked them to stop.
+        rows = supervisor.status()
+        going = {
+            str(row.get("name")) for row in rows if row.get("running") and not row.get("cancel_requested")
+        }
+        for row in rows:
+            name = str(row.get("name") or "")
+            if name not in loops or name in going:
+                continue
+            try:
+                supervisor.start(name=name, target=loops.pop(name)(), pass_cancel_event=True, replace=True)
+            except RuntimeError as exc:  # closed or suspended again meanwhile
+                logger = getattr(self, "logger", None)
+                if logger is not None:
+                    logger.warning("SKIP step=app_loops.start name=%s error=%r", name, str(exc))
 
     def _preserve_playback_processes(self, tree: Any) -> None:
         # Anime launchers run in their own session and own mpv's final save.
@@ -2043,20 +2094,12 @@ class WebAppApi(IPhoneApiMixin):
     def consumption_statistics_query(
         self, scope: dict[str, Any] | None = None, limit: int = 200, offset: int = 0
     ) -> dict[str, Any]:
+        # An answer whose inputs did not change since comes back at once (statistics_cache):
+        # switching periods used to build each one again (1-2 s every time).
         with memory_step(self.logger, "statistics.query"):
-            result = low_ram.worker_or_inline(
-                "statistics_query",
-                {
-                    "config_path": str(self.config_path),
-                    "scope": scope or {},
-                    "limit": int(limit),
-                    "offset": int(offset),
-                },
-                lambda: self.consumption_statistics.query(
-                    scope or {}, journal_limit=int(limit), journal_offset=int(offset)
-                ),
-                use_worker=self._low_ram_workers(),
-                logger=self.logger,
+            result = self._statistics_results().get(
+                statistics_cache.query_key(scope, int(limit), int(offset)),
+                lambda: self._statistics_query_now(scope, int(limit), int(offset)),
             )
         words = (result.get("highlights") or {}).get("words")
         if isinstance(words, dict):
@@ -2065,6 +2108,61 @@ class WebAppApi(IPhoneApiMixin):
                 self.statistics_words_start()
             words["job"] = self.statistics_words_state()
         return result
+
+    def _statistics_query_now(self, scope: dict[str, Any] | None, limit: int, offset: int) -> dict[str, Any]:
+        return low_ram.worker_or_inline(
+            "statistics_query",
+            {
+                "config_path": str(self.config_path),
+                "scope": scope or {},
+                "limit": int(limit),
+                "offset": int(offset),
+            },
+            lambda: self.consumption_statistics.query(
+                scope or {}, journal_limit=int(limit), journal_offset=int(offset)
+            ),
+            use_worker=self._low_ram_workers(),
+            logger=self.logger,
+        )
+
+    def _statistics_results(self) -> statistics_cache.StatisticsCache:
+        cache = self.__dict__.get("statistics_results")
+        if cache is None:
+            with self.__dict__.setdefault("_statistics_results_lock", threading.Lock()):
+                cache = self.__dict__.get("statistics_results")
+                if cache is None:
+                    cache = self.statistics_results = statistics_cache.StatisticsCache(
+                        lambda: statistics_cache.statistics_stamp(self.consumption_statistics.database),
+                        idle_ok=self._statistics_prefetch_allowed,
+                        logger=self.logger,
+                    )
+        return cache
+
+    def _statistics_prefetch_allowed(self) -> bool:
+        """Periods are built ahead only while background work may run (no energy saving,
+        heat or player in front)."""
+        scheduler = getattr(getattr(self, "manager", None), "work_scheduler", None)
+        wait = getattr(scheduler, "background_wait_reason", None)
+        return not (callable(wait) and wait())
+
+    def consumption_statistics_prefetch(
+        self, scope: dict[str, Any] | None = None, limit: int = 200
+    ) -> dict[str, Any]:
+        """The other standard periods of the shown filter, built in the background after the
+        page showed one: the period buttons then answer at once."""
+        shown = dict(scope or {})
+        jobs = []
+        for period in statistics_cache.STANDARD_PERIODS:
+            if period == str(shown.get("period") or "30d"):
+                continue
+            other = {**shown, "period": period, "start_date": "", "end_date": ""}
+            jobs.append(
+                (
+                    statistics_cache.query_key(other, int(limit), 0),
+                    lambda other=other: self._statistics_query_now(other, int(limit), 0),
+                )
+            )
+        return {"ok": True, "queued": self._statistics_results().prefetch(jobs)}
 
     def _low_ram_workers(self) -> bool:
         """Heavy one-off work goes to a worker process (both modes; a real config file, not
@@ -3210,6 +3308,26 @@ class WebAppApi(IPhoneApiMixin):
             if item.video_path.is_file() and not AnimeManager._library_path_is_ignored(item.video_path)
         )
 
+    def _prepared_episode_count(self, media_id: int, japanese_subtitles_required: bool = True) -> int:
+        """Downloaded episodes the menu's episode tools work on (Make audiobook, Episode words):
+        the file finished downloading and its Japanese subtitles are prepared. A title whose
+        only episode was still downloading or waiting for subtitles offered them anyway."""
+        from .episode_words import _has_subtitles
+
+        incomplete: tuple[Path, ...] | None = None
+        count = 0
+        for item in self._build_episodes(int(media_id)):
+            if not item.video_path.is_file() or AnimeManager._library_path_is_ignored(item.video_path):
+                continue
+            if japanese_subtitles_required and not _has_subtitles(item):
+                continue
+            if incomplete is None:
+                incomplete = self._build_incomplete()
+            if self._build_path_within(item.video_path, incomplete):
+                continue
+            count += 1
+        return count
+
     def _anime_payload(self, anime: LibraryAnime, *, relations: bool = True) -> dict[str, Any]:
         """One anime card. Only Planning cards draw the relation tree; others skip it."""
         japanese_subtitles_required = self._build_japanese_subtitles_required(anime.media_id)
@@ -3291,6 +3409,7 @@ class WebAppApi(IPhoneApiMixin):
             "queue_next_count": next_queue_count,
             "queue_franchise_available": franchise_queue_available,
             "local_count": self._local_file_count(anime.media_id),
+            "prepared_count": self._prepared_episode_count(anime.media_id, japanese_subtitles_required),
             "redownload_blocked": self._redownload_blocked_count(anime.media_id),
             "local": (
                 {
@@ -6118,10 +6237,13 @@ class WebAppApi(IPhoneApiMixin):
                     manager_config = getattr(getattr(self, "manager", None), "config", None)
                     if manager_config is not None:
                         manager_config.nyaa.torrents_enabled = previous
-                    self._torrent_ui_version_pending = True
                     ui_state_cache = getattr(self, "_ui_state_cache", None)
                     if ui_state_cache is not None:
                         ui_state_cache.invalidate()
+                if self._torrent_toggle_generation == generation:
+                    # Rolled back and the cache dropped: nothing is pending any more (left
+                    # pending, the Home snapshot was never kept again and every poll rebuilt it).
+                    self._torrent_ui_version_pending = False
             if logger is not None:
                 logger.error(
                     "FAIL torrent.toggle_transition source=persist desired=%s restored=%s error=%r",
@@ -7619,6 +7741,7 @@ class WebAppApi(IPhoneApiMixin):
                             and self.manager.work_scheduler.background_wait_reason() is None
                             and self.manager.work_scheduler.background_wait_reason() is None
                             and self._audiobook_link_kind(book_id) == "none"
+                            and not self._irodori_install_running()
                         ):
                             try:
                                 self.generate_light_novel_tts(book_id)
@@ -8033,21 +8156,8 @@ class WebAppApi(IPhoneApiMixin):
         target_id = int(book_id)
         ids = [target_id]
         try:
-            with self.manager.db.connect() as conn:
-                selected = conn.execute(
-                    "SELECT title,path FROM manga_books WHERE id=?", (target_id,)
-                ).fetchone()
-                if selected is not None:
-                    selected_key = MangaService.series_key(
-                        str(selected["title"] or Path(str(selected["path"] or "")).stem)
-                    )
-                    rows = conn.execute("SELECT id,title,path FROM manga_books").fetchall()
-                    ids = [
-                        int(row["id"])
-                        for row in rows
-                        if MangaService.series_key(str(row["title"] or Path(str(row["path"] or "")).stem))
-                        == selected_key
-                    ] or [target_id]
+            # The series as shown (a volume moved to another series by hand stays).
+            ids = self.manga.series_member_ids(target_id)
         except Exception:
             ids = [target_id]
         self._cancel_manga_ocr_for_deleted(ids)
@@ -9604,7 +9714,7 @@ class WebAppApi(IPhoneApiMixin):
         def reading_of(entry: dict[str, Any]) -> str:
             reading = str(entry.get("reading") or "")
             # Bracket notation 漢字[かんじ]: keep only the kana.
-            return re.sub(r"[\u3400-\u9fff々〆ヶ]+\[([^\]]*)\]", r"\1", reading).replace(" ", "")
+            return ruby_reading(reading).replace(" ", "")
 
         new_pairs = [pair for pair in counts if word_state_group(states.get(pair, "unknown")) == "new"]
         new_pairs.sort(
@@ -10898,6 +11008,10 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
             )
         if not hasattr(self, "_review_gate_due_targets"):
             self._review_gate_due_targets = {}
+        if not hasattr(self, "_review_gate_refused_cards"):
+            # Due cards Jiten will not take a grade for (no review history, suspended):
+            # {(account, card key): monotonic time}. Left out of the episode's target.
+            self._review_gate_refused_cards = {}
         if not hasattr(self, "_review_gate_unavailable"):
             self._review_gate_unavailable = {}
         if not hasattr(self, "_review_gate_candidates"):
@@ -11373,6 +11487,18 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
         logical_episode = int(episode.episode) if episode.episode is not None else 0
         return EpisodeReviewIdentity(int(episode.media_id), logical_episode)
 
+    REVIEW_GATE_REFUSED_SECONDS = 6 * 3600.0
+
+    def _review_gate_refused_keys(self, account_key: str) -> set[str]:
+        refused = getattr(self, "_review_gate_refused_cards", None)
+        if not refused:
+            return set()
+        cutoff = time.monotonic() - self.REVIEW_GATE_REFUSED_SECONDS
+        with self._review_gate_lock:
+            for key in [key for key, at in refused.items() if at < cutoff]:
+                refused.pop(key, None)
+            return {card for (account, card) in refused if account == account_key}
+
     def _review_gate_mark_unavailable(self, video_path: str) -> None:
         # The gate could not issue a review for this episode (provider down, nothing to
         # ask): the play() that follows lets the episode through instead of reopening it.
@@ -11441,6 +11567,11 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
             self._review_gate_mark_unavailable(video_path)
             return failed
 
+        refused = self._review_gate_refused_keys(account_key)
+        if refused:
+            # A due card Jiten refuses a grade for would be offered on every begin and
+            # never counted: the gate stayed closed for good.
+            cards = [card for card in cards if str(card.get("pudgeCardKey") or "") not in refused]
         current_keys = [
             str(card.get("pudgeCardKey") or "") for card in cards if str(card.get("pudgeCardKey") or "")
         ]
@@ -11484,7 +11615,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
             "all_due_episode_words": True,
             "blocking": not progress.granted,
             "granted": progress.granted,
-            "cards": [] if progress.granted else visible,
+            "cards": [] if progress.granted else annotate_confusables(visible, cards),
             "available": len(visible),
             "issued": 0 if progress.granted else len(visible),
             "session_id": "",
@@ -11643,6 +11774,9 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
             token, int(word_id), int(reading_index), str(grade), str(attempt_id)
         )
 
+    def content_review_status(self, token: str) -> dict[str, Any]:
+        return self._content_reviews().status(str(token))
+
     def content_review_undo(self, token: str, word_id: int, reading_index: int) -> dict[str, Any]:
         return self._content_reviews().undo(token, int(word_id), int(reading_index))
 
@@ -11740,7 +11874,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                 }
                 scope = self._review_gate_scope(account_key, identity)
                 self._review_gate_candidates[scope] = issued_keys
-                status["cards"] = issued
+                status["cards"] = annotate_confusables(issued, cached_cards)
                 status["available"] = len(cached_cards)
                 status["issued"] = len(issued)
                 status["session_id"] = cached_session_id
@@ -11774,10 +11908,38 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                 int(status.get("remaining") or status.get("required") or self.config.ui.review_gate_count),
             ),
         )
-        candidates = self.light_novels.strict_review_candidates(
-            required=episode_target,
-            exclude_keys=exclude,
-        )
+        try:
+            candidates = self.light_novels.strict_review_candidates(
+                required=episode_target,
+                exclude_keys=exclude,
+            )
+        except Exception as exc:  # noqa: BLE001 - Jiten down or refusing: no review to give
+            # As with nothing to review (and the due-words gate): the gate only blocks when
+            # it can actually give the review, so the episode plays.
+            with self._review_gate_lock:
+                refreshed = self._review_gate_local_status(video_path)
+                if not refreshed.get("blocking"):
+                    return refreshed
+                refreshed.update(
+                    {
+                        "cards": [],
+                        "available": 0,
+                        "issued": 0,
+                        "blocking": False,
+                        "granted": False,
+                        "reason": "review_unavailable",
+                        "message": str(exc),
+                        "candidate_fetch_ms": round((time.perf_counter() - started) * 1000.0, 1),
+                    }
+                )
+                self._review_gate_mark_unavailable(video_path)
+            self.logger.warning(
+                "SKIP step=review_gate.candidates media_id=%s episode=%s reason=review_unavailable error=%r",
+                identity.media_id,
+                identity.episode,
+                str(exc)[:300],
+            )
+            return refreshed
         candidate_fetch_ms = round((time.perf_counter() - started) * 1000.0, 1)
         cards = [card for card in (candidates.get("cards") or []) if isinstance(card, dict)]
         scope = self._review_gate_scope(account_key, identity)
@@ -11803,7 +11965,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                 str(card.get("pudgeCardKey") or "") for card in issued if str(card.get("pudgeCardKey") or "")
             }
             self._review_gate_candidates[scope] = issued_keys
-            refreshed["cards"] = issued
+            refreshed["cards"] = annotate_confusables(issued, cards)
             refreshed["available"] = len(visible)
             refreshed["issued"] = len(issued)
             refreshed["session_id"] = self._review_gate_prefetch_session_id
@@ -11959,7 +12121,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                 )
                 ranked.append(((0 if anime else 1, age_rank, order), card))
             ranked.sort(key=lambda item: item[0])
-            selected = [card for _rank, card in ranked[:wanted]]
+            selected = annotate_confusables([card for _rank, card in ranked[:wanted]], cards)
             return {
                 "ok": True,
                 "cards": selected,
@@ -12029,9 +12191,32 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
         wire_grade = resolve_wire_grade(
             "jiten", str(getattr(self.light_novels.settings(), "review_mode", "native")), str(grade)
         )
-        result = self.light_novels.strict_review_submit(
-            int(word_id), int(reading_index), wire_grade, attempt_id=str(attempt_id)
-        )
+        # A grade whose outcome stayed unknown may have reached Jiten: the card's next grade
+        # goes under the same attempt id (Jiten answers a repeated id from its cache), not the
+        # page's new one, which Jiten would count as a second review.
+        pair = (int(word_id), int(reading_index))
+        unknown = getattr(self, "_sidebar_unknown_attempts", None)
+        if not isinstance(unknown, dict):
+            unknown = self._sidebar_unknown_attempts = {}
+        earlier = unknown.get(pair)
+        if earlier and time.monotonic() - earlier[1] <= SIDEBAR_UNKNOWN_ATTEMPT_SECONDS:
+            attempt_id = earlier[0]
+        try:
+            result = self.light_novels.strict_review_submit(*pair, wire_grade, attempt_id=str(attempt_id))
+        except ReviewOutcomeUnknown as exc:
+            unknown[pair] = (str(exc.attempt_id or attempt_id), time.monotonic())
+            return {
+                "ok": False,
+                "outcome": "unknown",
+                "attempt_id": str(exc.attempt_id or attempt_id),
+                "message": str(exc),
+            }
+        except JitenUnavailableError:
+            raise  # nothing was sent: an earlier unknown attempt stays
+        except LightNovelError:
+            unknown.pop(pair, None)
+            raise
+        unknown.pop(pair, None)
         self._sidebar_due_last_review = (int(word_id), int(reading_index), time.monotonic())
         lock = getattr(self, "_review_gate_lock", None)
         if lock is not None:
@@ -12174,7 +12359,9 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
             # replacement card on the next begin.
             with self._review_gate_lock:
                 self._review_gate_candidates.get(scope, set()).discard(card_key)
-                if not due_mode:
+                if due_mode and not getattr(exc, "setup_required", False):
+                    self._review_gate_refused_cards[(account_key, card_key)] = time.monotonic()
+                else:
                     self._review_gate_evict_prefetched(account_key, card_key)
             if not due_mode:
                 self._review_gate_refill_if_needed(account_key)
@@ -12200,6 +12387,17 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                 card_key,
                 (time.perf_counter() - submit_started) * 1000.0,
                 str(exc.attempt_id)[:80],
+            )
+            self._review_gate_resolve_unknown(
+                progress_store,
+                account_key,
+                identity,
+                required=max(0 if due_mode else 1, int(status["required"])),
+                card_key=card_key,
+                word_id=int(word_id),
+                reading_index=int(reading_index),
+                grade=str(grade),
+                unknown=exc,
             )
             return {
                 **updated,
@@ -12242,6 +12440,58 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
             result.get("mutation_ms") if isinstance(result, dict) else None,
         )
         return {**updated, "ok": True, "outcome": "confirmed", "review": result}
+
+    # Checks of a grade whose outcome stayed unknown (seconds after it failed).
+    REVIEW_UNKNOWN_RESOLVE_DELAYS: tuple[float, ...] = RESOLVE_DELAYS
+
+    def _review_gate_resolve_unknown(
+        self,
+        store: Any,
+        account_key: str,
+        identity: Any,
+        *,
+        required: int,
+        card_key: str,
+        word_id: int,
+        reading_index: int,
+        grade: str,
+        unknown: ReviewOutcomeUnknown,
+    ) -> None:
+        """Count a grade whose outcome stayed unknown once Jiten shows it landed (or
+        once it is sent again); the gate page picks the new count up by itself."""
+
+        def still_unknown() -> bool:
+            with self._review_gate_lock:
+                return card_key in store.status(account_key, identity, required=required).unknown_card_keys
+
+        def confirm(_result: dict[str, Any]) -> None:
+            with self._review_gate_lock:
+                if card_key not in store.status(account_key, identity, required=required).unknown_card_keys:
+                    return
+                progress = store.mark_confirmed(account_key, identity, required=required, card_key=card_key)
+            self.logger.info(
+                "EVENT review_gate.unknown_counted media_id=%s episode=%s card=%s completed=%s required=%s granted=%s",
+                identity.media_id,
+                identity.episode,
+                card_key,
+                progress.completed,
+                progress.required,
+                progress.granted,
+            )
+
+        resolve_unknown_review_later(
+            self.light_novels,
+            self.logger,
+            word_id=int(word_id),
+            reading_index=int(reading_index),
+            grade=str(grade),
+            unknown=unknown,
+            still_unknown=still_unknown,
+            confirm=confirm,
+            label=f"gate={identity.media_id}:{identity.episode}",
+            expected_account_key=account_key,
+            delays=tuple(self.REVIEW_UNKNOWN_RESOLVE_DELAYS),
+        )
 
     def review_gate_undo(
         self,
@@ -12594,6 +12844,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                     and irodori.irodori_tts_auto_generate
                     and self.manager.work_scheduler.background_wait_reason() is None
                     and self._audiobook_link_kind(int(book["id"])) == "none"
+                    and not self._irodori_install_running()
                 ):
                     self.generate_light_novel_tts(int(book["id"]))
             except Exception as exc:
@@ -14186,6 +14437,17 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                 if complete:
                     return sorted(resolved, key=lambda path: str(path).casefold())
                 return []
+            if resolved:
+                # Some of the selected files are there, not all: it waits for the rest (the
+                # heuristic below, for downloads made before manifests, took 12 tracks of
+                # a 20-track volume as the whole volume).
+                self.logger.info(
+                    "LN audiobook recovery waits for selected files book_id=%s found=%s of=%s",
+                    int(book.get("id") or 0),
+                    len(resolved),
+                    expected_count,
+                )
+                return []
 
         # Recovery of pre-v160 downloads has no manifest.  First isolate the
         # exact series subtree so ``新説 狼と香辛料 / 狼と羊皮紙`` cannot be
@@ -14265,9 +14527,21 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
             views = destination / ".pudge-volume-import"
             views.mkdir(parents=True, exist_ok=True)
             import_root = Path(tempfile.mkdtemp(prefix="view-", dir=str(views)))
-            for index, source in enumerate(audio_paths):
-                target = import_root / f"{index:04d}-{source.name}"
-                os.link(source, target)
+            try:
+                for index, source in enumerate(audio_paths):
+                    target = import_root / f"{index:04d}-{source.name}"
+                    try:
+                        os.link(source, target)
+                    except OSError:
+                        # exFAT and SMB shares have no hard links: a symbolic link names the
+                        # same file (the import never succeeded and left a view per retry).
+                        os.symlink(source, target)
+                return self.audiobooks.import_folder(
+                    import_root, auto_link=False, prepare_transcription=False, title_override=volume_title
+                )
+            except BaseException:
+                shutil.rmtree(import_root, ignore_errors=True)
+                raise
         return self.audiobooks.import_folder(
             import_root, auto_link=False, prepare_transcription=False, title_override=volume_title
         )
@@ -17557,9 +17831,15 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
             return self._start_irodori_install_job(update=False)
         with self._irodori_tts_lock:
             generating = any(thread.is_alive() for thread in self._irodori_tts_threads.values())
-        if generating:
-            raise RuntimeError(err("setup.irodoriUpdateWhileGenerating"))
-        return self._start_irodori_install_job(update=True)
+            if generating:
+                raise RuntimeError(err("setup.irodoriUpdateWhileGenerating"))
+            # Started under the generation lock: a generation asked for meanwhile waits for
+            # it and then sees the update running (_start_light_novel_tts).
+            return self._start_irodori_install_job(update=True)
+
+    def _irodori_install_running(self) -> bool:
+        thread = getattr(self, "_irodori_install_thread", None)
+        return bool(thread is not None and thread.is_alive())
 
     def _start_irodori_install_job(self, *, update: bool) -> dict[str, Any]:
         with self._irodori_install_lock:
@@ -18257,7 +18537,23 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
         return result
 
     @staticmethod
-    def _write_audiobook_character_profiles(path: Path, profiles: dict[int, dict[str, str]]) -> None:
+    def _write_audiobook_character_profiles(
+        path: Path, profiles: dict[int, dict[str, str]], *, prefer_stored: bool = False
+    ) -> None:
+        """Characters other writers stored meanwhile are kept (one generation runs per book,
+        each read the file minutes earlier: the last one dropped the others' voices).
+        ``prefer_stored``: a character stored meanwhile keeps its voice, and ``profiles``
+        takes it (one character, one voice across books); otherwise ``profiles`` wins
+        (an imported markup is the user's choice)."""
+        with _CHARACTER_PROFILES_LOCK:
+            stored = WebAppApi._read_audiobook_character_profiles(path)
+            for character_id, value in stored.items():
+                if character_id not in profiles or prefer_stored:
+                    profiles[character_id] = dict(value)
+            WebAppApi._write_audiobook_character_profiles_file(path, profiles)
+
+    @staticmethod
+    def _write_audiobook_character_profiles_file(path: Path, profiles: dict[int, dict[str, str]]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "schema": 1,
@@ -18606,7 +18902,13 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                     str(context["series_title"]),
                 )
             if global_changed:
-                self._write_audiobook_character_profiles(character_profiles_path, character_profiles)
+                # A generation of another book may have given the same character a voice
+                # meanwhile: the stored voice wins, and this chapter is voiced with it.
+                self._write_audiobook_character_profiles(
+                    character_profiles_path, character_profiles, prefer_stored=True
+                )
+                for unit_id, value in list(assignments.items()):
+                    assignments[unit_id] = normalize_assignment(value)
             if llm_available and missing:
                 chapter_cache.write_text(
                     json.dumps(
@@ -18910,7 +19212,12 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                         text_parts = self._audiobook_speaker_parts(
                             book_id=book_id,
                             book_title=str(source.get("title") or "Light Novel"),
-                            chapter_index=index,
+                            # The chapter's own index, as the imported speaker markup is saved
+                            # under (the file number ``index`` counts from 1 and skips empty
+                            # chapters: no imported voice was ever found).
+                            chapter_index=(
+                                int(chapter["index"]) if chapter.get("index") is not None else index - 1
+                            ),
                             chapter_text=chapter_text,
                             base_caption=str(runtime.get("caption") or ""),
                             known_characters=known_characters,
@@ -19180,6 +19487,10 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                     "job_id": job_id,
                     "job": self._irodori_tts_status(book_id, paired_audio=paired),
                 }
+            if runtime.get("provider") == "irodori" and self._irodori_install_running():
+                # Irodori is being installed or updated: its server was stopped mid-chapter
+                # and its environment rewritten under the generation.
+                raise LightNovelError(err("setup.irodoriGenerateWhileUpdating"))
             source = self.light_novels.tts_source(book_id)
             chapters = list(source.get("chapters") or [])
             total_characters = sum(len(str(chapter.get("text") or "")) for chapter in chapters)
@@ -21562,6 +21873,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                 supervisor_lingering = supervisor.quiesce(timeout=5.0)
                 if supervisor_lingering:
                     supervisor.resume()
+                    self._start_app_loops()
                     self._start_scheduled_agent()
                     return {
                         "ok": False,
@@ -21573,6 +21885,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                 manga_lingering = self._quiesce_manga_ocr(timeout=5.0)
                 if manga_lingering:
                     supervisor.resume()
+                    self._start_app_loops()
                     self._start_scheduled_agent()
                     return {
                         "ok": False,
@@ -21621,6 +21934,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                             self._reload_runtime_services_after_restore()
                     finally:
                         supervisor.resume()
+                        self._start_app_loops()
                         self._start_scheduled_agent()
                         self._restoring = False
 
@@ -21630,7 +21944,6 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                         target=self.audiobooks.resume_pending_transcriptions,
                         replace=True,
                     )
-                    self._start_daily_snapshots()
                 self.logger.info(
                     "DONE step=backup.restore path=%r undo=%r iphone_identity=%s mac=%s",
                     str(source),
@@ -23491,6 +23804,7 @@ def _install_macos_app_delegate_proxy(
                 # The flag describes all application windows, including a
                 # minimized main window or a visible companion. A Dock/Finder
                 # reopen should always bring back the main Pudge window.
+                note_deliberate_activation()
                 lifecycle.reopen()
                 handler = getattr(original_delegate, "applicationShouldHandleReopen_hasVisibleWindows_", None)
                 if callable(handler):
@@ -23511,6 +23825,9 @@ def _install_macos_app_delegate_proxy(
         BrowserView._shared_app_delegate = proxy
         application.setDelegate_(proxy)
         api.logger.info("EVENT app.macos_close_to_hide installed=true")
+        # Cmd+Tab to Pudge brings the video back when it was in front last (no window here:
+        # this process is the Pudge in the Dock only while the window process is not running).
+        install_player_focus(root_pid=os.getpid(), log=api.logger.info)
         return True
     except Exception:
         api.logger.exception("FAIL step=app.macos_close_to_hide")
@@ -23592,6 +23909,7 @@ _INSTANCE_LOCK: Any = None
 
 def _focus_main_window(api: "WebAppApi") -> None:
     """Bring the running window forward for a second launch."""
+    note_deliberate_activation()
     lifecycle = getattr(api, "_macos_window_lifecycle", None)
     if lifecycle is not None:
         lifecycle.reopen()
@@ -23610,6 +23928,20 @@ def _focus_main_window(api: "WebAppApi") -> None:
         except Exception as exc:  # noqa: BLE001 - showing the window is enough
             api.logger.info("FALLBACK step=app.activate error=%r", str(exc))
     api.logger.info("EVENT app.focus_request_from_second_launch")
+
+
+def _launch_after_damage(config_path: Path, error: sqlite3.DatabaseError) -> "WebAppApi | None":
+    """A damaged library ended the launch before any window or Safe Mode existed: offer the
+    local copies with a native alert, then start again (None: the user quit)."""
+    from .damaged_library import library_damage, recover_damaged_library
+
+    database_path = load_config(config_path, resolve_secrets=False).library.database_path
+    damage = library_damage(database_path)
+    if not damage:
+        raise error  # not a damaged file (a full disk, a lock): the error stands
+    if not recover_damaged_library(database_path, damage):
+        return None
+    return WebAppApi(config_path)
 
 
 def launch_web_app(config_path: Path) -> int:
@@ -23636,21 +23968,31 @@ def launch_web_app(config_path: Path) -> int:
     except ImportError as exc:
         raise RuntimeError(err("setup.pywebviewMissing")) from exc
 
-    try:
-        api = WebAppApi(config_path)
-    except sqlite3.DatabaseError:
-        # A damaged library ended the launch before any window or Safe Mode
-        # existed: offer the local copies with a native alert, then start again.
-        from .damaged_library import library_damage, recover_damaged_library
+    from .database import LibraryDiskAbsent
 
-        database_path = load_config(config_path, resolve_secrets=False).library.database_path
-        damage = library_damage(database_path)
-        if not damage:
-            raise  # not a damaged file (a full disk, a lock): the error stands
-        if not recover_damaged_library(database_path, damage):
-            return 1
-        api = WebAppApi(config_path)
+    while True:
+        try:
+            api = WebAppApi(config_path)
+            break
+        except LibraryDiskAbsent as absent:
+            # The library is on a disk that is not connected: nothing is created on the
+            # system disk; connect it and try again, or quit.
+            from .damaged_library import native_choice
+
+            choice = native_choice(
+                t("web.libraryDiskAbsentTitle"),
+                t("web.libraryDiskAbsent", path=str(absent.path)),
+                [t("web.libraryDiskAbsentRetry"), t("web.damagedLibraryQuit")],
+            )
+            if choice != 0:
+                return 1
+        except sqlite3.DatabaseError as error:
+            api = _launch_after_damage(config_path, error)
+            if api is None:
+                return 1
+            break
     _set_macos_runtime_identity()
+
     with timed_step(api.logger, "app.asset_server"):
         server, base_url = _start_asset_server(api)
     api.asset_base = base_url

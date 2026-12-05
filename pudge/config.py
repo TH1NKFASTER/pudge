@@ -489,12 +489,26 @@ def _section(data: dict[str, Any], name: str) -> dict[str, Any]:
     return _TypedSection(value if isinstance(value, dict) else {}, name)
 
 
+def _folder_list(paths: dict[str, Any], key: str) -> list[Any] | None:
+    """A folder list setting, or None when absent or not a list of strings.
+
+    A string ("~/Downloads" for ["~/Downloads"]) was read character by character: "~"
+    the home folder, "/" the disk root, each letter a folder, and saved back so."""
+    value = paths.get(key)
+    if value is None:
+        return None
+    if isinstance(value, list) and all(isinstance(item, (str, Path)) for item in value):
+        return value
+    _config_warning(f"paths.{key} must be a list of folders; it is ignored")
+    return None
+
+
 def _load_subtitle_dirs(paths: dict[str, Any]) -> list[Path]:
     """Load explicit subtitle folders without reviving the old implicit Downloads default."""
-    explicit = paths.get("subtitle_dirs")
+    explicit = _folder_list(paths, "subtitle_dirs")
     if explicit is not None:
         return [_expand_path(p) for p in explicit]
-    legacy = [_expand_path(p) for p in paths.get("download_dirs", [])]
+    legacy = [_expand_path(p) for p in (_folder_list(paths, "download_dirs") or [])]
     implicit_downloads = _expand_path(Path.home() / "Downloads")
     return [path for path in legacy if path != implicit_downloads]
 
@@ -508,14 +522,14 @@ def _load_watched_media_dirs(paths: dict[str, Any]) -> list[Path]:
     new unambiguous key and only keep the v0.6.37 value when it is clearly
     distinct from the configured subtitle folders.
     """
-    explicit = paths.get("watched_media_dirs")
+    explicit = _folder_list(paths, "watched_media_dirs")
     if explicit is not None:
         return [_expand_path(p) for p in explicit]
 
-    legacy = [_expand_path(p) for p in paths.get("download_dirs", [])]
+    legacy = [_expand_path(p) for p in (_folder_list(paths, "download_dirs") or [])]
     if not legacy:
         return []
-    subtitle_raw = paths.get("subtitle_dirs")
+    subtitle_raw = _folder_list(paths, "subtitle_dirs")
     if subtitle_raw is None:
         return []
     subtitle = [_expand_path(p) for p in subtitle_raw]

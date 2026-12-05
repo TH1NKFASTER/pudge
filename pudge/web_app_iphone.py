@@ -107,6 +107,15 @@ class IPhoneApiMixin:
             )
             # Light-novel covers ("covers/<file>") live in the library cover cache.
             service.cover_dirs = [Path(self.config.library.cover_cache_dir).expanduser()]
+            # Listening on the Mac before access was turned on becomes the shared place before
+            # the first phone checkpoint can be accepted over it.
+            service.api = self
+            try:
+                moved = service.reconcile_mac_places()
+                if moved:
+                    self.logger.info("EVENT iphone.mac_places_reconciled books=%s", moved)
+            except Exception as exc:  # noqa: BLE001 - the phone server starts anyway
+                self.logger.warning("FAIL step=iphone.reconcile_mac_places error=%r", str(exc)[:300])
         server, thread, pin = start_iphone_server(service)
         service.audiobooks = self.audiobooks
         service.api = self

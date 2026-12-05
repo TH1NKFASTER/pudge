@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import subprocess
 import tempfile
+import threading
 import time
 import zipfile
 from pathlib import Path
@@ -30,6 +31,7 @@ BOOK_ARCHIVE_LIMIT = 4 * 1024 * MB
 SUBTITLE_ARCHIVE_LIMIT = 1024 * MB
 
 _CHUNK = MB
+_BOUNDED_COMPRESSION = frozenset({zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED})
 
 
 class ArchiveTooLargeError(ValueError):
@@ -73,6 +75,11 @@ def _checked_info(
     budget: ArchiveBudget | None,
 ) -> zipfile.ZipInfo:
     info = _member_info(archive, member)
+    if info.compress_type not in _BOUNDED_COMPRESSION:
+        # zipfile does not bound what one LZMA or BZIP2 read unpacks to (a few kB of a
+        # false-sized member reached 1.2 GB); EPUB and CBZ use deflate or no compression.
+        name = info.filename.rsplit("/", 1)[-1] or info.filename
+        raise ArchiveTooLargeError(err("archive.memberCompression", name=name))
     if info.file_size > limit:
         raise _too_large(info, limit)
     if budget is not None:
@@ -108,16 +115,11 @@ def read_member(
     limit: int,
     budget: ArchiveBudget | None = None,
 ) -> bytes:
-    """``ZipFile.read`` that refuses a member unpacking to more than ``limit`` bytes."""
-    info = _checked_info(archive, member, limit, budget)
-    # ZipFile stops reading at the declared size (a member holding more fails its
-    # CRC check), so this read is bounded; the length is checked again regardless.
-    data = archive.read(member)
-    if len(data) > limit:
-        raise _too_large(info, limit)
-    if budget is not None:
-        budget.take(len(data))
-    return data
+    """``ZipFile.read`` that refuses a member unpacking to more than ``limit`` bytes.
+
+    Read in chunks: ZipFile.read() unpacks the whole compressed stream in one call before
+    it cuts to the declared size, so a member declaring 10 bytes took 1.2 GB."""
+    return b"".join(_chunks(archive, member, limit, budget))
 
 
 def extract_member(
@@ -128,15 +130,19 @@ def extract_member(
     limit: int,
     budget: ArchiveBudget | None = None,
 ) -> int:
-    """Copy one member to ``destination`` with the same cap; no partial file is left behind."""
+    """Copy one member to ``destination`` with the same cap; no partial file is left behind.
+    It is written under a temporary name and renamed when whole, so a process killed
+    halfway (or a second extraction at once) never leaves a cut file at ``destination``."""
     written = 0
+    partial = destination.with_name(f".{destination.name}.{os.getpid()}-{threading.get_ident()}.part")
     try:
-        with destination.open("wb") as handle:
+        with partial.open("wb") as handle:
             for chunk in _chunks(archive, member, limit, budget):
                 handle.write(chunk)
                 written += len(chunk)
+        os.replace(partial, destination)
     except BaseException:
-        destination.unlink(missing_ok=True)
+        partial.unlink(missing_ok=True)
         raise
     return written
 

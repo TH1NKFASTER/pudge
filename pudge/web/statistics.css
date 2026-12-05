@@ -107,10 +107,21 @@
   .stats-table td[data-label]::before{content:attr(data-label);display:block;color:var(--muted);font-size:10px;text-transform:uppercase;letter-spacing:.04em}
 }
 /* Word lists (episode_words.js): the "Episode words" dialog and "Met often, not in deck". */
-.word-list-row{grid-template-columns:auto minmax(4em,1fr) minmax(0,1fr) minmax(0,2fr) auto;cursor:pointer}
-.word-list-row>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ln-nyaa-row.word-list-row{grid-template-columns:auto 2.9em minmax(5em,13em) minmax(0,1fr) auto;gap:8px;align-items:center;cursor:pointer}
+.ln-nyaa-row.word-list-row>input{margin:0}
+.word-list-row>span{min-width:0}
+.word-list-row .word-list-count{font-variant-numeric:tabular-nums;color:var(--muted);text-align:left;white-space:nowrap}
+.word-list-row .word-list-word{display:flex;flex-direction:column;overflow:hidden}
+.word-list-row .word-list-word .title{font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.word-list-row .word-list-reading{color:var(--muted);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.word-list-row .word-list-meaning{display:flex;flex-direction:column;overflow:hidden}
+.word-list-row .word-list-gloss{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;filter:blur(5px);transition:filter .12s}
+.word-list-row .word-list-meaning:hover .word-list-gloss{filter:none}
 .word-list-row .word-list-sources{display:block;color:var(--muted);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .word-list-row.unnamed .title{font-style:italic}
+.word-list-row .word-list-grades{display:flex;gap:4px;opacity:.55}
+.word-list-row:hover .word-list-grades,.word-list-row .word-list-grades:focus-within{opacity:1}
+.word-list-row .word-list-grade{min-height:26px;padding:2px 8px;border-radius:6px;font-size:12px;border-width:1px;border-style:solid}
 .episode-words-picker{margin:0 0 8px}
 .episode-words-notes button{margin-left:6px}
 .stats-met-words{min-width:0;padding:14px;border:1px solid var(--line);border-radius:12px;background:var(--panel)}
@@ -120,3 +131,6 @@
 .stats-met-list{max-height:420px;overflow:auto;margin:8px 0;border-top:1px solid var(--line)}
 .stats-met-actions{display:flex;gap:8px;margin:6px 0}
 .stats-met-notes{margin:4px 0}
+
+.word-list-add-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.word-list-add-row>*{margin:0}

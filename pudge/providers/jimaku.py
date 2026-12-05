@@ -59,7 +59,7 @@ ARCHIVE_EXTENSIONS = {".zip", ".7z", ".rar"}
 # the first minute and then settles at one network request every ~3 seconds.
 JIMAKU_LOCAL_REQUESTS_PER_MINUTE = 20.0
 JIMAKU_LOCAL_BURST_CAPACITY = 4.0
-ARCHIVE_EXTRACT_CACHE_SCHEMA = 1
+ARCHIVE_EXTRACT_CACHE_SCHEMA = 2  # 2: every episode of a pack is listed
 # A download larger than this stops (an archive is never unpacked past this size either).
 JIMAKU_DOWNLOAD_LIMIT = SUBTITLE_ARCHIVE_LIMIT
 
@@ -197,7 +197,9 @@ def unpack_archive(
     commands: list[list[str]] = []
     bsdtar = find_bsdtar()
     if bsdtar:
-        selected = [_bsdtar_pattern(name) for name in members] if members is not None else []
+        # "--" ends the options: a member named "--use-compress-program=…" (a name from the
+        # archive, i.e. from whoever made it) is a name, never an option that runs a program.
+        selected = ["--", *(_bsdtar_pattern(name) for name in members)] if members is not None else []
         commands.append([bsdtar, "-xf", str(path), "-C", str(root), *selected])
     sevenzip = find_7zip()
     if sevenzip:
@@ -279,6 +281,7 @@ _EPISODE_RANGE_PATTERNS = (
 )
 
 
+_EPISODE_MARKER_AFTER_RE = re.compile(r"\s-\s*(?!(?:19|20)\d{2}\b)\d{1,4}(?:v\d+)?(?:[\s._~-]|$)")
 _DATE_RE = re.compile(r"(?<!\d)(?:\d{4}[-./]\d{1,2}[-./]\d{1,2}|\d{1,2}[-./]\d{1,2}[-./]\d{4})(?!\d)")
 _RANGE_BRACKET_RE = re.compile(r"\[[^\]]*\]")
 
@@ -290,6 +293,15 @@ def _range_starts_in_title(name: str, match: re.Match[str], title: str) -> bool:
         return False
     prefix = _RANGE_BRACKET_RE.sub(" ", name[: match.start("start")])
     return normalize_title(prefix + " " + match.group("start")) == wanted
+
+
+def _own_episode_range(name: str, episode: int | None) -> tuple[int, int] | None:
+    """The file's span, unless its own episode number is outside it: then the "range" is
+    a numbered title ("[Erai-raws] Ranma 1-2 (2024) - 05" is episode 5, not 1-2)."""
+    span = explicit_episode_range(name)
+    if span is not None and episode is not None and not span[0] <= int(episode) <= span[1]:
+        return None
+    return span
 
 
 def explicit_episode_range(name: str) -> tuple[int, int] | None:
@@ -314,6 +326,10 @@ def explicit_episode_range(name: str) -> tuple[int, int] | None:
             if not (0 <= start <= 500 and 0 <= end <= 500) or start > end:
                 continue
             if index == len(_EPISODE_RANGE_PATTERNS) - 1:
+                if _EPISODE_MARKER_AFTER_RE.search(masked, match.end()):
+                    # "[Erai-raws] Ranma 1-2 (2024) - 05": the pair is part of the name,
+                    # " - 05" the episode (as nyaa.release_episode_range reads it).
+                    continue
                 title = title or parse_anime_filename(name).title
                 if _range_starts_in_title(masked, match, title):
                     continue
@@ -354,7 +370,16 @@ def _parse_timestamp(value: str) -> int | None:
 
 def _safe_name(value: str) -> str:
     value = re.sub(r"[\\/:*?\"<>|]", "_", value)
-    return value[:220] or "subtitle"
+    # macOS caps a file name at 255 bytes: a long Japanese name passes 220 characters
+    # at about 80, and the write failed. Cut by UTF-8 bytes, keeping the extension.
+    if len(value.encode("utf-8")) > 200:
+        suffix = Path(value).suffix
+        if len(suffix.encode("utf-8")) > 16:
+            suffix = ""
+        stem = value[: len(value) - len(suffix)] if suffix else value
+        room = 200 - len(suffix.encode("utf-8"))
+        value = stem.encode("utf-8")[:room].decode("utf-8", errors="ignore") + suffix
+    return value or "subtitle"
 
 
 def jimaku_download_dir(cache_dir: Path, item: JimakuFile) -> Path:
@@ -701,6 +726,17 @@ class JimakuClient:
                 # HTTP status errors are deterministic enough that retrying them
                 # immediately only creates extra load. DNS/connect failures are
                 # handled by the retry branch above.
+                response = getattr(exc, "response", None) if isinstance(exc, httpx.HTTPStatusError) else None
+                if stale_payload is not None and response is not None and response.status_code >= 500:
+                    # Jimaku is down: the last answer, like a network failure gets.
+                    count = len(stale_payload) if isinstance(stale_payload, list) else 1
+                    self.logger.warning(
+                        "FALLBACK step=jimaku.http path=%s cache=stale count=%s status=%s",
+                        path,
+                        count,
+                        response.status_code,
+                    )
+                    return stale_payload
                 raise JimakuError(err("jimaku.api", error=exc)) from exc
             except ValueError as exc:
                 raise JimakuError(err("jimaku.api", error=exc)) from exc
@@ -853,7 +889,7 @@ class JimakuClient:
         exact = 0
         for item in unfiltered:
             parsed_episode = parse_anime_filename(item.name).episode
-            episode_range = explicit_episode_range(item.name)
+            episode_range = _own_episode_range(item.name, parsed_episode)
             if parsed_episode in aliases:
                 local.setdefault(item.url, item)
                 exact += 1
@@ -921,8 +957,13 @@ class JimakuClient:
         prefer_srt: bool = True,
         expected_airing_at: int | None = None,
         alternative_episodes: tuple[int, ...] = (),
+        own_titles: tuple[str, ...] = (),
     ) -> list[JimakuFile]:
+        """``own_titles``: the AniList titles of the entry these files are listed under, when
+        it is the requested one. A file named with one of them counts that entry's episodes
+        itself: its "S01" is not the first season of the series."""
         aliases = {int(value) for value in alternative_episodes if int(value) > 0}
+        own_names = {normalize_title(value) for value in own_titles if len(normalize_title(value or "")) >= 6}
         if identity.episode is not None:
             aliases.add(int(identity.episode))
         video_tags = release_tokens(video.name)
@@ -930,7 +971,7 @@ class JimakuClient:
             parsed = parse_anime_filename(item.name)
             similarity = title_similarity(identity.title, parsed.title)
             score = similarity * 0.32
-            episode_range = explicit_episode_range(item.name)
+            episode_range = _own_episode_range(item.name, parsed.episode)
             season_hint = explicit_season_hint(item.name, identity.title)
             item.details = {
                 "parsed_title": parsed.title,
@@ -941,6 +982,15 @@ class JimakuClient:
                 "title_similarity": round(similarity, 2),
             }
             if (
+                season_hint == 1
+                and identity.season is not None
+                and int(identity.season) > 1
+                and normalize_title(parsed.title) in own_names
+            ):
+                # "本好きの下剋上.領主の養女.S01E06" (TVer) under "Honzuki no Gekokujou: Ryoushu
+                # no Youjo": the entry's own title, numbered from 1 as a series of its own.
+                item.details["season_match"] = "own_title"
+            elif (
                 identity.season is not None
                 and season_hint is not None
                 and int(season_hint) != int(identity.season)
@@ -1185,7 +1235,9 @@ def _extract_archive_all(
                     and parsed.episode not in aliases
                 ):
                     continue
-                member_key = f"{name}\0{archive_size}\0{archive_mtime_ns}"
+                # Without the extension: a VobSub X.idx and its X.sub keep one prefix,
+                # so the .idx finds its .sub next to it.
+                member_key = f"{Path(name).with_suffix('')}\0{archive_size}\0{archive_mtime_ns}"
                 digest = hashlib.sha1(member_key.encode("utf-8", errors="ignore")).hexdigest()[:8]
                 output = output_dir / f"{digest}_{_safe_name(Path(name).name)}"
                 if not output.exists() or output.stat().st_size == 0:
@@ -1217,6 +1269,8 @@ def _copy_extracted_subtitles(
     output_dir: Path,
     prefer_srt: bool,
     allowed_episodes: tuple[int, ...] = (),
+    *,
+    every_episode: bool = False,
 ) -> list[tuple[Path, str, float]]:
     aliases = {int(value) for value in allowed_episodes if int(value) > 0}
     if identity.episode is not None:
@@ -1230,13 +1284,24 @@ def _copy_extracted_subtitles(
         if is_macos_metadata_path(display_name):
             continue
         parsed = parse_anime_filename(display_name)
-        if identity.episode is not None and parsed.episode is not None and parsed.episode not in aliases:
+        if (
+            not every_episode
+            and identity.episode is not None
+            and parsed.episode is not None
+            and parsed.episode not in aliases
+        ):
             continue
         score = _archive_member_score(display_name, identity, video, prefer_srt, allowed_episodes)
-        digest = hashlib.sha1(display_name.encode("utf-8", errors="ignore")).hexdigest()[:8]
+        stem_name = str(Path(display_name).with_suffix(""))
+        digest = hashlib.sha1(stem_name.encode("utf-8", errors="ignore")).hexdigest()[:8]
         output = output_dir / f"{digest}_{_safe_name(source.name)}"
         if not output.exists() or output.stat().st_size == 0:
-            shutil.copyfile(source, output)
+            partial = output.with_name(f".{output.name}.{os.getpid()}.part")
+            try:
+                shutil.copyfile(source, partial)
+                os.replace(partial, output)
+            finally:
+                partial.unlink(missing_ok=True)
         suffix = output.suffix.casefold()
         if suffix in IMAGE_SUBTITLE_EXTENSIONS or is_japanese_subtitle(output):
             extracted.append((output, display_name, score))
@@ -1370,14 +1435,26 @@ def _extract_7z_all(
             # The whole archive is unpacked here, so the tool is stopped once the
             # folder outgrows the limit; the temporary folder is removed either way.
             unpack_archive(path, root, limit=SUBTITLE_ARCHIVE_LIMIT, timeout=120)
-            results = _copy_extracted_subtitles(
-                root, identity, video, output_dir, prefer_srt, allowed_episodes
+            # Every episode's subtitles are kept and listed: a season pack serves
+            # all its episodes from the cache, not only the first one prepared.
+            every = _copy_extracted_subtitles(
+                root, identity, video, output_dir, prefer_srt, allowed_episodes, every_episode=True
             )
             members = [
                 {"display_name": display_name, "output_name": output.name}
-                for output, display_name, _score in results
+                for output, display_name, _score in every
             ]
             _write_archive_extract_manifest(path, members)
+            aliases = {int(value) for value in allowed_episodes if int(value) > 0}
+            if identity.episode is not None:
+                aliases.add(int(identity.episode))
+            results = [
+                row
+                for row in every
+                if identity.episode is None
+                or (episode := parse_anime_filename(row[1]).episode) is None
+                or episode in aliases
+            ]
             configure_logging().info(
                 "RESULT step=jimaku.archive_extract path=%s cache=write members=%s",
                 path,

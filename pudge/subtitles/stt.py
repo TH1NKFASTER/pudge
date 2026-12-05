@@ -241,9 +241,15 @@ def prepare_japanese_stt_reference(
     audio_stream_index, audio_stream = _select_japanese_audio_stream(video, ffprobe_path)
     content_fingerprint = _sampled_content_fingerprint(video)
     if str(ffprobe_path or "").strip() and audio_stream_index is None:
+        # ffprobe that did not answer (a busy or sleeping disk, a timeout) is tried again
+        # later; only a file with no usable audio track is a final answer.
+        probe_failed = str(audio_stream.get("selection_reason") or "") in {
+            "ffprobe_failed",
+            "ffprobe_invalid_json",
+        }
         return None, {
             "available": False,
-            "reason": "japanese_audio_stream_unavailable",
+            "reason": "audio_probe_failed" if probe_failed else "japanese_audio_stream_unavailable",
             "video_content_fingerprint": content_fingerprint,
             "audio_stream": audio_stream,
         }

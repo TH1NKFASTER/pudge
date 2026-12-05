@@ -20,7 +20,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from .i18n import t
+from .i18n import err, t
 
 _LOG = logging.getLogger("pudge.damaged_library")
 
@@ -95,7 +95,9 @@ def _salvage_tables(source: Path, target: Path) -> None:
     tables only (NOT INDEXED; "WHERE true" turns off SQLite's page-copying
     transfer, which would copy the damaged index too).
     """
-    with closing(sqlite3.connect(target, isolation_level=None)) as new:
+    # uri=True: without it the "file:...?mode=ro" name below is a plain file name on SQLite
+    # builds without URI names by default, and this repair never worked there.
+    with closing(sqlite3.connect(target, isolation_level=None, uri=True)) as new:
         new.execute("ATTACH DATABASE ? AS damaged", (source.resolve().as_uri() + "?mode=ro",))
         objects = new.execute(
             "SELECT type,name,sql FROM damaged.sqlite_master "
@@ -220,6 +222,10 @@ def recover_damaged_library(
         except (sqlite3.Error, ValueError, OSError, RuntimeError) as exc:
             failure = exc
             _LOG.warning("FAIL step=app.library_restore copy=%s error=%r", snapshot["path"], str(exc))
+            if str(exc) == err("backup.helpersBusy"):
+                # A helper still writing is no fault of this copy: an older copy would be put
+                # back instead of the newest (a day of the library lost without a word).
+                break
             continue
         _LOG.warning(
             "EVENT app.library_restored copy=%s undo=%s", snapshot["path"], result.get("undo_snapshot")

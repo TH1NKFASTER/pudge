@@ -86,6 +86,20 @@ class FakeTorrentClient:
     def start(self, _torrent_hash: str) -> None:
         pass
 
+    def lookup_torrent(self, torrent_hash: str):
+        # Asked before a replaced copy is removed "with files": only from a client holding it.
+        return next(
+            (
+                {"hash": item.torrent_hash, "save_path": item.save_path, "content_path": item.content_path}
+                for item in self.listed
+                if item.torrent_hash == torrent_hash
+            ),
+            None,
+        )
+
+    def files(self, _torrent_hash: str) -> list:
+        return []
+
     def delete(self, torrent_hash: str, *, delete_files: bool = True) -> None:
         self.deleted.append(torrent_hash)
 

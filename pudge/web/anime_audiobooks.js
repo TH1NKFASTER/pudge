@@ -20,9 +20,15 @@
     return Number(a?.local_count || 0) > 0 || !!a?.local?.video_path;
   }
 
-  // Menu buttons of an anime card that has downloaded episodes.
+  // Episodes the dialog can work on: downloaded to the end with their subtitles prepared.
+  // A card whose only episode was still downloading or waiting for subtitles offered it.
+  function hasPrepared(a) {
+    return a?.prepared_count === undefined || Number(a.prepared_count || 0) > 0;
+  }
+
+  // Menu buttons of an anime card that has a prepared episode.
   function menuItems(a) {
-    if (!hasLocal(a)) return '';
+    if (!hasLocal(a) || !hasPrepared(a)) return '';
     const released = releasedCount(a);
     const all = released > 0 && Number(a?.local_count || 0) >= released
       ? `<button data-context-action="anime-audiobook-all">${esc(tr('action.makeAudiobookAll'))}</button>` : '';
@@ -137,7 +143,16 @@
     byId('modalTitle').textContent = tr('animeAudiobook.modalTitle', { title: a.title || '' });
     backdrop.classList.add('open');
     byId('modalBody').innerHTML = `<div class="empty" data-anime-audiobook-root="${state.mediaId}"><span class="spinner"></span></div>`;
-    render(await g.pywebview.api.anime_audiobook_status(state.mediaId));
+    let status;
+    try {
+      status = await g.pywebview.api.anime_audiobook_status(state.mediaId);
+    } catch (error) {
+      // The dialog showed its spinner for good (the error only reached a toast).
+      if (open()) byId('modalBody').innerHTML = `<div class="empty danger" data-anime-audiobook-root="${state.mediaId}">${esc(g.PudgeI18n.message(String(error?.message || error)))}</div>`;
+      return false;
+    }
+    render(status);
+    return true;
   }
 
   async function start(options) {
@@ -151,7 +166,7 @@
 
   async function handle(action, a) {
     if (action === 'anime-audiobook') { await show(a); return; }
-    if (action === 'anime-audiobook-all') { await show(a); if (open()) await start({ whole: true }); }
+    if (action === 'anime-audiobook-all') { if (await show(a) && open()) await start({ whole: true }); }
   }
 
   g.document.addEventListener('click', async event => {

@@ -7,6 +7,7 @@ REASONS = {
     "stt_timeout",
     "stt_unavailable",
     "audio_extract_failed",
+    "audio_probe_failed",
     "japanese_audio_stream_unavailable",
     "stt_invalid_result",
     "stt_too_few_segments",

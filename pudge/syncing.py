@@ -980,7 +980,9 @@ def _subtitle_shift_summary(source: Path, aligned: Path) -> dict[str, object]:
     offset. The median remains useful in logs even for mildly non-linear maps.
     """
     try:
-        source_cues = parse_srt(source)
+        # ALASS was given the cues in time order (write_srt sorts them): a line out of order
+        # in the file (a sign or song moved to its end) paired with another line's output.
+        source_cues = sorted(parse_srt(source), key=lambda cue: (cue[0], cue[1]))
         aligned_cues = parse_srt(aligned)
     except OSError:
         return {}
@@ -2482,11 +2484,15 @@ def _japanese_audio_stream_spec(video: Path, ffmpeg_path: str | None) -> str | N
     spec: str | None = None
     try:
         index, details = _select_japanese_audio_stream(video, _ffprobe_beside(ffmpeg_path))
+        if str(details.get("selection_reason") or "") in {"ffprobe_failed", "ffprobe_invalid_json"}:
+            # A probe that did not run (a sleeping disk, a timeout) is no answer: the next
+            # caller asks again instead of using the default (dubbed) track for good.
+            return None
         position = details.get("audio_position")
         if index is not None and int(details.get("stream_count") or 0) >= 2 and position is not None:
             spec = f"0:a:{int(position)}"
     except (OSError, TypeError, ValueError):
-        spec = None
+        return None
     if len(_JAPANESE_AUDIO_SPEC_CACHE) >= 256:
         _JAPANESE_AUDIO_SPEC_CACHE.clear()
     _JAPANESE_AUDIO_SPEC_CACHE[key] = spec
@@ -3815,12 +3821,18 @@ def _smooth_anchors(anchors: list[tuple[float, float]], radius: int = 2) -> list
     if len(anchors) < 3 or radius <= 0:
         return anchors
     smoothed: list[tuple[float, float]] = []
-    for index, (timestamp, _) in enumerate(anchors):
+    for index, (timestamp, own) in enumerate(anchors):
         left = max(0, index - radius)
         right = min(len(anchors), index + radius + 1)
         values = sorted(offset for _, offset in anchors[left:right])
         middle = len(values) // 2
-        median = values[middle] if len(values) % 2 else (values[middle - 1] + values[middle]) / 2
+        # An even window (at the edges) takes the middle value nearer the anchor's own: their
+        # mean made up a clock half-way across a real jump ([0, 0, 0, +4, +4] gave +2).
+        median = (
+            values[middle]
+            if len(values) % 2
+            else min(values[middle - 1], values[middle], key=lambda value: abs(value - own))
+        )
         smoothed.append((timestamp, median))
     return smoothed
 
@@ -3858,6 +3870,8 @@ def _retime_cues_without_reordering(
     repaired: list[tuple[float, float, str]] = []
     previous_start = -1.0
     previous_midpoint = -1.0
+    previous_source_start = -1.0
+    previous_source_midpoint = -1.0
     max_adjacent_correction_jump = 0.0
     previous_correction: float | None = None
 
@@ -3872,7 +3886,13 @@ def _retime_cues_without_reordering(
             corrected_end = max(corrected_end, corrected_start + minimum_duration_seconds)
 
         midpoint = (corrected_start + corrected_end) / 2.0
-        if index and (corrected_start < previous_start - 1e-6 or midpoint < previous_midpoint - 1e-6):
+        source_midpoint = (float(start) + float(end)) / 2.0
+        # Only an order the correction made: a cue nested in a longer one (a sign over dialogue)
+        # already has the smaller midpoint in the source, and refused every repair of the file.
+        if index and (
+            (float(start) >= previous_source_start - 1e-6 and corrected_start < previous_start - 1e-6)
+            or (source_midpoint >= previous_source_midpoint - 1e-6 and midpoint < previous_midpoint - 1e-6)
+        ):
             return None, {
                 "reason": "cue_order_inversion",
                 "cue_index": index + 1,
@@ -3897,6 +3917,8 @@ def _retime_cues_without_reordering(
         previous_correction = float(correction)
         previous_start = corrected_start
         previous_midpoint = midpoint
+        previous_source_start = float(start)
+        previous_source_midpoint = source_midpoint
         repaired.append((corrected_start, corrected_end, text))
 
     return repaired, {
@@ -4213,9 +4235,13 @@ def compare_timing_activity(
     }
 
     scores: dict[str, float] = {}
+    empty: set[str] = set()
     for name, (region_start, region_end) in regions.items():
         if region_end <= region_start + 0.001:
-            scores[name] = 0.0
+            # No such stretch (under two minutes there is no middle): nothing to disagree with,
+            # and it is left out of the weighting (it scored 0 and capped a perfect match at 0.6).
+            scores[name] = 1.0
+            empty.add(name)
             continue
         candidate_length = _interval_length(candidate_intervals, region_start, region_end)
         reference_length = _interval_length(reference_intervals, region_start, region_end)
@@ -4229,7 +4255,9 @@ def compare_timing_activity(
         scores[name] = 1.0 if denominator <= 0 else (2.0 * intersection / denominator)
 
     # Cold open matters more than the ending here; middle remains a guardrail.
-    weighted = 0.45 * scores["start"] + 0.40 * scores["middle"] + 0.10 * scores["end"] + 0.05 * scores["full"]
+    weights = {"start": 0.45, "middle": 0.40, "end": 0.10, "full": 0.05}
+    total = sum(weight for name, weight in weights.items() if name not in empty) or 1.0
+    weighted = sum(weights[name] * scores[name] for name in weights if name not in empty) / total
     return {
         "available": True,
         "reason": "ok",
@@ -4281,9 +4309,13 @@ def compare_dialogue_timing_activity(
         "full": (0.0, duration),
     }
     scores: dict[str, float] = {}
+    empty: set[str] = set()
     for name, (region_start, region_end) in regions.items():
         if region_end <= region_start + 0.001:
-            scores[name] = 0.0
+            # No such stretch (under two minutes there is no middle): nothing to disagree with,
+            # and it is left out of the weighting (it scored 0 and capped a perfect match at 0.6).
+            scores[name] = 1.0
+            empty.add(name)
             continue
         candidate_length = _interval_length(candidate_intervals, region_start, region_end)
         reference_length = _interval_length(reference_intervals, region_start, region_end)
@@ -4292,7 +4324,9 @@ def compare_dialogue_timing_activity(
         )
         denominator = candidate_length + reference_length
         scores[name] = 1.0 if denominator <= 0 else (2.0 * intersection / denominator)
-    weighted = 0.45 * scores["start"] + 0.40 * scores["middle"] + 0.10 * scores["end"] + 0.05 * scores["full"]
+    weights = {"start": 0.45, "middle": 0.40, "end": 0.10, "full": 0.05}
+    total = sum(weight for name, weight in weights.items() if name not in empty) or 1.0
+    weighted = sum(weights[name] * scores[name] for name in weights if name not in empty) / total
     return {
         "available": True,
         "reason": "ok",
@@ -7357,7 +7391,8 @@ def _stt_alass_transition_safety(
 ) -> dict[str, object]:
     """Describe whether large ALASS clock jumps sit on real subtitle gaps."""
     try:
-        source_cues = parse_srt(source)
+        # In the time order ALASS was given them (see _subtitle_shift_summary).
+        source_cues = sorted(parse_srt(source), key=lambda cue: (cue[0], cue[1]))
         aligned_cues = parse_srt(aligned)
     except OSError as exc:
         return {
@@ -12853,9 +12888,16 @@ def _exact_jimaku_audio_clock_consensus(
     items: list[tuple[SubtitleCandidate, Path, dict[str, object]]],
     *,
     prefer_srt: bool = True,
+    cache_dir: Path | None = None,
 ) -> tuple[tuple[SubtitleCandidate, Path, dict[str, object]] | None, dict[str, object]]:
-    """Trust three exact releases when independent audio offsets agree tightly."""
+    """Trust three exact releases when independent audio offsets agree tightly.
+
+    Copies of one translation (SRT+ASS, re-uploads, a result reused for an identical
+    file) are one voice: three copies of one file were "three releases" and skipped every
+    later check. Any copy can still be the one chosen (the SRT, say)."""
     qualified: list[tuple[float, SubtitleCandidate, Path, dict[str, object]]] = []
+    voices: list[float] = []
+    seen_sources: set[str] = set()
     for candidate, output, result in items:
         details = candidate.details
         try:
@@ -12872,17 +12914,29 @@ def _exact_jimaku_audio_clock_consensus(
         ):
             continue
         qualified.append((offset, candidate, output, result))
+        if result.get("alignment_reused_from"):
+            continue
+        source_key = (
+            _subtitle_text_fingerprint(candidate.path, Path(cache_dir)) if cache_dir is not None else ""
+        )
+        if source_key and source_key in seen_sources:
+            continue
+        if source_key:
+            seen_sources.add(source_key)
+        voices.append(offset)
 
-    offsets = sorted(offset for offset, *_rest in qualified)
+    offsets = sorted(voices)
     payload: dict[str, object] = {
         "accepted": False,
         "reason": "insufficient_exact_audio_clock_consensus",
         "qualified_candidates": len(qualified),
+        "independent_candidates": len(voices),
         "offsets_seconds": [round(value, 4) for value in offsets],
     }
-    if len(qualified) < 3:
+    if len(voices) < 3:
         return None, payload
-    spread = max(offsets) - min(offsets)
+    every = [item[0] for item in qualified]  # the copies too: the chosen one may be one
+    spread = max(every) - min(every)
     payload["offset_spread_seconds"] = round(spread, 4)
     if spread > 0.50:
         payload["reason"] = "exact_audio_clock_consensus_too_wide"
@@ -14181,7 +14235,7 @@ def _optimize_candidates_unguarded(
         )
         successful_evaluated = [item for item in successful_evaluated if item[0].path not in weak_mixed_paths]
     audio_consensus_item, audio_consensus = _exact_jimaku_audio_clock_consensus(
-        evaluated, prefer_srt=prefer_srt
+        evaluated, prefer_srt=prefer_srt, cache_dir=cache_dir
     )
     if audio_consensus_item is not None:
         candidate, output, evaluation_result = audio_consensus_item
@@ -15357,7 +15411,11 @@ def _correct_clock_blocks(
         small_cut = {"version": small_cuts.VERSION, "applied": False, "reason": "no_reference_track"}
     result["small_cut_correction"] = small_cut
     corrected, opening = cold_open.check_cold_open(
-        corrected, onsets, _transcript_text_score(result, cache_dir)
+        corrected,
+        onsets,
+        _transcript_text_score(result, cache_dir),
+        _cold_open_reference_starts(video, result, cache_dir, reference_onsets, **kwargs),
+        {j: (float(raw[i][0]), float(raw[i][1])) for i, j, _shift in pairs},
     )
     result["cold_open_check"] = opening
     if (
@@ -15384,6 +15442,31 @@ def _correct_clock_blocks(
         small_cut.get("moved_cues"),
     )
     return corrected_path
+
+
+def _cold_open_reference_starts(
+    video: Path,
+    result: dict[str, object],
+    cache_dir: Path,
+    reference_onsets: list[float],
+    **kwargs: object,
+) -> list[float]:
+    """Line starts of the video's non-Japanese track for ``cold_open``: the track the result was
+    timed to, else (a speech-clocked result) the video's own one when it has one (extracted
+    once and cached, as for the timing reference)."""
+    if reference_onsets:
+        return reference_onsets
+    try:
+        reference, _info = extract_embedded_timing_reference(
+            video,
+            cache_dir,
+            ffmpeg_path=str(kwargs.get("ffmpeg_path") or "ffmpeg"),
+            ffprobe_path=str(kwargs.get("ffprobe_path") or "ffprobe"),
+        )
+        cues = parse_srt(reference) if reference is not None else []
+    except Exception:  # noqa: BLE001 - a witness only: the check runs without it
+        return []
+    return sorted({round(float(start), 3) for start, end, _text in cues if float(end) > float(start)})
 
 
 def _small_cut_reference_onsets(result: dict[str, object]) -> list[float]:

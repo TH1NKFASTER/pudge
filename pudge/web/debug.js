@@ -118,9 +118,9 @@
     else body.innerHTML = renderSummary(currentData);
   };
 
-  let livePollTimer = null;
+  let livePollTimer = null, livePollGeneration = 0;
   let loadGeneration = 0;
-  const stopLivePoll = () => { if (livePollTimer) clearTimeout(livePollTimer); livePollTimer = null; };
+  const stopLivePoll = () => { livePollGeneration++; if (livePollTimer) clearTimeout(livePollTimer); livePollTimer = null; };
   const load = async (showLoading=true) => {
     if (!currentAnime?.media_id) return;
     const generation = ++loadGeneration, anime = currentAnime;
@@ -135,7 +135,11 @@
     render();
   };
   const pollFreshRun = async () => {
+    const poll = livePollGeneration;
     await load(false);
+    // Closed (or another poll started) while the snapshot was read: no new timer, the
+    // hidden overlay read logs every 800 ms until the subtitle job ended.
+    if (poll !== livePollGeneration || !ensure().classList.contains('open')) return;
     const jobs=currentData?.subtitle_selection?.jobs||[],path=String(currentData?.selected_local_episode?.video_path||'');
     const running=jobs.some(job=>String(job.video_path||'')===path);
     if(running)livePollTimer=setTimeout(()=>void pollFreshRun(),800);else livePollTimer=null;

@@ -1129,6 +1129,14 @@ def test_upgrade_replaces_old_file_only_once_new_subtitles_are_ready(tmp_path: P
     deleted: list[str] = []
 
     class FakeQbt:
+        # Asked first: a replaced torrent is removed "with files" only from a client that
+        # holds it (and whose file list keeps nothing else), never on a failed lookup.
+        def lookup_torrent(self, torrent_hash: str):
+            return {"hash": torrent_hash} if torrent_hash == "oldhash" else None
+
+        def files(self, torrent_hash: str) -> list:
+            return []
+
         def delete(self, torrent_hash: str, *, delete_files: bool = True) -> None:
             assert delete_files is True
             deleted.append(torrent_hash)
@@ -1190,6 +1198,12 @@ def test_reconcile_orphaned_scored_duplicate_versions(tmp_path: Path, monkeypatc
     deleted: list[str] = []
 
     class FakeQbt:
+        def lookup_torrent(self, torrent_hash: str):
+            return {"hash": torrent_hash} if torrent_hash == "oldhash" else None
+
+        def files(self, torrent_hash: str) -> list:
+            return []
+
         def delete(self, torrent_hash: str, *, delete_files: bool = True) -> None:
             deleted.append(torrent_hash)
 

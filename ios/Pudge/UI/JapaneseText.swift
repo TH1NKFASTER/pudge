@@ -771,7 +771,8 @@ final class JapaneseTextView: UIView, UIGestureRecognizerDelegate {
 /// drag goes on while the paragraph it started in scrolls away; near the reader's top or bottom
 /// edge the reader scrolls along. Nothing here lays out paragraphs that are not on screen.
 @MainActor
-final class TextSelectionController: NSObject, UIGestureRecognizerDelegate, UIEditMenuInteractionDelegate {
+// UIKit calls the edit menu's delegate on the main thread.
+final class TextSelectionController: NSObject, UIGestureRecognizerDelegate, @preconcurrency UIEditMenuInteractionDelegate {
     private struct Visible { weak var view: JapaneseTextView? }
     private enum Drag {
         /// A handle under the finger; `grab`: from the finger to the middle of its caret.

@@ -47,7 +47,8 @@ public struct CardStatus: Equatable {
     public let progress: Double?
     public let detail: String?
     public let lines: Int
-    public init(_ text: String, _ tone: CardTone, progress: Double? = nil, detail: String? = nil, lines: Int = 1) {
+    /// Up to two lines of state (one line cut many states short, as on the Mac).
+    public init(_ text: String, _ tone: CardTone, progress: Double? = nil, detail: String? = nil, lines: Int = 2) {
         self.text = text; self.tone = tone
         self.progress = progress.map { min(1, max(0, $0)) }
         self.detail = detail; self.lines = max(1, min(2, lines))
@@ -145,6 +146,12 @@ public enum AnimeShelves {
     }
 }
 
+/// The phases of the phone's own jobs (MediaModel's VideoJob).
+public enum JobPhase {
+    public static let preparing = "Preparing on the Mac…"
+    public static let downloading = "Downloading…"
+}
+
 /// Download state of a card's item on this device.
 public enum CardDownload: Equatable {
     case none
@@ -231,6 +238,17 @@ public enum MacCardText {
     /// label.downloading: "Downloading: 42%" (also the phone's own downloads, as compact).
     public static func downloading(_ fraction: Double) -> String { "Downloading: \(percent(fraction))%" }
 
+    /// A job of this phone (an episode or a book coming from the Mac) as a card or a row says
+    /// it: first the Mac prepares the copy ("Preparing on the Mac: 42%"), then it downloads
+    /// ("Downloading: 42%"); the other phases (subtitles, verifying) as they are.
+    public static func job(phase: String, fraction: Double) -> String {
+        switch phase {
+        case JobPhase.preparing: return "Preparing on the Mac: \(percent(fraction))%"
+        case JobPhase.downloading, "": return downloading(fraction)
+        default: return phase
+        }
+    }
+
     /// extraFileKinds: "2 OP, ED".
     static func extraKinds(_ kinds: [String]) -> String {
         var order: [String] = []
@@ -284,8 +302,8 @@ public enum CardStatusText {
         switch download {
         case .queued:
             return CardStatus("Waiting for download", .warn)
-        case .running(_, let fraction):
-            return CardStatus(MacCardText.downloading(fraction), .accent, progress: fraction)
+        case .running(let phase, let fraction):
+            return CardStatus(MacCardText.job(phase: phase, fraction: fraction), .accent, progress: fraction)
         case .downloaded, .none:
             let tone: CardTone = download == .downloaded ? .good : .accent
             if positionMs > startedMs {
@@ -342,7 +360,7 @@ public enum CardStatusText {
         switch card.status ?? "" {
         case "waiting_verification": return CardStatus("Waiting for Japanese speech verification", .warn)
         case "needs_action": return CardStatus("Action required", .danger)
-        case "couldnt_sync": return CardStatus("Not aligned — raw subtitles shown, timing may be off", .warn)
+        case "couldnt_sync": return CardStatus("Not aligned: timing may be off", .warn)
         case "waiting_text_subtitles": return CardStatus("Waiting for text subs", .warn)
         case "waiting_subtitles", "waiting_preparation": return CardStatus("Waiting for subs", .warn)
         case "paused_download":
@@ -372,8 +390,8 @@ public enum CardStatusText {
     public static func novel(volume: Int?, characters: Int?, year: Int?, progress: Double?, finished: Bool,
                              compact: Bool, download: CardDownload) -> CardStatus {
         let percent = novelPercent(progress: progress, finished: finished)
-        if case .running(_, let fraction) = download {
-            return CardStatus(MacCardText.downloading(fraction), .accent, progress: fraction, lines: 2)
+        if case .running(let phase, let fraction) = download {
+            return CardStatus(MacCardText.job(phase: phase, fraction: fraction), .accent, progress: fraction, lines: 2)
         }
         let chars = (characters ?? 0) > 0 ? "\(MacCardText.compactNumber(characters!)) chars" : nil
         let done = finished ? "Finished" : nil
@@ -386,8 +404,8 @@ public enum CardStatusText {
 
     /// mangaLibraryCard's chips: alone "Volume 2 · 180 pages · 42%"; inside a series "42% · 180 pages".
     public static func manga(volume: Int?, pages: Int, readPages: Int, compact: Bool, download: CardDownload) -> CardStatus {
-        if case .running(_, let fraction) = download {
-            return CardStatus(MacCardText.downloading(fraction), .accent, progress: fraction, lines: 2)
+        if case .running(let phase, let fraction) = download {
+            return CardStatus(MacCardText.job(phase: phase, fraction: fraction), .accent, progress: fraction, lines: 2)
         }
         let total = max(0, pages)
         let read = total > 0 ? max(0, min(total, readPages)) : 0

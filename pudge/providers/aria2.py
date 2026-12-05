@@ -1209,10 +1209,18 @@ class Aria2Client:
         for gid, meta in metadata.items():
             if wanted_hash and str(meta.get("info_hash") or "").lower() == wanted_hash:
                 try:
-                    self._rpc_raw("aria2.tellStatus", [gid, ["gid", "status"]])
-                    return wanted_hash or gid
+                    status = self._rpc_raw("aria2.tellStatus", [gid, ["gid", "status"]]) or {}
                 except Aria2Error:
-                    pass
+                    continue
+                if str(status.get("status") or "").casefold() in {"error", "removed"}:
+                    # A failed download (a drive unplugged, a full disk) is added again:
+                    # reusing it left the episode stuck as "not listed" on every pass.
+                    try:
+                        self._rpc_raw("aria2.removeDownloadResult", [gid])
+                    except Aria2Error:
+                        pass
+                    continue
+                return wanted_hash or gid
         gid = self._safe_gid(release.info_hash, release.magnet)
         torrent_payload = self._torrent_payload(release.torrent_url)
         pause_initial = bool(paused or self.paused_on_add)

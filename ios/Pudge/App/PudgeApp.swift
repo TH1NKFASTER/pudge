@@ -9,8 +9,8 @@ final class PudgeAppDelegate: NSObject, UIApplicationDelegate {
                      completionHandler: @escaping () -> Void) {
         Self.backgroundCompletion = completionHandler
     }
-    /// The video player on the iPhone allows landscape only (PlayerOrientationGate): Control
-    /// Center's rotation lock (a portrait lock there) no longer turns it to portrait.
+    /// The video player on the iPhone follows the phone, or the side its own lock keeps
+    /// (PlayerOrientationGate).
     func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
         PlayerOrientationGate.mask
     }
@@ -94,7 +94,8 @@ struct PudgeRoot: View {
                 }.padding(10).background(.thinMaterial)
             }
         }
-        .sheet(isPresented: $showPlayer) { PlayerScreen(model: model, player: model.player) }
+        // Done or swiped down: a paused book is forgotten (headphones and the lock screen let it go).
+        .sheet(isPresented: $showPlayer, onDismiss: { model.player.playerDismissed() }) { PlayerScreen(model: model, player: model.player) }
         // Never over a full-screen video: presenting it from here closed the player.
         .alert("Pudge", isPresented: Binding(get: { PlayerContinuity.showsAlert(message: model.message, videoOnScreen: model.videoOnScreen) }, set: { shown in
             // Never publish while SwiftUI is updating the view (alert dismissal).

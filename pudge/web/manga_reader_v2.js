@@ -88,6 +88,9 @@
   // Saves go to the Mac one after the other, in the order made (each bridge call has its own
   // thread: two quick changes could otherwise land in the other order).
   let spreadSettingChain = Promise.resolve();
+  // Page saves one after another: each bridge call runs on its own thread, and fast page
+  // turns stored an older page last (reopening resumed a page back).
+  let positionSaveChain = Promise.resolve();
   let alignmentPoll = null;
   // The saved place when the two-page mode showed it in a pair that starts one page
   // earlier (opened or switched there): kept until the reader turns.
@@ -851,7 +854,10 @@
     const seq = ++pending.positionSeq;
     pending.position = index;
     try {
-      const result = await API().manga_set_position(bookId, index);
+      const send = () => (pending.positionSeq === seq ? API().manga_set_position(bookId, index) : {ok: true, skipped: true});
+      const saving = positionSaveChain.then(send, send);
+      positionSaveChain = saving.catch(() => {});
+      const result = await saving;
       if (result?.ok === false) throw new Error(String(result.message || result.error || 'manga_set_position failed'));
       if (pending.positionSeq === seq) book.position = index;
       mangaProgressSaveSucceeded();
@@ -1384,7 +1390,13 @@
         // A summary, not a copy of every region (the debug ring holds 600 events).
         regions:regions.map((region, order) => ({order, id:region.id ?? region.region_id ?? null, chars:String(region.text || '').length})),
       });
-      if (result?.cached || regions.length || refresh) textRegionCache.set(key, regions);
+      // A re-read (o) that failed or was put off keeps the text shown: caching its empty
+      // answer wiped the page's text until the volume was opened again.
+      const refreshLanded = !refresh || ['ready', 'empty_verified'].includes(String(result?.status || ''))
+        || Boolean(result?.cached || regions.length);
+      if (refresh && !refreshLanded) {
+        window.toast?.(PudgeI18n.t('manga.ocrRereadFailed'));
+      } else if (result?.cached || regions.length || refresh) textRegionCache.set(key, regions);
       else textRegionCache.delete(key);
       if (refresh) {
         for (const cacheKey of [...textParseCache.keys()]) if (cacheKey.startsWith(`${key}:`)) textParseCache.delete(cacheKey);

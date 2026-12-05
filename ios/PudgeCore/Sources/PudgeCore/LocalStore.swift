@@ -436,6 +436,23 @@ public final class LocalStore: @unchecked Sendable {
             try execute("UPDATE resources SET body=? WHERE id=?", [try json(copy.state), resourceId])
         }
     }
+    /// At launch nothing plays yet: a part still marked as being played (the app was killed with a
+    /// book loaded, so stop() never ran) no longer keeps "Free up space" from removing it.
+    @discardableResult
+    public func clearActive() throws -> Int {
+        try withLock {
+            var cleared = 0
+            try transaction {
+                for row in try query("SELECT id,body FROM resources") {
+                    guard var state = try? decoded(row[1], as: LocalResource.self), state.active else { continue }
+                    state.active = false
+                    try execute("UPDATE resources SET body=? WHERE id=?", [try json(state), row[0]])
+                    cleared += 1
+                }
+            }
+            return cleared
+        }
+    }
     public func evict(resourceId: String, expectedGeneration: Int64, receipt: ArchiveReceipt, nowMs: Int64, verifiedLocallyAt: Int64? = nil) throws {
         let refused = PudgeError.invalid("The file changed or is protected from deletion")
         guard let checked = try resource(resourceId),

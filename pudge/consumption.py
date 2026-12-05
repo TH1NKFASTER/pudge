@@ -1156,6 +1156,17 @@ class ConsumptionLedger:
                 if str(existing["content_hash"]) != content_hash:
                     raise ConsumptionConflictError("event_id was retried with different content")
                 return "duplicate"
+            reset = conn.execute(
+                "SELECT reset_at_utc FROM consumption_history_state WHERE profile_id='default'"
+            ).fetchone()
+            if (
+                reset is not None
+                and float(reset["reset_at_utc"] or 0) > 0
+                and end <= float(reset["reset_at_utc"])
+            ):
+                # Recorded before "Delete history": a retry (or an offline phone's outbox) brought
+                # the deleted time back. The phone drops it as already taken.
+                return "duplicate"
             self._ensure_remote_device(conn, device, device_name)
             session = conn.execute(
                 """

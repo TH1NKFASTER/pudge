@@ -18,7 +18,7 @@ def test_g_explains_the_offered_and_the_translated_sentence(page) -> None:
         __api.translate_text = async () => ({translation: 'It was Hiro.', provider: 'llm'});
         await __tick(50);
         await selectLine();
-        const offer = [...document.querySelectorAll('#pudgeTranslationPop button')].map(b => b.innerText.trim());
+        const offer = [...document.querySelectorAll('#pudgeTranslationPop button:not([data-pudge-translation-close])')].map(b => b.innerText.trim());
         await __key('g', {code: 'KeyG'}, 'body'); await __tick(50);
         const explained = __text('#pudgeTranslationPop .pudge-grammar');
         await __key('Escape', {}, 'body'); await __tick(20);

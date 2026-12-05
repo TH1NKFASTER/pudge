@@ -1,7 +1,7 @@
-"""iPhone: Control Center's rotation lock (a portrait lock on the iPhone) turned on while
-watching in landscape threw the video player into portrait. The iPhone player is landscape on its
-own (as video apps are) with its own lock button; the app's orientations come back when it closes;
-the iPad is unchanged.
+"""iPhone: the video player follows the phone (upright or on its side) with its own lock
+button keeping the side shown (Control Center's rotation lock holds portrait only); the app's
+orientations come back when it closes; the iPad is unchanged. (It was landscape only and opened
+upright for a moment before turning; tests/test_fix_ios_gate_cards_and_upright_player.py.)
 
 policy: the iPhone/iPad app (Swift) builds and runs only in Xcode on the Mac. The rule is PudgeCore
 code with XCTest (PlayerOrientationTests); the wiring is guarded by reading the Swift source.
@@ -19,7 +19,7 @@ def test_rule_and_xctests() -> None:
     assert "guard !isPad, playerOnScreen else { return .app }" in core
     tests = source("ios/PudgeCore/Tests/PudgeCoreTests/PlayerOrientationTests.swift")
     for name in (
-        "testTheIPhonePlayerStaysLandscapeWhateverThePortraitLockSays",
+        "testTheIPhonePlayerFollowsThePhoneAndItsLockHoldsTheSideShown",
         "testTheIPadKeepsItsOrientations",
         "testTheLockButtonKeepsTheSideShownAndUnlocks",
     ):

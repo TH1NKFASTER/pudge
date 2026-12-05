@@ -177,13 +177,14 @@ def test_statistics_query_uses_the_worker_in_both_modes(api, monkeypatch) -> Non
         return dict(answer)
 
     monkeypatch.setattr(low_ram, "run_worker", fake_worker)
+    # Another period each time: the same request is answered from statistics_cache.
     api.consumption_statistics_query({"period": "7d"})
     assert calls == []  # PUDGE_WORKERS=0
     monkeypatch.delenv(low_ram.WORKERS_DISABLE_ENV, raising=False)
-    api.consumption_statistics_query({"period": "7d"})
+    api.consumption_statistics_query({"period": "30d"})
     assert calls == ["statistics_query"]  # normal mode
     api.config.power.low_ram_mode = True
-    result = api.consumption_statistics_query({"period": "7d"})
+    result = api.consumption_statistics_query({"period": "year"})
     assert calls == ["statistics_query", "statistics_query"]
     assert "job" in result["highlights"]["words"]
 
@@ -191,7 +192,7 @@ def test_statistics_query_uses_the_worker_in_both_modes(api, monkeypatch) -> Non
         raise low_ram.WorkerFailed("boom")
 
     monkeypatch.setattr(low_ram, "run_worker", failing)
-    result = api.consumption_statistics_query({"period": "7d"})  # in-process answer
+    result = api.consumption_statistics_query({"period": "all"})  # in-process answer
     assert "summary" in result and "journal" in result
 
 

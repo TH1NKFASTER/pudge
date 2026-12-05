@@ -57,8 +57,8 @@ def test_word_cards_and_look_ups_are_bottom_panels_everywhere() -> None:
     assert "private var wide: Bool { space.width >= 600 }" in panel
     assert "alignment: wide ? .bottomTrailing : .bottom" in panel
     assert ".accessibilityAction(.escape) { onClose() }" in panel
-    # In landscape on an iPhone the compact panel leaves the video and its subtitles in view.
-    assert "space.height < 500 ? space.height * 0.55 : .infinity" in panel
+    # In landscape on an iPhone the compact panel is a corner card leaving the video in view.
+    assert "space.height < 500 ? space.height * 0.7 : .infinity" in panel
     # Typing in the chat moves the panel, not the reader or the manga pager behind it.
     presenter = _flat(STUDY, "private struct BottomPanelPresenter", "extension View {")
     assert (

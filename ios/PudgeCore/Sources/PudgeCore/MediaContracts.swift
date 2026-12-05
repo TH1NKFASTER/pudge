@@ -535,14 +535,22 @@ public struct WordDetail: Codable, Identifiable {
 }
 
 public struct StudyDeck: Codable, Hashable, Identifiable { public let id: String; public let name: String }
-public struct StudyGrade: Codable, Hashable, Identifiable { public let id: String; public let label: String; public let tone: String }
+public struct StudyGrade: Codable, Hashable, Identifiable, Sendable { public let id: String; public let label: String; public let tone: String }
 
 public struct StudyOptions: Codable {
     public let backend: String
+    /// Whose word IDs the Mac's texts carry ("jiten" or "jpdb"); nil from older Macs (Jiten's).
+    public let namespace: String?
+    /// The Mac's study keys as fingerprints ("jiten" / "jpdb" → "" when it has none); nil from older Macs.
+    public let macKeys: [String: String]?
     public let decks: [StudyDeck]
     public let deckId: String
     public let grades: [StudyGrade]
     public let message: String
+    public init(backend: String, namespace: String?, macKeys: [String: String]? = nil, decks: [StudyDeck], deckId: String, grades: [StudyGrade], message: String) {
+        self.backend = backend; self.namespace = namespace; self.macKeys = macKeys
+        self.decks = decks; self.deckId = deckId; self.grades = grades; self.message = message
+    }
 }
 
 public struct StudyActionResult: Codable {
@@ -703,7 +711,7 @@ public enum Shelves {
 
 // MARK: Review gate before an episode
 
-public struct GateCard: Codable, Hashable, Identifiable {
+public struct GateCard: Codable, Hashable, Identifiable, Sendable {
     public let wordId: Int
     public let readingIndex: Int
     public let word: String
@@ -714,7 +722,7 @@ public struct GateCard: Codable, Hashable, Identifiable {
     public var id: String { "\(wordId):\(readingIndex)" }
 }
 
-public struct GateStatus: Codable {
+public struct GateStatus: Codable, Sendable {
     public let enabled: Bool
     public let blocking: Bool
     public let granted: Bool

@@ -32,7 +32,9 @@ if os.path.basename(sys.argv[0]) == "bsdtar":
     if args[0] == "-tf":
         print("\\n".join(members)); sys.exit(0)
     root = args[args.index("-C") + 1]
-    names = [re.sub(r"\\\\(.)", r"\\1", name) for name in args[args.index("-C") + 2:]] or members
+    rest = args[args.index("-C") + 2:]
+    rest = rest[1:] if rest[:1] == ["--"] else rest  # "--": the member names follow, never options
+    names = [re.sub(r"\\\\(.)", r"\\1", name) for name in rest] or members
 else:
     if args[0] == "l":
         print("\\n".join("Path = " + name for name in members)); sys.exit(0)
@@ -112,7 +114,7 @@ def test_only_the_volumes_own_file_is_unpacked_under_the_book_limit(tmp_path: Pa
     assert listing[:2] == ["bsdtar", "-tf"]
     root = Path(extract[extract.index("-C") + 1])
     assert root.parent == service.root and root.name.startswith(".")
-    assert extract[extract.index("-C") + 2 :] == [r"Batch/\[Group\] Ookami 02.epub"]
+    assert extract[extract.index("-C") + 2 :] == ["--", r"Batch/\[Group\] Ookami 02.epub"]
     assert tool.limits == [BOOK_ARCHIVE_LIMIT]
     assert (service.root / "[Group] Ookami 02.epub").read_text() == "text of Batch/[Group] Ookami 02.epub"
     assert sorted(path.name for path in service.root.iterdir()) == [

@@ -179,3 +179,34 @@ extension ReadAlongChapter {
     /// First normalized offset of a read-along paragraph.
     public func paragraphStart(_ paragraph: Int) -> Int? { sentences.first { $0.p == paragraph }?.start }
 }
+
+/// Where following the audio puts the spoken text on screen: never in the top or the bottom
+/// tenth (it used to run to the very bottom of the screen, or start right at its top).
+public enum ReadFollow {
+    /// The share of the screen kept free above and below the spoken text.
+    public static let edge = 0.1
+
+    /// The scroll anchor (0 top … 1 bottom) for a paragraph whose spoken part covers
+    /// `start..<end` of its `length` characters. Scrolled with it, the spoken part stands as
+    /// high on screen as it stands in its paragraph, kept between 10 % and 90 %; in a
+    /// paragraph taller than the screen it stays in view.
+    public static func anchor(start: Int, end: Int, length: Int) -> Double {
+        guard length > 0 else { return 0.5 }
+        let from = Double(min(max(0, start), length))
+        let to = max(from, Double(min(end, length)))
+        let middle = (from + to) / 2 / Double(length)
+        return min(1 - edge, max(edge, middle))
+    }
+}
+
+extension ReadAlongChapter {
+    /// The scroll anchor of the paragraph of sentences `range` while sentence `current` is spoken.
+    public func followAnchor(paragraph range: Range<Int>, current: Int) -> Double {
+        let lengths = range.map { sentences.indices.contains($0) ? sentences[$0].text.count : 0 }
+        let before = range.prefix { $0 < current }.reduce(0) { total, index in
+            total + (sentences.indices.contains(index) ? sentences[index].text.count : 0)
+        }
+        let own = sentences.indices.contains(current) ? sentences[current].text.count : 0
+        return ReadFollow.anchor(start: before, end: before + own, length: lengths.reduce(0, +))
+    }
+}

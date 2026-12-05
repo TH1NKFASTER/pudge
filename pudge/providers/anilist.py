@@ -14,7 +14,7 @@ import time
 
 import httpx
 
-from ..filename import normalize_title, title_similarity
+from ..filename import continues_as_numbered_season, normalize_title, title_similarity
 from ..branding import APP_NAME
 from ..models import AniListAnime, VideoIdentity
 from ..manager_models import LibraryAnime
@@ -1688,10 +1688,17 @@ class AniListClient:
             # Do not cross into a loosely related parent show or a long-running
             # predecessor that uses its own numbering. Split-cour / seasonal
             # chains are typically bounded entries, while e.g. original BLEACH
-            # (366 episodes) must not be added to Thousand-Year Blood War.
+            # (366 episodes) must not be added to Thousand-Year Blood War. A
+            # numbered later season of it is counted on ("Black Clover 2nd Season"
+            # after the 170 episodes of "Black Clover": its episode 8 is 178).
             episode_cap = max(100, int(start.episodes or 0) * 4)
             counted = (candidate.format or "").upper() in counted_formats
-            if continuity < 35.0 or (counted and int(candidate.episodes or 0) > episode_cap):
+            long_running = counted and int(candidate.episodes or 0) > episode_cap
+            if long_running and continues_as_numbered_season(
+                [*start.titles, *start.synonyms], [*candidate.titles, *candidate.synonyms]
+            ):
+                long_running = False
+            if continuity < 35.0 or long_running:
                 break
             if counted:
                 total += int(candidate.episodes or 0)

@@ -652,10 +652,12 @@
       const close = text.indexOf(']', i + 1);
       if (close < 0) { pending += text.slice(i); break; }
       const reading = text.slice(i + 1, close);
-      const match = pending.match(/([0-9０-９]+[\u3400-\u9fff々]+|[0-9０-９]+|[\u3400-\u9fff々]+)$/u);
+      // One kana read by its bracket (1[いっ]カ[か]月[げつ]): plain when read as itself.
+      const match = pending.match(/([0-9０-９]+[\u3400-\u9fff々〆ヵヶ]+|[0-9０-９]+|[\u3400-\u9fff々〆ヵヶ]+|[ぁ-ゖァ-ヺ])$/u);
       if (!match || !reading) { pending += text.slice(i, close + 1); i = close; continue; }
       const base = match[0];
-      out += esc(pending.slice(0, pending.length - base.length)) + `<ruby>${esc(base)}<rt>${esc(reading)}</rt></ruby>`;
+      const plain = /^[ぁ-ゖァ-ヺ]$/u.test(base) && base.replace(/[ァ-ヶ]/g, c => String.fromCharCode(c.charCodeAt(0) - 0x60)) === reading;
+      out += esc(pending.slice(0, pending.length - base.length)) + (plain ? esc(base) : `<ruby>${esc(base)}<rt>${esc(reading)}</rt></ruby>`);
       pending = '';
       i = close;
     }
@@ -703,6 +705,16 @@
     if (seconds < 3600) return PudgeI18n.t('gate.intervalMinutes', {value: Math.round(seconds / 60)});
     if (seconds < 86400) return PudgeI18n.t('gate.intervalHours', {value: Math.round(seconds / 3600)});
     return PudgeI18n.t('gate.intervalDays', {value: Math.round(seconds / 86400)});
+  }
+
+  // Other due words spelled like this one (節 as せつ and as ふし), as in the review gate.
+  function confusableWords(card) {
+    const words = (Array.isArray(card?.pudgeConfusables) ? card.pudgeConfusables : [])
+      .map(word => ({reading: String(word?.reading || '').trim(), meaning: String(word?.meaning || '').trim()}))
+      .filter(word => word.reading || word.meaning)
+      .slice(0, 3);
+    if (!words.length) return '';
+    return `<div class="sidebar-due-confusable sidebar-due-dont-confuse"><small>${PudgeI18n.t('gate.dontConfuseWith')}</small>${words.map(word => `<span><b>${esc(word.reading)}</b>${word.reading && word.meaning ? ' — ' : ''}${esc(word.meaning)}</span>`).join('')}</div>`;
   }
 
   function confusableReadings(card) {
@@ -818,6 +830,7 @@
     const current = dueCard ? `<article class="sidebar-due-card">
       <div class="sidebar-due-label">Jiten · ${PudgeI18n.t('sidebar.due')}</div>
       ${frontWordHtml(dueCard, dueRevealed)}
+      ${confusableWords(dueCard)}
       ${dueRevealed ? `${answerDetails(dueCard)}${gradeButtonsHtml(dueCard)}` : `<button type="button" data-sc-reveal>${PudgeI18n.t('gate.showAnswer')}</button>`}
     </article>` : '';
     const html = `${previousReviewHtml()}${current}`;
@@ -1109,7 +1122,7 @@
   }
 
   function conflictingModalOpen() {
-    return Boolean(document.querySelector('.modal-backdrop.open,.onboarding-backdrop.open,.pudge-review-gate.open,.ln-study-pop.open,.pudge-study-card.open'));
+    return Boolean(document.querySelector('.modal-backdrop.open,.onboarding-backdrop.open,.pudge-review-gate.open,.ln-study-pop.open,.pudge-study-card.open,.pudge-cover-preview'));
   }
 
   function handleKeydown(event) {
@@ -1273,13 +1286,19 @@
       void audioClick(button.dataset.scMenu, button).catch(error => g.toast?.(error?.message || String(error)));
     }
   });
-  document.addEventListener('keydown', event => {
-    if (event.key === 'Escape') {
-      const speeds = document.getElementById('sidebarSpeedMenu');
-      if (speeds && !speeds.hidden) { speeds.hidden = true; event.preventDefault(); event.stopPropagation(); }
-      const menu = document.getElementById('sidebarAudioMenu');
-      if (menu && !menu.hidden) { menu.hidden = true; event.preventDefault(); event.stopPropagation(); }
+  // The player's speed and context menus: true when one was open. The main window's
+  // Escape dispatcher (index.html handleEscape) stops every Escape before this document's
+  // own listener and calls this; the floating player has no dispatcher.
+  function closeMenusIfOpen() {
+    let closed = false;
+    for (const id of ['sidebarSpeedMenu', 'sidebarAudioMenu']) {
+      const menu = document.getElementById(id);
+      if (menu && !menu.hidden) { menu.hidden = true; closed = true; }
     }
+    return closed;
+  }
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && closeMenusIfOpen()) { event.preventDefault(); event.stopPropagation(); }
   });
 
   function powerChanged() {
@@ -1339,5 +1358,5 @@
   function audioChanged() { clearTimeout(audioTimer); void pollAudio(); }
 
   g.PudgeSidebarCompanion = {navigateAudio, refresh:pollAudio, audioChanged, noteReview:noteExternalReview, prefetch:prefetchDueQueue,
-    acceptAudioState, acceptPairedState, powerChanged, showChapterHoverRange, clearChapterHoverRange};
+    acceptAudioState, acceptPairedState, powerChanged, showChapterHoverRange, clearChapterHoverRange, closeMenusIfOpen};
 })();

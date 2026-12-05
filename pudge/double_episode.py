@@ -76,7 +76,18 @@ def cut_audio_part(
     from the file start with that silence in front, cut, and timed from 0.
     """
     output.parent.mkdir(parents=True, exist_ok=True)
-    delay = audio_timeline.audio_delay(video, ffprobe or audio_timeline.ffprobe_beside(ffmpeg), position=0)
+    probe = ffprobe or audio_timeline.ffprobe_beside(ffmpeg)
+    # The Japanese track, as for a single episode: a dual-audio release with the dub first had
+    # its subtitles aligned against the dub.
+    position = 0
+    try:
+        from .subtitles.stt import _select_japanese_audio_stream
+
+        _index, details = _select_japanese_audio_stream(video, probe)
+        position = max(0, int((details or {}).get("audio_position") or 0))
+    except Exception:  # noqa: BLE001 - no stream list: the first track, as before
+        position = 0
+    delay = audio_timeline.audio_delay(video, probe, position=position)
     base = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
     subtitles = "0:s?"
     if delay:
@@ -92,7 +103,7 @@ def cut_audio_part(
     base += ["-i", str(video)]
     if end is not None:
         base += ["-t", f"{max(1.0, end - start):.3f}"]
-    audio = ["-map", "0:a:0", "-c:a", "flac", "-ac", "1", "-ar", "16000"]
+    audio = ["-map", f"0:a:{position}", "-c:a", "flac", "-ac", "1", "-ar", "16000"]
     if delay:
         audio[2:2] = ["-af", audio_filter]
     attempts = (
@@ -143,6 +154,40 @@ def prepare_double_episode(
     to_srt: SrtFn,
     logger: Any = None,
 ) -> DoubleEpisodeResult:
+    try:
+        return _prepare_double_episode(
+            video,
+            first_candidates,
+            second_candidates,
+            duration=duration,
+            work_dir=work_dir,
+            cut=cut,
+            align=align,
+            to_srt=to_srt,
+            logger=logger,
+        )
+    finally:
+        # The parts' audio (tens of MB each, nearly the whole video) is only needed to align:
+        # it stayed in the cache for good, a new folder with each new copy of the file.
+        for name in ("part-a.mkv", "part-b.mkv"):
+            try:
+                (work_dir / name).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _prepare_double_episode(
+    video: Path,
+    first_candidates: Sequence[Any],
+    second_candidates: Sequence[Any],
+    *,
+    duration: float,
+    work_dir: Path,
+    cut: CutFn,
+    align: AlignFn,
+    to_srt: SrtFn,
+    logger: Any = None,
+) -> DoubleEpisodeResult:
     def log(message: str, *args: object) -> None:
         if logger is not None:
             logger.info(message, *args)
@@ -154,10 +199,15 @@ def prepare_double_episode(
         return DoubleEpisodeResult(None, reason="unknown_duration")
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    first_lengths = [_last_end(_cues(candidate.path, to_srt)) for candidate in first_candidates]
-    first_length = max(first_lengths, default=0.0)
-    if first_length <= 0 or first_length >= duration:
+    # Only subtitles that can be one episode of the two: a combined "01-02" file (a range match)
+    # or one stray line at the very end made part A the whole video, and then no second
+    # episode fitted.
+    first_lengths = [(candidate, _last_end(_cues(candidate.path, to_srt))) for candidate in first_candidates]
+    fitting = [(candidate, length) for candidate, length in first_lengths if 0 < length < 0.75 * duration]
+    if not fitting:
         return DoubleEpisodeResult(None, reason="first_episode_subtitles_unreadable")
+    first_candidates = [candidate for candidate, _length in fitting]
+    first_length = max(length for _candidate, length in fitting)
     part_a_end = min(duration, first_length + PART_A_TAIL)
     part_a = cut(video, 0.0, part_a_end, work_dir / "part-a.mkv")
     best_a, path_a, result_a = align(part_a, list(first_candidates))

@@ -460,7 +460,13 @@ class ScreenTextPanel:
             self._api.visual_novel_stop()
             self._notify_main_window()
         elif not running.get("running"):
-            vn.stop()  # a window picker still waiting for a choice
+            if int(running.get("generation") or 0) == capture:
+                # This panel's capture ended on its own (the game window closed): its reading
+                # session is ended too (vn.stop alone left it open with no end time).
+                self._api.visual_novel_stop()
+                self._notify_main_window()
+            else:
+                vn.stop()  # a window picker still waiting for a choice
 
     def _notify_main_window(self) -> None:
         """The Visual novels page shows a capture the shortcut started or stopped."""

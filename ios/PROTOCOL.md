@@ -76,6 +76,7 @@ Audiobooks:
 | `POST /api/v2/bookmarks` | A bookmark event → receipt. |
 | `POST /api/v2/handoff`, `/api/v2/handoff/ack`, `GET /api/v2/commands` | Continue on another device (below). |
 | `POST /api/v2/archives`, `PUT /api/v2/archives/<transfer>/resources/<resource>?offset=`, `POST /api/v2/archives/commit`, `POST /api/v2/archives/verify` | Upload a book imported on the phone to the Mac (resumable, 4 MB chunks, SHA-256 checked) and get a retention receipt before the phone frees space. |
+| `POST /api/v2/imports` (`fileName`, `sizeBytes`, `sha256` → `importId`, `offset`), `PUT /api/v2/imports/<import>?offset=`, `POST /api/v2/imports/commit` (`importId` → `imports`, `failed`) | Add an EPUB (light novel) or CBZ (manga) picked on the phone to the Mac's library, as a file dropped on the Mac's window: resumable, 4 MB chunks, size and SHA-256 checked. A light novel whose title is already there with other contents is kept beside it; a CBZ is kept in the manga imports folder. |
 | `POST /api/v2/activity` `{items, sentAt}` | Reading/watching intervals for Statistics; each item answered `applied`, `duplicate` or `rejected` with a reason. |
 | `POST /api/v2/inventory` | What this device has downloaded, for the Mac's library icons (below). Capability `inventory`. |
 
@@ -96,6 +97,20 @@ Reading, video, study and statistics are under `/api/v2/media/…` (`ln`, `ln/<i
 `downloads/check`, `episodes`, `episodes/<id>[/prepare|/subtitles|/position|/subtitle-delay|/watched|/gate/…]`,
 `anime`, `planning`, `cover/<kind>/<id>`, `ln-image/<name>`, `streams/<id>/keepalive|close`, `reader`, `subtitle-look`, `study/…`, `stats`,
 `grammar/…`). A refused media request is HTTP 422 `{"error": "<readable reason>"}`; an unknown one 404.
+
+Study without the Mac: `study/options` says whose word IDs the Mac's texts carry (`namespace`:
+`jiten`, or `jpdb` with jpdb chosen and set up: its `vid`/`sid`); `study/word`, `study/words`,
+`study/states` and `study/action` use that provider. While the Mac cannot be reached, a key saved
+in the phone's Settings (its Keychain, never sent to the Mac) sends a tapped word's lookup and its
+grade to Jiten or jpdb itself; `POST study/direct` (`grades: [{provider, wordId, readingIndex,
+grade, outcome, at, attemptId}]` → `accepted`) tells the Mac of those grades when it answers again:
+it forgets its cached state of the words and sends nothing a second time (`at` in seconds). Adding
+to a deck and splitting new text into words still need the Mac. The Mac's own key can be copied to
+the phone: `study/options` lists `macKeys` (provider → a fingerprint, "" without a key) and
+`POST study/key` (`{provider}` → `{provider, key, fingerprint}`, never logged) hands it over the
+paired connection; the phone copies it once per launch when it has none of its own, or when the
+Mac's fingerprint changed (a key typed or removed on the phone stays so). Revoking a device on the
+Mac does not take a copied key off it: replace the key at the provider when a phone is lost.
 
 ## Episodes: one copy each, subtitle timing, Skip opening/ending
 
@@ -199,8 +214,10 @@ Receipt: `{checkpointId, revision, status}` with `status`:
 
 - `accepted` — it is the shared position now (`revision` + 1). It is accepted when it continues
   the current revision, or continues its own session after the last resolution.
-- `outdated` — an older save of the same session.
-- `conflict` — another device moved meanwhile: kept as a candidate (one per device and session);
+- `outdated` — an older save of the same session, or of another session of the device whose place
+  this is, made earlier by its clock and arriving late (one device plays one book at a time; a save
+  that continues the current revision, and a `finish`/`unfinish`/`reset`, is never outdated).
+- `conflict` — another device moved meanwhile (never the same device's own sessions): kept as a candidate (one per device and session);
   every device shows "Choose where to continue" until one is chosen (`/progress/resolve`).
 - `rejected` with `reason` — final, never retried: `unknown_asset` (removed on the Mac),
   `edition_changed` (the Mac has a newer edition), `device_changed` (saved under an earlier ID of

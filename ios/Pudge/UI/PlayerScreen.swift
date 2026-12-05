@@ -27,6 +27,7 @@ struct PlayerScreen: View {
     @State private var target = 0.0
     @State private var bookmarkTitle = ""
     @State private var bookmarkPrompt = false
+    @State private var finishPrompt = false
     @State private var readingAlong = false
     @State private var reader: Int?
     var body: some View {
@@ -36,13 +37,19 @@ struct PlayerScreen: View {
                     VStack(spacing: 24) {
                         BookCover(store: model.store, book: book, width: 160, generation: model.coverGeneration)
                         Text(book.title).font(.title2.bold()).multilineTextAlignment(.center)
-                        Text(book.chapters.last(where: { $0.startMs <= player.positionMs })?.title ?? "Audiobook").font(.subheadline).foregroundStyle(.secondary)
+                        // The chapter under the thumb (while dragging too) and what is left of it.
+                        let shown = Int64(dragging ? target : Double(player.positionMs))
+                        Text(ChapterTimeline.chapterLine(positionMs: shown, durationMs: book.durationMs, chapters: book.chapters)
+                             ?? book.chapters.last(where: { $0.startMs <= shown })?.title ?? "Audiobook")
+                            .font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+                            .accessibilityIdentifier("player-chapter")
                         VStack {
-                            Slider(value: Binding(get: { dragging ? target : Double(player.positionMs) }, set: { target = $0 }), in: 0...Double(book.durationMs)) { editing in
-                                if editing { target = Double(player.positionMs); dragging = true }
-                                else { dragging = false; Task { do { try await player.seek(Int64(target)) } catch { model.message = error.localizedDescription } } }
-                            }.accessibilityLabel("Position in audiobook")
-                            HStack { Text(PudgeTheme.time(Int64(dragging ? target : Double(player.positionMs)))); Spacer(); Text("−" + PudgeTheme.time(book.durationMs - player.positionMs)) }.font(.caption.monospacedDigit())
+                            BookTimeline(durationMs: book.durationMs, positionMs: player.positionMs,
+                                         marks: ChapterTimeline.marks(positionMs: shown, durationMs: book.durationMs, chapters: book.chapters),
+                                         dragging: $dragging, target: $target,
+                                         seek: { position in Task { do { try await player.seek(position) } catch { model.message = error.localizedDescription } } },
+                                         step: { seconds in player.jump(seconds) })
+                            HStack { Text(PudgeTheme.time(shown)); Spacer(); Text("−" + PudgeTheme.time(book.durationMs - player.positionMs)) }.font(.caption.monospacedDigit())
                         }
                         HStack(spacing: 28) {
                             Button { player.jump(-15) } label: { Image(systemName: "gobackward.15").font(.largeTitle).frame(minWidth: 48, minHeight: 48) }.accessibilityLabel("Back 15 seconds")
@@ -56,11 +63,24 @@ struct PlayerScreen: View {
                             Spacer()
                             Button { bookmarkPrompt = true } label: { Label("Bookmark", systemImage: "bookmark").frame(minHeight: 44) }
                         }
-                        Menu {
-                            ForEach([5, 15, 30, 45, 60], id: \.self) { minutes in Button("\(minutes) min") { player.setSleep(minutes: minutes) } }
-                            Button("End of chapter") { player.setSleep(minutes: nil, chapterEnd: true) }
-                            Button("Turn off timer") { player.setSleep(minutes: nil) }
-                        } label: { Label(player.sleepRemaining.map { "Timer: \($0 / 60):\(String(format: "%02d", $0 % 60))" } ?? "Sleep timer", systemImage: "moon").frame(minHeight: 44) }
+                        HStack {
+                            Menu {
+                                ForEach([5, 15, 30, 45, 60], id: \.self) { minutes in Button("\(minutes) min") { player.setSleep(minutes: minutes) } }
+                                Button("End of chapter") { player.setSleep(minutes: nil, chapterEnd: true) }
+                                Button("Turn off timer") { player.setSleep(minutes: nil) }
+                            } label: { Label(player.sleepRemaining.map { "Timer: \($0 / 60):\(String(format: "%02d", $0 % 60))" } ?? "Sleep timer", systemImage: "moon").frame(minHeight: 44) }
+                            Spacer()
+                            // Finished without listening to the end (as the Mac's Finished); in view
+                            // without scrolling. Mark unfinished is on the book's screen and card.
+                            if !model.isFinished(book) {
+                                // Asked first far from the end: one stray tap (it sits next to the sleep
+                                // timer) marked a book finished at 2:19 of 7:21.
+                                Button {
+                                    if book.durationMs - player.positionMs > 5 * 60_000 { finishPrompt = true } else { model.markFinished(book) }
+                                } label: { Label("Mark finished", systemImage: "checkmark.circle").frame(minHeight: 44) }
+                                    .accessibilityIdentifier("player-mark-finished")
+                            }
+                        }
                         if let error = player.message { Text(error).foregroundStyle(.red).font(.caption) }
                         if model.readAlong(book) != nil {
                             // The light-novel reader follows the audio word by word (as on the Mac).
@@ -76,8 +96,6 @@ struct PlayerScreen: View {
                             Label("Finished", systemImage: "checkmark.seal.fill").font(.headline).foregroundStyle(PudgeTheme.good)
                                 .accessibilityIdentifier("player-finished")
                             NovelFinishOffer(model: model, media: model.media, book: book)
-                        } else {
-                            Button("Finished") { player.pause(); player.save("finish") }
                         }
                         Button("Close player") { player.stop(); dismiss() }.foregroundStyle(.secondary)
                     }.padding(24).frame(maxWidth: 640).frame(maxWidth: .infinity)
@@ -98,6 +116,14 @@ struct PlayerScreen: View {
                 .fullScreenCover(isPresented: $readingAlong) {
                     if let book = player.book, let document = model.readAlong(book) {
                         ReadAlongScreen(player: player, media: model.media, document: document)
+                    }
+                }
+                .confirmationDialog("Mark this book finished?", isPresented: $finishPrompt, titleVisibility: .visible) {
+                    Button("Mark finished") { if let book = player.book { model.markFinished(book) } }
+                    Button("Cancel", role: .cancel) { }
+                } message: {
+                    if let book = player.book {
+                        Text("\(PudgeTheme.time(max(0, book.durationMs - player.positionMs))) left. Finished shows on every device; the place stays.")
                     }
                 }
                 .alert("New bookmark", isPresented: $bookmarkPrompt) {
@@ -133,6 +159,7 @@ struct ReadAlongScreen: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 16) {
+                        FollowEdgeRoom()
                         Text(chapter.title).font(.title3.bold()).padding(.bottom, 4)
                         ForEach(ranges, id: \.lowerBound) { range in
                             if let current, range.contains(current) {
@@ -150,15 +177,21 @@ struct ReadAlongScreen: View {
                                     }
                             }
                         }
+                        FollowEdgeRoom()
                     }.padding(20).frame(maxWidth: PudgeTheme.readingWidth).frame(maxWidth: .infinity)
                 }
+                // The spoken sentence stands as high on screen as in its paragraph, between 10 %
+                // and 90 % (a long paragraph used to be centred with its sentence at an edge).
                 .onChange(of: current) { _, value in
                     guard follow, let value, let range = ranges.first(where: { $0.contains(value) }) else { return }
-                    withAnimation(.easeInOut(duration: 0.35)) { proxy.scrollTo(range.lowerBound, anchor: .center) }
+                    let anchor = UnitPoint(x: 0.5, y: chapter.followAnchor(paragraph: range, current: value))
+                    withAnimation(.easeInOut(duration: 0.35)) { proxy.scrollTo(range.lowerBound, anchor: anchor) }
                 }
                 .onAppear {
                     pickedChapter = live?.chapter ?? 0
-                    if let value = current, let range = ranges.first(where: { $0.contains(value) }) { proxy.scrollTo(range.lowerBound, anchor: .center) }
+                    if let value = current, let range = ranges.first(where: { $0.contains(value) }) {
+                        proxy.scrollTo(range.lowerBound, anchor: UnitPoint(x: 0.5, y: chapter.followAnchor(paragraph: range, current: value)))
+                    }
                 }
             }
             .background(PudgeTheme.background)
@@ -234,3 +267,77 @@ struct ReadAlongScreen: View {
 }
 
 struct ReaderTarget: Identifiable { let id: Int }
+
+/// The book's position: the played part, the current chapter (a book of more than one chapter)
+/// as a lighter band between two marks at its start and end, and a thumb to drag or a tap to
+/// jump. The marks and the thumb share one track (ChapterTimeline.x): a native Slider's track
+/// is inset by a thumb whose size differs between iOS versions.
+struct BookTimeline: View {
+    let durationMs: Int64
+    let positionMs: Int64
+    let marks: ChapterTimeline.Marks?
+    @Binding var dragging: Bool
+    @Binding var target: Double
+    let seek: (Int64) -> Void
+    /// VoiceOver's swipe up / down: ±15 s.
+    let step: (Int64) -> Void
+    private let thumb = 24.0
+    /// True while a finger is on the timeline. A touch the system takes over (a call, a
+    /// notification pulled down) ends no drag: this resets by itself, so the timeline does
+    /// not stay on the dragged place.
+    @GestureState private var touching = false
+    var body: some View {
+        GeometryReader { proxy in
+            let width = Double(proxy.size.width)
+            let shown = dragging ? target : Double(positionMs)
+            let fraction = durationMs > 0 ? shown / Double(durationMs) : 0
+            let at = { (value: Double) in CGFloat(ChapterTimeline.x(fraction: value, width: width, thumb: thumb)) }
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.white.opacity(0.16)).frame(height: 6)
+                if let marks {
+                    Rectangle().fill(PudgeTheme.accent.opacity(0.35))
+                        .frame(width: max(0, at(marks.end) - at(marks.start)), height: 6).offset(x: at(marks.start))
+                }
+                Capsule().fill(PudgeTheme.accent).frame(width: at(fraction), height: 6)
+                Circle().fill(Color.white).frame(width: CGFloat(thumb), height: CGFloat(thumb)).shadow(radius: 2)
+                    .offset(x: at(fraction) - CGFloat(thumb / 2))
+                // Over the thumb and taller than it, white with a dark edge: a mark the thumb
+                // stands on (the chapter's end near its last minutes) stays in sight.
+                if let marks {
+                    ForEach(Array([marks.start, marks.end].enumerated()), id: \.offset) { _, mark in
+                        Capsule().fill(Color.white)
+                            .overlay(Capsule().stroke(Color.black.opacity(0.6), lineWidth: 1))
+                            .frame(width: 3, height: CGFloat(thumb) + 8)
+                            .offset(x: at(mark) - 1.5)
+                            .allowsHitTesting(false)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0)
+                .updating($touching) { _, state, _ in state = true }
+                .onChanged { value in
+                    dragging = true
+                    target = Double(ChapterTimeline.position(x: Double(value.location.x), width: width, thumb: thumb, durationMs: durationMs))
+                }
+                .onEnded { value in
+                    let position = ChapterTimeline.position(x: Double(value.location.x), width: width, thumb: thumb, durationMs: durationMs)
+                    target = Double(position); dragging = false
+                    seek(position)
+                })
+        }
+        .frame(height: 32)
+        .onChange(of: touching) { _, now in if !now && dragging { dragging = false } }
+        .accessibilityElement()
+        .accessibilityLabel("Position in audiobook")
+        .accessibilityValue(PudgeTheme.time(Int64(dragging ? target : Double(positionMs))))
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment: step(15)
+            case .decrement: step(-15)
+            @unknown default: break
+            }
+        }
+    }
+}

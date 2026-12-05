@@ -14,7 +14,9 @@ records completion per rule. A pass with nothing pending reads a few state rows:
   history); a per-episode marker makes each selection count once.
 
 A new rule runs on the next maintenance pass by itself; change a rule's ``generation``
-when its predicate changes so that it looks at every episode again.
+when its predicate changes so that it looks at every episode again. A rule with
+``generation_of`` reads its generation when it runs ("final_steps": the versions of the
+steps after the alignment), so it runs again after each change of them.
 
 The rebuild itself is ``AnimeManager._requeue_rebuild``: a Ready or Watched episode
 keeps playing its subtitles while they are prepared again, and keeps them if that fails.
@@ -605,6 +607,38 @@ def _staircase_map_unchecked(selection: Selection) -> bool:
     return is_staircase_map(alignment)
 
 
+def _final_steps_generation() -> str:
+    from .pipeline_cache import pipeline_steps_version
+
+    return "steps:" + pipeline_steps_version()
+
+
+def _final_steps_changed(manager: Any) -> Callable[[Selection], bool]:
+    """Prepared by other versions of the steps after the alignment (clock blocks, scale
+    check, cold open, onset lead, candidate choice): their prepared result is played as it
+    was made (cold-open-3 did not reach Black Clover S2 E8 until it was prepared again).
+    One small JSON read per prepared episode, only when those versions changed."""
+    from .pipeline_cache import final_pipeline_manifest, pipeline_steps_version
+
+    current = pipeline_steps_version()
+    config = manager.config
+
+    def applies(selection: Selection) -> bool:
+        if selection.source == "manual":
+            return False
+        video = Path(selection.item.video_path)
+        try:
+            if not video.is_file():
+                return False
+            manifest = final_pipeline_manifest(video, config)
+        except OSError:
+            return False
+        steps = manifest.get("pipeline_steps") if isinstance(manifest, dict) else None
+        return isinstance(steps, str) and bool(steps) and steps != current
+
+    return applies
+
+
 # --- registry ----------------------------------------------------------------------------
 
 
@@ -623,10 +657,16 @@ class SelectionRebuild:
     summary: str = ""  # log line for a generation rule that queued episodes
     # A predicate that needs the manager (its tools); used instead of ``applies``.
     bind: Callable[[Any], Callable[[Selection], bool]] | None = None
+    # A generation read when the rule runs (the rule runs again whenever it changes).
+    generation_of: Callable[[], str] | None = None
 
     @property
     def progress_key(self) -> str:
         return self.state_key or f"subtitle_rebuild_rule:{self.id}"
+
+    @property
+    def current_generation(self) -> str:
+        return self.generation_of() if self.generation_of is not None else self.generation
 
 
 RULES: tuple[SelectionRebuild, ...] = (
@@ -820,6 +860,18 @@ RULES: tuple[SelectionRebuild, ...] = (
         available=_stt_available,
         summary="Subtitles: checking clocks a few seconds apart against the Japanese speech: {n}",
     ),
+    SelectionRebuild(
+        "final_steps",
+        _never,
+        "jobs.requeueFinalSteps",
+        "generation",
+        # Ready only: a watched episode is not prepared again for this.
+        scope="ready",
+        state_key="subtitle_final_steps_generation",
+        summary="Subtitles: preparing again with the updated last timing steps: {n}",
+        bind=_final_steps_changed,
+        generation_of=_final_steps_generation,
+    ),
 )
 RULES_BY_ID = {rule.id: rule for rule in RULES}
 
@@ -873,7 +925,7 @@ def video_marker_keys(video: Path) -> list[str]:
 def _read_progress(db: Any, rule: SelectionRebuild) -> int | None:
     """History watermark of a completed selection rule; None when it has not run."""
     generation, _sep, watermark = str(db.get_state(rule.progress_key, "") or "").partition(":")
-    if generation != rule.generation or not watermark.isdigit():
+    if generation != rule.current_generation or not watermark.isdigit():
         return None
     return int(watermark)
 
@@ -886,6 +938,10 @@ def _evaluate(manager: Any, plan: list[tuple[SelectionRebuild, int]]) -> dict[st
     }
     for selection in _selections(db, after_id=min(after for _rule, after in plan)):
         item = selection.item
+        if selection.source == "manual":
+            # The user's own choice (also an aligned "Choose subtitle"): a rebuild runs
+            # a fresh search with no --sub and would replace it with another subtitle.
+            continue
         for rule, after in plan:
             if after and selection.history_id <= after:
                 continue
@@ -908,11 +964,11 @@ def _finish(manager: Any, plan: list[tuple[SelectionRebuild, int]], counts: dict
     db = manager.db
     for rule, _after in plan:
         if rule.kind == "generation":
-            db.set_state(rule.progress_key, rule.generation)
+            db.set_state(rule.progress_key, rule.current_generation)
             if counts[rule.id] and rule.summary:
                 manager.log(rule.summary.format(n=counts[rule.id]))
         else:
-            db.set_state(rule.progress_key, f"{rule.generation}:{top}")
+            db.set_state(rule.progress_key, f"{rule.current_generation}:{top}")
     logger = getattr(manager, "logger", None)
     if logger is not None and any(counts.values()):
         logger.info(
@@ -925,7 +981,7 @@ def run_rule(manager: Any, rule_id: str) -> int:
     """One rule over every prepared episode (a generation rule only while not done)."""
     rule = RULES_BY_ID[rule_id]
     db = manager.db
-    if rule.kind == "generation" and db.get_state(rule.progress_key, "") == rule.generation:
+    if rule.kind == "generation" and db.get_state(rule.progress_key, "") == rule.current_generation:
         return 0
     if rule.available is not None and not rule.available(manager):
         return 0
@@ -943,7 +999,7 @@ def run_pending_rules(manager: Any) -> dict[str, int]:
     plan: list[tuple[SelectionRebuild, int]] = []
     for rule in RULES:
         if rule.kind == "generation":
-            if db.get_state(rule.progress_key, "") != rule.generation:
+            if db.get_state(rule.progress_key, "") != rule.current_generation:
                 # Not marked done while it cannot look (e.g. ffprobe not found yet).
                 if rule.available is not None and not rule.available(manager):
                     continue

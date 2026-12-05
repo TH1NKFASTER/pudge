@@ -357,7 +357,7 @@ def test_a_moved_cold_open_does_not_run_into_the_song_marks() -> None:
     output, onsets = _cold_open_episode([(20.2, 35.0, "♪～"), (35.0, 90.0, "♪～")])
     moved, info = cold_open.check_cold_open(output, onsets, _cold_text_score)
     assert info["applied"] is True and info["shift_seconds"] == 5.0
-    assert info["version"] == "cold-open-2" and info["song_marks_moved"] == 1
+    assert info["version"] == cold_open.VERSION and info["song_marks_moved"] == 1
     # The lines keep their length; before, the last one ran over the song mark from 20.2 s.
     assert [cue[:2] for cue in moved[:5]] == [(t, t + 4.0) for t in COLD_TRUTH]
     assert moved[5] == (pytest.approx(23.1), 35.0, "♪～")

@@ -13,6 +13,10 @@
   let submitChain = Promise.resolve();
   const RETRY_MIN_MS = 1000;
   const RETRY_MAX_MS = 60_000;
+  const UNKNOWN_CHECK_MS = 5000;
+  // Pudge stops settling an unknown grade after its last check (review_unknown.py: about
+  // 14 minutes); the page stops asking a little after that.
+  const UNKNOWN_CHECK_FOR_MS = 16 * 60_000;
   let authorizing = false;
   let revealed = false;
   let activeCardKey = '';
@@ -28,6 +32,8 @@
   let authorizedCardKeys = new Set();
   let lastGradeStateSignature = '';
   let prefetchTimer = null;
+  let unknownCheckTimer = null;
+  let unknownCheckSince = 0;
   let warmSyncTimer = null;
   const PREFETCH_INTERVAL_MS = 60_000;
   const WARM_SYNC_INTERVAL_MS = 250;
@@ -60,6 +66,13 @@
     overlay.innerHTML = '<div class="pudge-review-gate-card"></div>';
     document.body.appendChild(overlay);
     overlay.addEventListener('click', event => {
+      // The card's picture opens large (a trackpad pinch on it too: cover_preview.js).
+      const image = event.target.closest?.('.pudge-review-gate-image img');
+      if (image) {
+        event.preventDefault();
+        window.PudgeCoverPreview?.open?.(image);
+        return;
+      }
       const jiten = event.target.closest?.('[data-review-gate-jiten]');
       if (jiten) {
         event.preventDefault();
@@ -96,6 +109,9 @@
   function close() {
     const onCancel = launch?.onCancel;
     generation += 1;
+    clearTimeout(unknownCheckTimer);
+    unknownCheckTimer = null;
+    unknownCheckSince = 0;
     gateActions = null;
     busy = false;
     saving = false;
@@ -145,6 +161,7 @@
   function handleKeydown(event) {
     if (!overlay?.classList.contains('open')) return false;
     if (event?.isComposing || event?.repeat) return false;
+    if (window.PudgeCoverPreview?.isOpen?.()) return false;  // a picture is open over the card
     if (event?.target?.closest?.('input,textarea,select,[contenteditable="true"]')) return false;
 
     const key = String(event?.key || '');
@@ -236,6 +253,18 @@
       .slice(0, 5);
   }
 
+  // Other words of the review spelled like this one (節 as せつ and as ふし): named on
+  // the front, as jpdb and Jiten do, so it is clear which one is asked.
+  function confusableWordsHtml(card, className) {
+    const words = (Array.isArray(card?.pudgeConfusables) ? card.pudgeConfusables : [])
+      .map(word => ({reading: String(word?.reading || '').trim(), meaning: String(word?.meaning || '').trim()}))
+      .filter(word => word.reading || word.meaning)
+      .slice(0, 3);
+    if (!words.length) return '';
+    const items = words.map(word => `<span><b>${esc(word.reading)}</b>${word.reading && word.meaning ? ' — ' : ''}${esc(word.meaning)}</span>`);
+    return `<div class="${className}"><small>${PudgeI18n.t('gate.dontConfuseWith')}</small>${items.join('')}</div>`;
+  }
+
   function rubyHtml(value) {
     const text = String(value || '');
     if (!text.includes('[')) return esc(text);
@@ -257,7 +286,9 @@
       // brackets never leak into the rendered answer. Keep digits and kanji as
       // separate alternatives so 第2[に] annotates only 2, not 第2; digits right before
       // kanji share one reading with them (１０万[じゅうまん] is not 10 + 万[じゅうまん]).
-      const match = pending.match(/([0-9０-９]+[\u3400-\u9fff々]+|[0-9０-９]+|[\u3400-\u9fff々]+)$/u);
+      // One kana can be read by its bracket too (the counter カ in 1[いっ]カ[か]月[げつ]): read as
+      // itself it shows plain (no "[か]" after it), read otherwise it gets the reading above it.
+      const match = pending.match(/([0-9０-９]+[\u3400-\u9fff々〆ヵヶ]+|[0-9０-９]+|[\u3400-\u9fff々〆ヵヶ]+|[ぁ-ゖァ-ヺ])$/u);
       if (!match || !reading) {
         pending += text.slice(i, close + 1);
         i = close;
@@ -265,7 +296,8 @@
       }
       const base = match[0];
       const prefix = pending.slice(0, pending.length - base.length);
-      out += esc(prefix) + `<ruby>${esc(base)}<rt>${esc(reading)}</rt></ruby>`;
+      const plain = /^[ぁ-ゖァ-ヺ]$/u.test(base) && base.replace(/[ァ-ヶ]/g, c => String.fromCharCode(c.charCodeAt(0) - 0x60)) === reading;
+      out += esc(prefix) + (plain ? esc(base) : `<ruby>${esc(base)}<rt>${esc(reading)}</rt></ruby>`);
       pending = '';
       i = close;
     }
@@ -353,6 +385,7 @@
       <div class="pudge-review-gate-answer-word">${jitenWordHtml(card, rubyHtml(rubySource))}</div>
       ${plainReading ? `<div class="pudge-review-gate-reading">${esc(plainReading)}</div>` : ''}
       ${pitchHtml ? `<div class="pudge-review-gate-pitch">${pitchHtml}</div>` : ''}
+      ${confusableWordsHtml(card, 'pudge-review-gate-dont-confuse pudge-review-gate-back-dont-confuse')}
       ${contextImage ? `<div class="pudge-review-gate-image"><img src="${esc(contextImage)}" alt="" loading="lazy"></div>` : ''}
       ${meta.length ? `<div class="pudge-review-gate-meta">${meta.map(value => `<span>${esc(value)}</span>`).join('')}</div>` : ''}
       ${meanings.length ? `<ol class="pudge-review-gate-meanings">${meanings.map(value => `<li>${esc(value)}</li>`).join('')}</ol>` : ''}
@@ -401,6 +434,7 @@
     if (status?.review_actions?.actions?.length) gateActions = status.review_actions;
     currentStatus = {...(currentStatus || {}), ...(status || {})};
     const view = currentStatus || {};
+    scheduleUnknownCheck(view);
     const completed = displayedCompleted(view);
     const required = Math.max(1, Number(view?.required || 1));
     const width = Math.max(0, Math.min(100, completed / required * 100));
@@ -422,6 +456,7 @@
         <div class="pudge-review-gate-front">
           <div class="pudge-review-gate-word">${jitenWordHtml(card, frontMarkup, 'pudge-review-gate-word-text')}</div>
           ${frontConfusable.length ? `<div class="pudge-review-gate-front-confusable"><small>${PudgeI18n.t('gate.confusableReadings')}</small><span>${esc(frontConfusable.join(' ・ '))}</span></div>` : ''}
+          ${confusableWordsHtml(card, 'pudge-review-gate-dont-confuse')}
           <button class="primary pudge-review-gate-show-answer" data-review-gate-show-answer>${PudgeI18n.t('gate.showAnswer')} <kbd>${PudgeI18n.t('gate.spaceKey')}</kbd></button>
         </div>
         <div class="pudge-review-gate-back"${revealed ? '' : ' hidden'}>${backDetails(card)}</div>`;
@@ -546,6 +581,9 @@
   async function finishAndLaunch() {
     const pending = launch;
     generation += 1;
+    clearTimeout(unknownCheckTimer);
+    unknownCheckTimer = null;
+    unknownCheckSince = 0;
     busy = false;
     saving = false;
     pendingSubmits = 0;
@@ -736,6 +774,43 @@
     });
   }
 
+  // A grade whose outcome stayed unknown is settled by Pudge in the background (Jiten's
+  // review history, or the same grade sent again): the page asks for the count now and
+  // then while such a grade is left, and opens the episode once the quota is met.
+  function scheduleUnknownCheck(view) {
+    const waiting = Array.isArray(view?.unknown_card_keys) && view.unknown_card_keys.length > 0;
+    if (!waiting) { unknownCheckSince = 0; return; }
+    if (!launch || unknownCheckTimer) return;
+    const now = Date.now();
+    if (!unknownCheckSince) unknownCheckSince = now;
+    if (now - unknownCheckSince > UNKNOWN_CHECK_FOR_MS) return;  // settled or given up by now
+    const myGeneration = generation;
+    unknownCheckTimer = setTimeout(async () => {
+      unknownCheckTimer = null;
+      if (myGeneration !== generation || !launch) return;
+      const target = launch;
+      let status = null;
+      try {
+        status = target.content
+          ? await window.pywebview.api.content_review_status?.(target.token)
+          : await window.pywebview.api.review_gate_status?.(target.path);
+      } catch (error) {
+        console.debug('review gate unknown check', error);
+      }
+      if (myGeneration !== generation || !launch) return;
+      if (!status || typeof status !== 'object') { render({}, {replaceCards:false}); return; }
+      const before = Array.isArray(currentStatus?.unknown_card_keys) ? currentStatus.unknown_card_keys.length : 0;
+      const after = Array.isArray(status.unknown_card_keys) ? status.unknown_card_keys.length : 0;
+      if (after < before) uiLog('review_unknown_counted', {completed:Number(status.completed || 0), remaining:Number(status.remaining || 0), granted:Boolean(status.granted)});
+      if ((status.granted || status.blocking === false) && pendingSubmits === 0 && !undoing) {
+        currentStatus = {...(currentStatus || {}), ...status};
+        void finishAndLaunch();
+        return;
+      }
+      render(status, {replaceCards:false});  // schedules the next check while one is left
+    }, UNKNOWN_CHECK_MS);
+  }
+
   async function sendReview(entry) {
     const myGeneration = entry.generation;
     const current = () => myGeneration === generation && Boolean(launch);
@@ -796,10 +871,13 @@
         uiLog('review_result', {card:submittedKey, grade:String(grade || 'good'), outcome:String(result?.outcome || ''), completed:Number(result?.completed || 0), remaining:Number(result?.remaining || 0), granted:Boolean(result?.granted), duration_ms:Math.round((performance?.now?.() ?? Date.now()) - submitStartedAt)});
         if (result?.outcome === 'unknown') {
           uiLog('review_optimistic_rollback', {card:submittedKey, reason:'outcome_unknown', displayed_completed:displayedCompleted(currentStatus), confirmed_completed:Number(currentStatus?.completed || 0), optimistic_pending:optimisticReviewed});
-          window.toast?.(result?.message || (PudgeI18n.t('gate.reviewOutcomeIsUnknownIt')));
+          window.toast?.(PudgeI18n.t('gate.reviewOutcomeIsUnknownIt'));
         } else {
           uiLog('review_optimistic_confirm', {card:submittedKey, displayed_completed:displayedCompleted(currentStatus), confirmed_completed:Number(currentStatus?.completed || 0), optimistic_pending:optimisticReviewed});
-          window.dispatchEvent?.(new CustomEvent('pudge-review-completed',{detail:{backend:'jiten',wordId:entry.wordId,readingIndex:entry.readingIndex}}));
+          if (result?.ok && ['confirmed', 'already_counted'].includes(String(result?.outcome || ''))) {
+            // Only a grade Jiten holds: "pending" and "already_granted" never reached it.
+            window.dispatchEvent?.(new CustomEvent('pudge-review-completed',{detail:{backend:'jiten',wordId:entry.wordId,readingIndex:entry.readingIndex}}));
+          }
         }
         if ((result?.granted || !result?.blocking) && !entry.undone && pendingSubmits <= 1) {
           // The last save of the quota landed: the episode opens.
@@ -844,10 +922,15 @@
     render({loading:false}, {replaceCards:false});
     uiLog('review_undo_optimistic', {card:entry.cardKey, grade:entry.grade, history_remaining:reviewHistory.length});
 
+    // The gate may close (or open for another episode) while the grade is still saving:
+    // the undo still goes to the gate that took the grade, and only that gate's view changes.
+    const target = entry.launch || launch || {};
+    const sameGate = () => entry.generation === undefined || entry.generation === generation;
     try {
       const submitted = entry.submitPromise ? await entry.submitPromise : entry.result;
       const outcome = String(submitted?.outcome || '');
       if (outcome === 'cancelled' || outcome === 'retry') {
+        if (!sameGate()) return true;
         // Never reached Jiten (still queued or held back by the budget): nothing to undo there.
         optimisticUndoCount = Math.max(0, optimisticUndoCount - 1);
         authorizedCardKeys.add(entry.cardKey);
@@ -866,13 +949,17 @@
         );
       }
 
-      const result = await (launch.content?window.pywebview.api.content_review_undo:window.pywebview.api.review_gate_undo)(
-        launch.content?launch.token:launch.path,
+      const result = await (target.content?window.pywebview.api.content_review_undo:window.pywebview.api.review_gate_undo)(
+        target.content?target.token:target.path,
         Number(entry.card?.wordId || 0),
         Number(entry.card?.readingIndex || 0),
       );
       if (!result?.ok || String(result?.outcome || '') !== 'undone') {
         throw new Error(result?.message || PudgeI18n.t('gate.undoFailed', {outcome: String(result?.outcome || 'unknown')}));
+      }
+      if (!sameGate()) {
+        uiLog('review_undo_confirm', {card:entry.cardKey, closed:true});
+        return true;
       }
 
       currentStatus = {...(currentStatus || {}), ...(result || {})};
@@ -883,6 +970,13 @@
       uiLog('review_undo_confirm', {card:entry.cardKey, completed:Number(result?.completed || 0), remaining:Number(result?.remaining || 0)});
       return true;
     } catch (error) {
+      if (!sameGate()) {
+        uiLog('review_undo_error', {card:entry.cardKey, closed:true, error:String(error?.message || error || '')});
+        window.toast?.(
+          PudgeI18n.t('gate.couldNotUndoPreviousReviewError', {error: String(error?.message || error || '')})
+        );
+        return false;
+      }
       optimisticUndoCount = Math.max(0, optimisticUndoCount - 1);
       undoing = false;
       authorizedCardKeys.delete(entry.cardKey);

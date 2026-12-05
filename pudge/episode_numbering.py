@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Iterator
 
 from .config import AppConfig
-from .filename import normalize_title, title_similarity
+from .filename import continues_as_numbered_season, normalize_title, title_similarity
 from .fsutil import atomic_write_json
 from .models import AniListAnime
 from .release_parser import double_episode_span, parse_release_name
@@ -21,7 +21,7 @@ from . import external_episode_numbering as external
 
 _LOGGER = logging.getLogger(__name__)
 
-RESOLVER_VERSION = 4  # scoped release continuity and reversible cached rules
+RESOLVER_VERSION = 5  # a numbered later season counts a long-running prequel (Black Clover 2nd Season)
 _CACHE_TTL_SECONDS = 7 * 24 * 3600
 # "Found, offset 0" is cached for a day: a sequel added to AniList later is seen
 # within 24 h instead of re-walking the relation chain on every call.
@@ -184,7 +184,21 @@ def match_release_episode(
                 mapped, status = None, "rejected"
         elif not re.search(r"(?i)\b1st\s+STAGE\s*$", _title(anime)):
             status = "ambiguous"
-    elif requested is not None and raw in alternative_episodes and raw != requested:
+    elif (
+        requested is not None
+        and season is not None
+        and raw != requested
+        and int(raw) in season_scoped_aliases(numbering_context, requested, season)
+    ):
+        # "Mushoku Tensei S2 - 13" for the 12-episode "Part 2": its TVDB season counts on
+        # from the earlier part. Only with that season's marker in the name.
+        mapped, scheme, rule = requested, "season-alias", "external-season-alias"
+    elif (
+        requested is not None
+        and raw in alternative_episodes
+        and raw != requested
+        and not _local_number_of_this_season(anime, season, raw)
+    ):
         mapped, scheme, rule = requested, "absolute-alias", "discovery-alias"
     if numbering_context is not None and numbering_context.status == "conflict":
         # The external index and the AniList chain disagree about the other
@@ -237,6 +251,37 @@ def _value(obj: Any, name: str, default: Any = None) -> Any:
 def _media_id(anime: Any) -> int:
     raw = _value(anime, "media_id", _value(anime, "id", 0))
     return int(raw or 0)
+
+
+def season_scoped_aliases(
+    numbering: EpisodeNumbering | None, requested: int | None, season: int | None
+) -> set[int]:
+    """The requested episode's number in an external season's own count (TVDB "S02E13"),
+    for a release naming that season; empty for any other season or none."""
+    if numbering is None or requested is None or season is None or int(season) <= 1:
+        return set()
+    if numbering.status != "resolved" or int(numbering.media_episode) != int(requested):
+        return set()
+    return {
+        int(episode)
+        for _source, alias_season, episode in numbering.season_aliases
+        if int(alias_season) == int(season) and int(episode) != int(requested) and int(episode) > 0
+    }
+
+
+def _local_number_of_this_season(anime: Any, season: int | None, number: int) -> bool:
+    """A release naming this entry's own season ("S02E14" for a "2nd Season" of 25
+    episodes) with a number the season has: its local episode, not the absolute alias of
+    an earlier one (Boku no Hero Academia 2nd Season episode 1 is absolute 14)."""
+    total = _episodes(anime)
+    if season is None or int(season) <= 1 or not total or int(number) > total:
+        return False
+    try:
+        from .providers.nyaa import _expected_season
+
+        return _expected_season(anime) == int(season)
+    except (AttributeError, TypeError, ValueError):
+        return False
 
 
 def _title(anime: Any) -> str:
@@ -378,6 +423,9 @@ def episode_numbering_from_graph(
             incoming.setdefault(target, []).append(source)
 
     episode_cap = max(100, _episodes(anime) * 4)
+    # The long-running prequel a numbered later season continues is counted past the cap
+    # ("Black Clover 2nd Season" after the 170 episodes of "Black Clover").
+    own_titles = [*_titles(anime), str(nodes[media_id].get("title") or "")]
     current_id = media_id
     visited = {current_id}
     offset = 0
@@ -404,7 +452,9 @@ def episode_numbering_from_graph(
             except (TypeError, ValueError):
                 count = 0
             if fmt in _COUNTED_FORMATS:
-                if count < 1 or count > episode_cap:
+                if count < 1 or (
+                    count > episode_cap and not continues_as_numbered_season(own_titles, [candidate_title])
+                ):
                     continue
                 counted = count
             elif fmt in _BRIDGE_FORMATS:

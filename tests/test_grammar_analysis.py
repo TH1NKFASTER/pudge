@@ -307,7 +307,7 @@ def test_grammar_is_offered_only_with_a_configured_llm(page) -> None:
         await __settle(openLightNovel(6)); await __tick(300);
         await selectParagraph(0);
         await press('[data-pudge-translate-now]'); await __tick(10);
-        return {toggle: __visible('#lnAssistantToggle'), translated: __text('#pudgeTranslationPop'),
+        return {toggle: __visible('#lnAssistantToggle'), translated: __text('#pudgeTranslationPop .pudge-translation-text'),
                 grammar: Boolean(document.querySelector('#pudgeTranslationPop [data-pudge-grammar]')),
                 analyzed: await PudgeReadingTools.grammar.analyze()};
         """,
@@ -365,7 +365,7 @@ def test_selecting_offers_translate_and_explain_at_once(page) -> None:
         + """
         window.GRAMMAR_ANSWERS.push({status: 'complete', sentence: '猫が好きだ。', points: []});
         await selectParagraph(0);
-        const offer = [...document.querySelectorAll('#pudgeTranslationPop button')].map(b => b.innerText.trim());
+        const offer = [...document.querySelectorAll('#pudgeTranslationPop button:not([data-pudge-translation-close])')].map(b => b.innerText.trim());
         await press('[data-pudge-grammar]'); await __tick(10);   // explain without translating first
         const explained = grammarBoxes().map(box => box.querySelector('.pudge-grammar-sentence')?.textContent);
         const stillOffered = __visible('#pudgeTranslationPop [data-pudge-translate-now]');

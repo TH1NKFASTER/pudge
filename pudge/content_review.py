@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import secrets
 import threading
 from pathlib import Path
@@ -13,6 +14,8 @@ from .review_providers import credential_account_key, ReviewOutcomeUnknown
 from .review_actions import resolve_wire_grade
 from .i18n import err
 from .light_novels import JitenUnavailableError
+from .confusable_words import annotate as annotate_confusables
+from .review_unknown import RESOLVE_DELAYS, resolve_unknown_review_later
 
 
 class ContentReviewService:
@@ -160,7 +163,7 @@ class ContentReviewService:
             **progress.payload(),
             "blocking": not progress.granted,
             "token": token,
-            "cards": session["cards"],
+            "cards": annotate_confusables(session["cards"], scanned["cards"]),
             "unknown_words": scanned.get("unknown_words", []),
             "all_due_episode_words": True,
             "enabled": True,
@@ -241,6 +244,7 @@ class ContentReviewService:
             wire_grade = resolve_wire_grade(
                 "jiten", getattr(self.api.light_novels.settings(), "review_mode", "native"), grade
             )
+            unknown: ReviewOutcomeUnknown | None = None
             try:
                 result = self.api.light_novels.strict_review_submit(
                     word_id,
@@ -249,7 +253,8 @@ class ContentReviewService:
                     attempt_id=attempt_id,
                     expected_account_key=s["account"],
                 )
-            except ReviewOutcomeUnknown:
+            except ReviewOutcomeUnknown as exc:
+                unknown = exc
                 result = {"outcome": "unknown"}
             except JitenUnavailableError as exc:
                 # Held back by Pudge's Jiten budget: nothing was sent, the card stays
@@ -268,6 +273,8 @@ class ContentReviewService:
                 progress = self.store.mark_unknown(
                     s["account"], s["identity"], required=s["required"], card_key=key
                 )
+                if unknown is not None:
+                    self._resolve_unknown_later(s, key, int(word_id), int(reading_index), wire_grade, unknown)
             elif result.get("ok") is False:
                 raise ValueError(result.get("message") or err("review.failed"))
             else:
@@ -275,6 +282,41 @@ class ContentReviewService:
                     s["account"], s["identity"], required=s["required"], card_key=key
                 )
             return {**result, **progress.payload(), "blocking": not progress.granted}
+
+    def status(self, token: str) -> dict[str, Any]:
+        """The session's progress now (a grade whose outcome was unknown may have counted since)."""
+        with self.lock:
+            s = self._session(token)
+            progress = self.store.status(s["account"], s["identity"], required=s["required"])
+            return {**progress.payload(), "ok": True, "blocking": not progress.granted}
+
+    def _resolve_unknown_later(
+        self, session: dict[str, Any], key: str, word_id: int, reading_index: int, grade: str, unknown: Any
+    ) -> None:
+        account, identity, required = session["account"], session["identity"], session["required"]
+
+        def still_unknown() -> bool:
+            with self.lock:
+                return key in self.store.status(account, identity, required=required).unknown_card_keys
+
+        def confirm(_result: dict[str, Any]) -> None:
+            with self.lock:
+                if key in self.store.status(account, identity, required=required).unknown_card_keys:
+                    self.store.mark_confirmed(account, identity, required=required, card_key=key)
+
+        resolve_unknown_review_later(
+            self.api.light_novels,
+            getattr(self.api, "logger", logging.getLogger(__name__)),
+            word_id=word_id,
+            reading_index=reading_index,
+            grade=grade,
+            unknown=unknown,
+            still_unknown=still_unknown,
+            confirm=confirm,
+            label=f"content={identity.kind}:{identity.part}",
+            expected_account_key=account,
+            delays=tuple(getattr(self.api, "REVIEW_UNKNOWN_RESOLVE_DELAYS", RESOLVE_DELAYS)),
+        )
 
     def undo(self, token: str, word_id: int, reading_index: int) -> dict[str, Any]:
         with self.lock:

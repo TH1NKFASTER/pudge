@@ -31,6 +31,9 @@ final class AudioPlayerService: ObservableObject {
     private var partIndex = 0
     private var generation = 0
     private var seeking = false
+    /// Paused before a jump finished: the player is not at positionMs (a new player starts at 0).
+    /// The place stays the jump's target, and Play jumps there first.
+    private var needsSeek = false
     private var lastSaved = 0.0
     private var sleepDeadline: Double?
     private var sleepChapterEnd: Int64?
@@ -50,6 +53,13 @@ final class AudioPlayerService: ObservableObject {
     }
     func play(_ book: AudioManifest, position: Int64? = nil) async throws {
         guard try store.ready(book) else { throw PudgeError.invalid("Download the whole audiobook first") }
+        if position == nil, player != nil, let current = self.book, current.assetId == book.assetId,
+           current.editionId == book.editionId {
+            // "Continue" on the book already loaded: its place is the live one (the stored one is
+            // up to 5 s older, and starting again jumped back and began a new session).
+            if !playing { resume() }
+            return
+        }
         let start = try position ?? store.localPosition(assetId: book.assetId, editionId: book.editionId)
         stop(releaseSession: false)
         self.book = book; sessionId = UUID().uuidString.lowercased(); sequence = 0
@@ -81,7 +91,7 @@ final class AudioPlayerService: ObservableObject {
         reclaimSession()
         let location = try AudioTimeline(book).locate(min(book.durationMs, max(0, target)))
         generation += 1; let ticket = generation
-        seeking = true
+        seeking = true; needsSeek = false
         defer { if ticket == generation { seeking = false } }
         positionMs = min(book.durationMs, max(0, target))
         if player == nil || partIndex != location.index {
@@ -112,14 +122,22 @@ final class AudioPlayerService: ObservableObject {
         let success = await player?.seek(to: CMTime(seconds: local, preferredTimescale: 1000), toleranceBefore: .zero, toleranceAfter: .zero) ?? false
         guard ticket == generation else { return }
         seeking = false
-        guard success else { playing = false; throw PudgeError.invalid("The player did not confirm the jump") }
+        guard success else {
+            // Paused for real, and the lock screen told: audio went on while the screen said
+            // paused, and the next headphone press resumed instead of pausing.
+            failJump("The player did not confirm the jump"); throw PudgeError.invalid("The player did not confirm the jump")
+        }
         capturePosition()
         guard abs(positionMs - min(book.durationMs, max(0, target))) <= 1000 else {
-            player?.pause(); playing = false; throw PudgeError.invalid("The player did not confirm the exact position")
+            failJump("The player did not confirm the exact position")
+            throw PudgeError.invalid("The player did not confirm the exact position")
         }
         confirmedPositionMs = positionMs
         if playing { player?.playImmediately(atRate: rate) }
         save(reason); nowPlaying()
+    }
+    private func failJump(_ text: String) {
+        player?.pause(); playing = false; capturePosition(); nowPlaying(); message = text
     }
     func jump(_ seconds: Int64) { Task { try? await seek(positionMs + seconds * 1000) } }
     /// Next chapter (lock screen, headphones, Watch): the next chapter's start; nothing on the last one.
@@ -135,10 +153,36 @@ final class AudioPlayerService: ObservableObject {
     }
     func pause(reason: String = "pause") {
         resumeAfterInterruption = false; player?.pause(); playing = false
-        if seeking { generation += 1; player?.currentItem?.cancelPendingSeeks(); seeking = false }
+        if let deadline = sleepDeadline {
+            // A sleep timer waits while paused (the countdown on screen stops too): a 20-minute
+            // call used to end the book's 15-minute timer at once when playback came back.
+            sleepRemaining = max(0, Int(ceil(deadline - ProcessInfo.processInfo.systemUptime)))
+            sleepDeadline = nil
+        }
+        if seeking { generation += 1; player?.currentItem?.cancelPendingSeeks(); seeking = false; needsSeek = true }
         capturePosition(); save(reason); nowPlaying()
     }
-    func resume() { guard player != nil else { return }; reclaimSession(); playing = true; save("periodic"); player?.playImmediately(atRate: rate); nowPlaying() }
+    func resume() {
+        guard player != nil else { return }
+        if player?.currentItem?.status == .failed || player?.status == .failed {
+            // A failed item (after a media-services reset, say) never plays again: a new player
+            // from the place reached (the screen said playing with no sound).
+            generation += 1; removeObservers(); player = nil; needsSeek = true
+        }
+        if sleepDeadline == nil, let remaining = sleepRemaining, remaining > 0 {
+            sleepDeadline = ProcessInfo.processInfo.systemUptime + Double(remaining)
+        }
+        reclaimSession(); playing = true
+        if needsSeek {
+            // The jump was cut short by a pause: finish it (it starts playback when it lands).
+            let target = positionMs
+            Task { [weak self] in
+                do { try await self?.seek(target, reason: "seek") } catch { self?.message = error.localizedDescription }
+            }
+            nowPlaying(); return
+        }
+        save("periodic"); player?.playImmediately(atRate: rate); nowPlaying()
+    }
     private func reclaimSession() {
         guard handedOff, let book else { return }
         handedOff = false; sessionId = UUID().uuidString.lowercased(); sequence = 0
@@ -162,20 +206,31 @@ final class AudioPlayerService: ObservableObject {
         self.rate = min(3, max(0.5, rate)); if playing { player?.rate = self.rate }; nowPlaying()
     }
     func setSleep(minutes: Int?, chapterEnd: Bool = false) {
-        sleepDeadline = minutes.map { ProcessInfo.processInfo.systemUptime + Double($0 * 60) }
+        // Set while paused: it starts counting when playback does.
+        sleepDeadline = playing ? minutes.map { ProcessInfo.processInfo.systemUptime + Double($0 * 60) } : nil
         sleepChapterEnd = chapterEnd ? book?.chapters.first(where: { $0.endMs > positionMs })?.endMs : nil
         sleepRemaining = minutes.map { $0 * 60 }
     }
     func stop(releaseSession: Bool = true) {
         if book != nil { pause(reason: "stop") }
-        generation += 1; removeObservers(); player = nil
+        generation += 1; removeObservers(); player = nil; needsSeek = false
         if let book { for part in book.parts { try? store.setProtection(resourceId: part.resourceId, active: false) } }
         sleepDeadline = nil; sleepChapterEnd = nil; sleepRemaining = nil
         book = nil; playing = false
         artwork = nil; artworkKey = nil; artworkLoading = nil; lastChapterTitle = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        // Forgotten: the headphones, the lock screen and Control Center no longer reach it (a
+        // press on the AirPods started the book while an episode or another app's video played).
+        NowPlayingCommands.setEnabled(false)
         // Release the audio session so the Dynamic Island / lock screen player disappears.
         if releaseSession { try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
+    }
+    /// The player sheet went away (Done, or swiped down): a paused book is forgotten (its place
+    /// is saved; Continue resumes it), a playing one goes on with the mini player.
+    func playerDismissed() {
+        guard AudiobookDismissal.forgets(loaded: book != nil, playing: playing) else { return }
+        AppLog.write("player", "forgotten when its player closed: \(book?.title ?? "")")
+        stop()
     }
     private func removeObservers() {
         statusObservation = nil
@@ -183,6 +238,7 @@ final class AudioPlayerService: ObservableObject {
         if let ended { NotificationCenter.default.removeObserver(ended) }; ended = nil
     }
     private func capturePosition() {
+        if needsSeek { return }  // positionMs is the unfinished jump's target, not where the player is
         guard let player, player.currentItem?.status == .readyToPlay, player.currentTime().seconds.isFinite else {
             positionMs = confirmedPositionMs; return
         }
@@ -247,7 +303,11 @@ final class AudioPlayerService: ObservableObject {
         if let art = currentArtwork(book) { info[MPMediaItemPropertyArtwork] = art }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         // Chapter buttons only for a book with chapters; the speed shown is the app's.
+        NowPlayingCommands.setEnabled(true)
         let commands = MPRemoteCommandCenter.shared()
+        let skip = NSNumber(value: NowPlayingChapters.skipSeconds)
+        commands.skipForwardCommand.preferredIntervals = [skip]
+        commands.skipBackwardCommand.preferredIntervals = [skip]
         let hasChapters = !book.chapters.isEmpty
         commands.nextTrackCommand.isEnabled = hasChapters && NowPlayingChapters.nextStart(positionMs: positionMs, chapters: book.chapters) != nil
         commands.previousTrackCommand.isEnabled = hasChapters
@@ -325,6 +385,8 @@ final class AudioPlayerService: ObservableObject {
             }
             return .success
         }
+        // Nothing loaded yet: off until a book plays (nowPlaying) or an episode opens.
+        NowPlayingCommands.setEnabled(false)
         systemObservers.append(NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
             Task { @MainActor in
                 guard let self, let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
@@ -340,5 +402,20 @@ final class AudioPlayerService: ObservableObject {
         systemObservers.append(NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
             Task { @MainActor in if note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue { self?.pause(reason: "interruption") } }
         })
+    }
+}
+
+/// The remote commands (lock screen, Control Center, headphones, Apple Watch) on or off as a
+/// whole: off while nothing is loaded, so the system gives the headphones' presses to the app
+/// that plays (the audiobook's and an episode's targets stay; they answer only for what is open).
+enum NowPlayingCommands {
+    @MainActor static func setEnabled(_ enabled: Bool) {
+        let commands = MPRemoteCommandCenter.shared()
+        for command in [commands.playCommand, commands.pauseCommand, commands.togglePlayPauseCommand,
+                        commands.skipForwardCommand, commands.skipBackwardCommand, commands.changePlaybackPositionCommand,
+                        commands.changePlaybackRateCommand, commands.bookmarkCommand,
+                        commands.nextTrackCommand, commands.previousTrackCommand] {
+            command.isEnabled = enabled
+        }
     }
 }

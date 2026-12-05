@@ -17,6 +17,7 @@ import time
 import unicodedata
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from contextlib import contextmanager
 from dataclasses import dataclass
 from html.parser import HTMLParser
@@ -68,6 +69,7 @@ from .jpdb_parse import (
     JpdbParseError,
     convert_parse_result,
     normalized_jpdb_state,
+    vocabulary_entry,
 )
 from .word_states import (
     DEFAULT_WORD_COLORS,
@@ -89,6 +91,7 @@ from .review_providers import (
     JPDB_API_BASE,
     JitenReviewProvider,
     JpdbReviewProvider,
+    ReviewLookupFailed,
     ReviewNotSent,
     ReviewOutcomeUnknown,
     ReviewProviderError,
@@ -148,6 +151,12 @@ def permanent_import_failure(exc: BaseException) -> bool:
         return False
     # ValueError covers UnicodeError and ArchiveTooLargeError; SyntaxError the XML ParseError.
     return isinstance(exc, (LightNovelError, zipfile.BadZipFile, ValueError, KeyError, SyntaxError))
+
+
+# How long a gate grade waits for Jiten's answer. Jiten answers in well under a second;
+# a request that hangs longer is settled later from the review history
+# (review_unknown.py) instead of holding the grades queued behind it.
+STRICT_REVIEW_TIMEOUT_SECONDS = 15.0
 
 
 class JitenUnavailableError(LightNovelError):
@@ -2895,7 +2904,15 @@ class LightNovelService:
                         restored += 1
                     if not wanted:
                         break
-        except (OSError, RuntimeError, NotImplementedError, zipfile.BadZipFile, ArchiveTooLargeError) as exc:
+        except (
+            OSError,
+            RuntimeError,
+            NotImplementedError,
+            zipfile.BadZipFile,
+            ArchiveTooLargeError,
+            zlib.error,
+            EOFError,
+        ) as exc:
             self._log("LN illustration repair skipped book=%s error=%s", book_id, exc)
         if restored:
             self._log("LN restored missing EPUB illustrations book=%s count=%s", book_id, restored)
@@ -3122,6 +3139,8 @@ class LightNovelService:
                                 NotImplementedError,
                                 zipfile.BadZipFile,
                                 ArchiveTooLargeError,
+                                zlib.error,  # damaged deflate data
+                                EOFError,
                             ):
                                 # Missing, encrypted, oversized or damaged illustration: only
                                 # that image is lost (it used to fail the whole import).
@@ -3851,7 +3870,12 @@ class LightNovelService:
             )
         except jiten_client.JitenRefused as exc:
             raise JitenUnavailableError.of(exc) from exc  # not sent: safe to try again
-        except (httpx.TimeoutException, httpx.NetworkError) as exc:
+        except httpx.PoolTimeout as exc:
+            # No connection was free: the request never left this Mac.
+            raise JitenUnavailableError(str(exc), reason="pool") from exc
+        except httpx.TransportError as exc:
+            # Any transport failure after the request left (a dropped connection,
+            # RemoteProtocolError, a proxy error) may already have applied it.
             raise JitenMutationUnknown(err("ln.jitenMutationUnknown", error=exc)) from exc
         if response.status_code == 408 or response.status_code >= 500:
             raise JitenMutationUnknown(err("ln.jitenMutationUnknownHttp", status=response.status_code))
@@ -4754,8 +4778,13 @@ class LightNovelService:
                 # Graded while Jiten answered: maybe the state from before the grade.
                 payload["stale"] = True
                 return payload
+            kept = dict(payload)
+            if "studyDeckIds" in kept:
+                # Deck membership here is only the stale entry's: never keep it as fresh.
+                kept.pop("studyDeckIds")
+                kept["normalizedState"] = self._normalized_state(list(kept.get("states") or []), None)
             with self._jiten_live_state_lock:
-                self._jiten_live_state_cache[key] = (time.monotonic(), dict(payload))
+                self._jiten_live_state_cache[key] = (time.monotonic(), kept)
             return payload
         except Exception:
             if stale is not None:
@@ -5863,6 +5892,49 @@ class LightNovelService:
         user's study decks is "not_in_deck" when deck membership is known."""
         in_deck = bool(study_deck_ids) if isinstance(study_deck_ids, list) else None
         return normalized_word_state(states, in_deck=in_deck)
+
+    def study_token_namespace(self) -> str:
+        """Whose word IDs parsed texts carry (the iPhone's subtitles, books, manga): "jpdb" with
+        jpdb chosen and set up (its ``vid``/``sid``), else "jiten"."""
+        return self._parse_scope()[0]
+
+    def jpdb_words(self, pairs: list[tuple[int, int]]) -> list[dict[str, Any]]:
+        """Dictionary cards of jpdb words for the iPhone: spelling, reading, meanings, frequency
+        and the card state, from one ``lookup-vocabulary`` call (at most 500 words). An ID jpdb
+        does not know comes back ``not_found`` (complete, no meanings), never as another word."""
+        ordered: list[tuple[int, int]] = []
+        for raw_vid, raw_sid in pairs:
+            try:
+                pair = (int(raw_vid), int(raw_sid))
+            except (TypeError, ValueError):
+                continue
+            if pair[0] > 0 and pair[1] >= 0 and pair not in ordered:
+                ordered.append(pair)
+            if len(ordered) >= 500:
+                break
+        if not ordered:
+            return []
+        result = self._jpdb_request(
+            "lookup-vocabulary",
+            {"list": [[vid, sid] for vid, sid in ordered], "fields": list(JPDB_VOCABULARY_FIELDS)},
+        )
+        rows = result.get("vocabulary_info") if isinstance(result, dict) else None
+        rows = rows if isinstance(rows, list) else []
+        out: list[dict[str, Any]] = []
+        for index, (vid, sid) in enumerate(ordered):
+            entry = vocabulary_entry(rows[index]) if index < len(rows) else None
+            if entry is None or (entry["vid"], entry["sid"]) != (vid, sid):
+                out.append(
+                    {"wordId": vid, "readingIndex": sid, "dictionary_complete": True, "not_found": True}
+                )
+                continue
+            states = list(entry.get("cardState") or [])
+            entry["states"] = states
+            entry["normalizedState"] = normalized_jpdb_state(states, bool(entry.get("inDeck")))
+            entry["rawStateLabel"] = ", ".join(states)
+            entry["dictionary_complete"] = True
+            out.append(entry)
+        return out
 
     def jpdb_live_states(self, pairs: list[tuple[int, int]]) -> list[dict[str, Any]]:
         """Live jpdb card state for native (vid, sid) pairs via ``lookup-vocabulary``.
@@ -7485,6 +7557,7 @@ class LightNovelService:
         *,
         attempt_id: str,
         expected_account_key: str | None = None,
+        timeout: float = STRICT_REVIEW_TIMEOUT_SECONDS,
     ) -> dict[str, Any]:
         settings = self.settings()
         if expected_account_key is not None:
@@ -7495,6 +7568,8 @@ class LightNovelService:
         backend = str(settings.study_backend or "jiten").casefold()
         if backend != "jiten":
             raise LightNovelError(err("ln.strictGateJitenOnly"))
+        review_count_before: int | None = None
+        attempted_at = time.time()
         try:
             provider = JitenReviewProvider(settings.jiten_api_key)
             # Revalidate immediately before the mutation. This prevents a stale
@@ -7503,25 +7578,98 @@ class LightNovelService:
             # timings separate so runtime diagnostics can distinguish slow
             # review-history from a slow POST /review.
             started = time.perf_counter()
-            provider.validate_strict_review_candidate(int(word_id), int(reading_index))
+            state = provider.validate_strict_review_candidate(int(word_id), int(reading_index))
+            review_count_before = int(state.get("review_count") or 0)
             revalidate_ms = round((time.perf_counter() - started) * 1000.0, 1)
             mutation_started = time.perf_counter()
+            attempted_at = time.time()
             result = provider.submit_review(
                 int(word_id),
                 int(reading_index),
                 str(grade),
                 attempt_id=str(attempt_id),
+                timeout=timeout,
             )
             self.invalidate_jiten_live_state(int(word_id), int(reading_index))
             result["revalidate_ms"] = revalidate_ms
             result["mutation_ms"] = round((time.perf_counter() - mutation_started) * 1000.0, 1)
             result["provider_total_ms"] = round((time.perf_counter() - started) * 1000.0, 1)
             return result
-        except ReviewOutcomeUnknown:
+        except ReviewOutcomeUnknown as exc:
+            # What a later check needs to tell whether the grade landed.
+            exc.review_count_before = review_count_before
+            exc.attempted_at = attempted_at
             raise
+        except ReviewLookupFailed as exc:
+            # The check before the grade got no answer: nothing was graded, so the
+            # page sends the same grade again shortly instead of dropping the card.
+            raise JitenUnavailableError(str(exc), reason="lookup_failed", retry_after=5.0) from exc
         except ReviewNotSent as exc:
             # Pudge's Jiten budget held the grade back: nothing reached Jiten, the card
             # stays on offer and the same grade can be sent again after ``retry_after``.
+            raise JitenUnavailableError(str(exc), reason="rate_limited", retry_after=exc.retry_after) from exc
+        except ReviewProviderError as exc:
+            raise LightNovelError(str(exc)) from exc
+
+    def strict_review_resolve(
+        self,
+        word_id: int,
+        reading_index: int,
+        grade: str,
+        *,
+        attempt_id: str,
+        attempted_at: float,
+        review_count_before: int | None = None,
+        expected_account_key: str | None = None,
+        timeout: float = STRICT_REVIEW_TIMEOUT_SECONDS,
+    ) -> dict[str, Any]:
+        """Settle a grade whose outcome stayed unknown (its POST timed out or dropped).
+
+        Jiten's review history says whether the grade landed; if it did not, the same
+        grade goes again under the same ``clientRequestId`` (Jiten answers a repeated id
+        from its cache, so a grade that lands late is still saved only once). Raises
+        ``ReviewOutcomeUnknown`` when the resend gets no answer either,
+        ``JitenUnavailableError`` when nothing could be asked (history read or budget)
+        and ``LightNovelError`` when Jiten refuses the card."""
+        settings = self.settings()
+        if expected_account_key is not None:
+            from .review_providers import credential_account_key
+
+            if credential_account_key("jiten", settings.jiten_api_key) != expected_account_key:
+                raise LightNovelError(err("ln.jitenAccountChanged"))
+        if str(settings.study_backend or "jiten").casefold() != "jiten":
+            raise LightNovelError(err("ln.strictGateJitenOnly"))
+        try:
+            provider = JitenReviewProvider(settings.jiten_api_key)
+            if provider.reviewed_since(
+                int(word_id),
+                int(reading_index),
+                since=float(attempted_at),
+                review_count_before=review_count_before,
+            ):
+                self.invalidate_jiten_live_state(int(word_id), int(reading_index))
+                return {
+                    "ok": True,
+                    "outcome": "confirmed",
+                    "resolution": "found",
+                    "attempt_id": str(attempt_id),
+                }
+            result = provider.submit_review(
+                int(word_id),
+                int(reading_index),
+                str(grade),
+                attempt_id=str(attempt_id),
+                timeout=timeout,
+            )
+            self.invalidate_jiten_live_state(int(word_id), int(reading_index))
+            return {**result, "resolution": "resent"}
+        except ReviewOutcomeUnknown as exc:
+            exc.review_count_before = review_count_before
+            exc.attempted_at = float(attempted_at)
+            raise
+        except ReviewLookupFailed as exc:
+            raise JitenUnavailableError(str(exc), reason="lookup_failed", retry_after=30.0) from exc
+        except ReviewNotSent as exc:
             raise JitenUnavailableError(str(exc), reason="rate_limited", retry_after=exc.retry_after) from exc
         except ReviewProviderError as exc:
             raise LightNovelError(str(exc)) from exc
@@ -7779,6 +7927,7 @@ class LightNovelService:
                 elif not deck_ids or self._study_unknown_entry("add", pair) is not None:
                     # In a deck after an unconfirmed add: that add went through, but
                     # its sentence and picture were never sent; send them once now.
+                    refused_add: LightNovelError | None = None
                     if not deck_ids:
                         try:
                             self._jiten_mutation(
@@ -7805,30 +7954,43 @@ class LightNovelService:
                                 "stage": "add",
                                 "auto_added": False,
                             }
-                    self._set_study_unknown("add", pair, None)
-                    auto_added = True
-                    try:
-                        marked = self._jiten_card_sentence(sentence, surface)
-                        if marked:
-                            self._jiten_add_custom_sentence(int(word_id), int(reading_index), marked)
-                    except Exception as exc:
-                        enrichment_warnings.append(f"custom sentence: {exc}")
-                    if media_image:
+                        except (JitenUnavailableError, LightNovelSetupRequired):
+                            raise
+                        except LightNovelError as exc:
+                            # Jiten refused the add (a deleted deck, a 4xx): nothing changed,
+                            # so the grade still goes and the word is simply not mined.
+                            refused_add = exc
+                    if refused_add is not None:
+                        mining_skipped = True
+                        enrichment_warnings.append(f"add to deck: {refused_add}")
+                        self._log("SKIP step=jiten.mine word=%s reading=%s error=%r", *pair, str(refused_add))
+                    else:
+                        self._set_study_unknown("add", pair, None)
+                        auto_added = True
                         try:
-                            self._jiten_upload_card_image(
-                                int(word_id),
-                                int(reading_index),
-                                media_image,
-                                filename=media_filename or "pudge-manga-page.jpg",
-                            )
+                            marked = self._jiten_card_sentence(sentence, surface)
+                            if marked:
+                                self._jiten_add_custom_sentence(int(word_id), int(reading_index), marked)
                         except Exception as exc:
-                            # Card media is a Jiten+ feature. Never lose a confirmed
-                            # add/review merely because that optional enrichment is unavailable.
-                            picture = (
-                                "game picture" if str(media_source or "").casefold() == "vn" else "manga page"
-                            )
-                            enrichment_warnings.append(f"{picture}: {exc}")
-                    self.invalidate_jiten_live_state(int(word_id), int(reading_index))
+                            enrichment_warnings.append(f"custom sentence: {exc}")
+                        if media_image:
+                            try:
+                                self._jiten_upload_card_image(
+                                    int(word_id),
+                                    int(reading_index),
+                                    media_image,
+                                    filename=media_filename or "pudge-manga-page.jpg",
+                                )
+                            except Exception as exc:
+                                # Card media is a Jiten+ feature. Never lose a confirmed
+                                # add/review merely because that optional enrichment is unavailable.
+                                picture = (
+                                    "game picture"
+                                    if str(media_source or "").casefold() == "vn"
+                                    else "manga page"
+                                )
+                                enrichment_warnings.append(f"{picture}: {exc}")
+                        self.invalidate_jiten_live_state(int(word_id), int(reading_index))
             attempt = str(attempt_id or f"pudge-{time.time_ns()}")
             unknown = self._study_unknown_entry(
                 "review", pair, max_age=self.STUDY_UNKNOWN_REVIEW_WINDOW_SECONDS
@@ -7873,6 +8035,13 @@ class LightNovelService:
                 if enrichment_warnings:
                     payload["enrichment_warnings"] = enrichment_warnings
                 return payload
+            except ReviewNotSent as exc:
+                # Nothing reached Jiten (its budget, a breaker or a 429 held it back): an
+                # earlier grade's attempt that may have landed stays, so the next grade
+                # goes under it again instead of a new one Jiten would count twice.
+                raise JitenUnavailableError(
+                    str(exc), reason="rate_limited", retry_after=exc.retry_after
+                ) from exc
             except ReviewProviderError as exc:
                 self._set_study_unknown("review", pair, None)
                 raise LightNovelError(str(exc)) from exc
@@ -8519,11 +8688,13 @@ class LightNovelService:
                     (time.time(), int(book_id)),
                 )
 
+            # The series' progress, not this volume row's copy from when it was bound (0 for
+            # a volume opened after an earlier one was finished: AniList went back to 0).
+            floor = self._anilist_series_progress(int(media_id))
+
             def worker() -> None:
                 try:
-                    entry = self._save_anilist_volume(
-                        int(media_id), int(book.get("anilist_progress_volumes") or 0), "CURRENT"
-                    )
+                    entry = self._save_anilist_volume(int(media_id), floor, "CURRENT")
                     with self._connection() as conn:
                         conn.execute(
                             "UPDATE ln_books SET anilist_status=?,updated_at=? WHERE id=?",
@@ -8540,6 +8711,18 @@ class LightNovelService:
             threading.Thread(target=worker, name="ln-anilist-current", daemon=True).start()
         return book
 
+    def _anilist_series_progress(self, media_id: int) -> int:
+        """The highest AniList volume progress known for the series: any of its volume rows
+        or an update still waiting to be sent."""
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT MAX(anilist_progress_volumes) FROM ln_books WHERE anilist_id=?", (int(media_id),)
+            ).fetchone()
+            pending = conn.execute(
+                "SELECT MAX(progress_volumes) FROM ln_anilist_pending WHERE media_id=?", (int(media_id),)
+            ).fetchone()
+        return max(int((row or [0])[0] or 0), int((pending or [0])[0] or 0))
+
     def finish_volume(self, book_id: int) -> dict[str, Any]:
         """Mark a volume finished here at once; AniList is told in the background.
 
@@ -8548,10 +8731,15 @@ class LightNovelService:
         update waits in ``ln_anilist_pending`` (one row per account and title, the highest
         progress) until AniList takes it: sent now, and again on each library refresh."""
         book = self.book(book_id)
-        volume = int(book.get("volume") or (int(book.get("anilist_progress_volumes") or 0) + 1))
-        # Finishing an earlier volume again must never roll AniList progress back.
-        progress = max(volume, int(book.get("anilist_progress_volumes") or 0))
         media_id = book.get("anilist_id")
+        floor = max(
+            int(book.get("anilist_progress_volumes") or 0),
+            self._anilist_series_progress(int(media_id)) if media_id else 0,
+        )
+        volume = int(book.get("volume") or (floor + 1))
+        # Finishing an earlier volume again must never roll AniList progress back (the
+        # series' progress counts, each volume row keeps only its own copy).
+        progress = max(volume, floor)
         status = (
             "COMPLETED"
             if book.get("anilist_total_volumes") and progress >= int(book["anilist_total_volumes"])
@@ -8568,6 +8756,13 @@ class LightNovelService:
                 "UPDATE ln_books SET finished=1,anilist_status=?,anilist_progress_volumes=MAX(anilist_progress_volumes,?),updated_at=? WHERE id=?",
                 (status, volume, now, int(book_id)),
             )
+            if media_id:
+                # Every volume of the series reads the same AniList entry.
+                conn.execute(
+                    "UPDATE ln_books SET anilist_status=?,"
+                    "anilist_progress_volumes=MAX(anilist_progress_volumes,?) WHERE anilist_id=? AND id!=?",
+                    (status, int(progress), int(media_id), int(book_id)),
+                )
             if account:
                 conn.execute(
                     "INSERT INTO ln_anilist_pending(account,media_id,book_id,progress_volumes,status,queued_at) "

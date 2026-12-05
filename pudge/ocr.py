@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gc
 import hashlib
+import json
 import logging
 import platform
 import re
@@ -16,6 +17,7 @@ from typing import Iterable
 
 from PIL import Image
 
+from .fsutil import atomic_write_json
 from .subtitle_formats import write_exact_srt
 from .pgs import (
     END_SEGMENT,
@@ -536,6 +538,18 @@ def extract_embedded_pgs(
     return destination
 
 
+def _srt_cues(path: Path) -> list[OCRCue]:
+    """The cues' text of an SRT this module wrote (times are not needed to judge it)."""
+    text = path.read_text(encoding="utf-8", errors="ignore")
+    cues: list[OCRCue] = []
+    for block in re.split(r"\n\s*\n", text.replace("\r\n", "\n")):
+        lines = [line for line in block.split("\n") if line.strip()]
+        timing = next((index for index, line in enumerate(lines) if " --> " in line), None)
+        if timing is not None:
+            cues.append(OCRCue(0.0, 0.0, "\n".join(lines[timing + 1 :])))
+    return cues
+
+
 def evaluate_ocr_quality(cues: list[OCRCue], display_count: int) -> dict[str, object]:
     texts = [cue.text.strip() for cue in cues if cue.text.strip()]
     joined = "".join(texts)
@@ -595,11 +609,26 @@ def image_subtitle_to_srt(
     # reusing the previous malformed SRT.
     digest = hashlib.sha256(f"ocr-ruby-v2:{source_identity}".encode("utf-8")).hexdigest()
     output = cache_dir / "ocr" / f"{digest}.srt"
+    quality_file = output.with_suffix(".quality.json")
     if output.is_file() and output.stat().st_size > 0 and not force:
+        # The quality found when it was read: an SRT rejected then (an English track, say) was
+        # accepted from the cache on the next play. One from before the file is "review".
+        try:
+            cached_quality = json.loads(quality_file.read_text(encoding="utf-8"))
+            if not isinstance(cached_quality, dict):
+                raise ValueError("quality")
+        except (OSError, ValueError):
+            # Read before the quality was kept: judged again from its own text.
+            cached_quality = evaluate_ocr_quality(_srt_cues(output), 0)
+            cached_quality["recognized_ratio"] = None
+            warnings = [w for w in cached_quality["warnings"] if w != "low_recognition_coverage"]
+            cached_quality.update(
+                warnings=warnings, accepted=not warnings, status="review" if warnings else "accepted"
+            )
         return output, {
             "reason": "cached",
             "cue_count": output.read_text(encoding="utf-8", errors="ignore").count(" --> "),
-            "quality": {"status": "accepted", "accepted": True, "warnings": []},
+            "quality": cached_quality,
         }
 
     if subtitle_path is not None:
@@ -699,6 +728,11 @@ def _ocr_bitmap_source(video: Path, source: Path, output: Path) -> tuple[Path | 
         }
     quality = evaluate_ocr_quality(cues, display_count)
     write_exact_srt([(cue.start, cue.end, cue.text) for cue in cues], output)
+    quality_file = output.with_suffix(".quality.json")
+    try:
+        atomic_write_json(quality_file, quality)
+    except (OSError, TypeError, ValueError):
+        quality_file.unlink(missing_ok=True)
     logger.info(
         "RESULT step=subtitle.ocr video=%s source=%s cues=%s displays=%s output=%s",
         video.name,

@@ -96,20 +96,25 @@ WATCH = "ios/Pudge/UI/WatchScreen.swift"
 
 def test_without_the_mac_the_word_card_shows_saved_data_marked_outdated_and_no_grades() -> None:
     # Away from the Mac a tapped word shows the meanings saved at the last update (no wait for
-    # the network), with a "may be outdated" symbol; grades and decks are not offered.
+    # the network), with a "may be outdated" symbol; grades and decks are not offered. With the
+    # user's own Jiten / jpdb key in Settings (test_fix_iphone_direct_study) the word is asked of
+    # the provider and graded from the phone instead; decks still wait for the Mac.
     card = _swift(STUDY, "struct WordDetailView", "struct WordSheet")
     load = card[card.index("private func load(") :]
-    assert "if media.app.macOffline { showSaved(); return }" in load
+    assert "if media.app.macOffline && !direct { showSaved(); return }" in load
     assert (
         "if let saved = media.savedWord(lookup.token) { detail = saved; outdated = true; failure = nil }"
         in load
     )
     assert 'Image(systemName: "clock.badge.exclamationmark")' in card
     study = card[
-        card.index("if !online || outdated {") : card.index("} else if let options = media.options {")
+        card.index("} else if !online || outdated {") : card.index("} else if let options = media.options {")
     ]
     assert "Grades and decks need the Mac" in study
-    assert "guard !working, online, !outdated else { return }" in card
+    assert (
+        'guard !working, (online && !outdated) || (!online && direct && action == "review") else { return }'
+        in card
+    )
     # Back online: fresh entry and grades again.
     assert "if next && (outdated || failure != nil) {" in card and "await load(refresh: true)" in card
 
@@ -132,11 +137,14 @@ def test_word_data_is_saved_from_every_update_for_offline_use() -> None:
 
 def test_downloaded_episodes_open_without_waiting_for_an_absent_mac() -> None:
     start = _swift(WATCH, "func start(", "struct WatchScreen")
+    assert "guard media.app.macConnection != nil, unfinished || !media.app.macOffline else {" in start
     assert (
-        "guard media.app.macConnection != nil, !media.app.macOffline else { playing = local; return }"
-        in start
+        "let reached = await media.app.reachMac()" in start and "guard reached || unfinished else {" in start
     )
-    assert "guard await media.app.reachMac() else {" in start
+    # Reviews left unfinished ask the Mac again: on the local network only, 6 s at most
+    # (tests/test_fix_ios_gate_cards_and_upright_player.py).
+    assert "let unfinished = media.gateUnfinished(local.id) && media.app.onLocalNetwork" in start
+    assert "try await media.gateBegin(local.id, within: reached ? nil : 6)" in start
     episodes = _swift(MEDIA, "private func loadEpisodes(", "await sendVideoPositions()")
     assert (
         "guard await app.reachMac() else { if episodesError != Self.episodesOffline { episodesError = Self.episodesOffline }; return }"

@@ -161,9 +161,12 @@ button:disabled { opacity:.62; cursor:default; }
 .waiting-card { border-color:var(--warn); cursor:pointer; }
 .download-available-card { border-color:#8e7dff; cursor:default; }
 .download-available-card .cover-action { display:block; width:100%; max-width:none; }
-.download-available-card .airing-meta { height:68px; min-height:68px; }
+.download-available-card .airing-meta { height:80px; min-height:80px; }
 .download-card-button { margin-top:auto; width:100%; padding:5px 7px; font-size:9px; line-height:1.1; }
 .download-card-state { margin-top:auto!important; font-size:9px!important; color:#c9c0ff!important; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+/* A card's state takes up to two lines (one line cut most of them short); the cards are a
+   little taller for it. */
+.airing-meta .airing-state, .airing-meta .download-card-state { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; white-space:normal; line-height:1.2; overflow-wrap:anywhere; }
 .caught-up-card { border-color:var(--accent); cursor:pointer; }
 .dropped-card { border-color:var(--danger); cursor:pointer; opacity:.9; }
 .airing-card.play-starting,.airing-card.play-running { cursor:pointer; }
@@ -173,7 +176,7 @@ button:disabled { opacity:.62; cursor:default; }
 .airing-cover-shell { width:100%; aspect-ratio:104/146; border-radius:0; }
 .airing-card img,.cover-placeholder { width:100%; height:100%; display:block; object-fit:cover; background:#20334f; }
 .cover-placeholder { display:grid; place-items:center; color:var(--muted); }
-.airing-meta { flex:1; height:68px; min-height:68px; display:flex; flex-direction:column; text-align:center; padding:5px 4px 7px; background:rgba(24,38,58,.96); overflow:hidden; }
+.airing-meta { flex:1; height:76px; min-height:76px; display:flex; flex-direction:column; text-align:center; padding:5px 4px 7px; background:rgba(24,38,58,.96); overflow:hidden; }
 .airing-meta strong { display:-webkit-box; min-height:29px; font-size:12px; line-height:1.2; overflow:hidden; -webkit-box-orient:vertical; -webkit-line-clamp:2; }
 .airing-meta span { display:block; font-size:11px; color:#dbe7ff; margin-top:2px; }
 .airing-state { margin-top:auto!important; max-width:100%; font-size:9px!important; color:var(--good)!important; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
@@ -1601,7 +1604,7 @@ function scheduleLnStatePoll(){
         updateCount();
       }
       if(next.refreshing||next.irodori_tts_active)scheduleLnStatePoll();
-    }catch(e){console.error(e);}
+    }catch(e){console.error(e);scheduleLnStatePoll();}
   },900);
 }
 
@@ -1951,7 +1954,8 @@ window.showMediaIdentity=showMediaIdentity;
 async function showCharacterGlossaryEditor(mediaId,title=''){
   if(!Number(mediaId)){toast(PudgeI18n.t('ui.linkTheWorkToAnilist'));return;}
   ui.glossaryMediaId=Number(mediaId);$('modalTitle').textContent=`${PudgeI18n.t('ui.characterNames')} · ${title||''}`;$('modalBody').innerHTML=`<div class="empty">${t('manga.loading')}</div>`;$('modalBackdrop').classList.add('open');
-  const rows=await pywebview.api.character_glossary(Number(mediaId));renderCharacterGlossary(rows);
+  let rows;try{rows=await pywebview.api.character_glossary(Number(mediaId));}catch(error){if(ui.glossaryMediaId===Number(mediaId))$('modalBody').innerHTML=`<div class="empty danger">${escapeHtml(PudgeI18n.message(String(error?.message||error)))}</div>`;return;}
+  renderCharacterGlossary(rows);
 }
 function renderCharacterGlossary(rows){$('modalBody').innerHTML=`<div class="form-grid"><label>${PudgeI18n.t('ui.nameInText')}</label><input id="glossarySource"><label>${PudgeI18n.t('ui.preferredName')}</label><div class="setting-inline-actions"><input id="glossaryPreferred"><button id="glossarySave">${PudgeI18n.t('action.save')}</button></div></div><div>${(rows||[]).map(row=>`<div class="ln-nyaa-row"><span class="title">${escapeHtml(row.source)}</span><span>${escapeHtml(row.preferred)}</span><span>${row.user_override?(PudgeI18n.t('ui.custom')):'AniList'}</span>${row.user_override?`<button aria-label="${PudgeI18n.t('ui.delete')}" data-glossary-delete="${escapeHtml(row.source)}">×</button>`:'<span></span>'}</div>`).join('')}</div>`;}
 window.showCharacterGlossaryEditor=showCharacterGlossaryEditor;
@@ -5035,6 +5039,9 @@ async function handleEscape(event){
   if(ui.lnStudyTriggerCapturing){ui.escapeClosedAboveSelection=true;finishLnStudyTriggerCapture('');return;}
   if(ui.shortcutCaptureTarget){ui.escapeClosedAboveSelection=true;stopShortcutCapture();return;}
   if(window.PudgeLibraryMetadata?.closeIfOpen?.()){ui.escapeClosedAboveSelection=true;return;}
+  // The sidebar player's speed or context menu (it used to stay open while Escape went on
+  // to close a panel or leave full screen).
+  if(window.PudgeSidebarCompanion?.closeMenusIfOpen?.()){ui.escapeClosedAboveSelection=true;return;}
   // The word card is the topmost transient surface in a reader: Escape closes
   // it before clearing text/library selections (it used to be swallowed by a
   // leftover selection and only showed the close button's focus ring).
@@ -5508,7 +5515,7 @@ document.addEventListener('click',async e=>{
   if(anilistCopy){try{await navigator.clipboard.writeText(anilistCopy.dataset.anilistCopy||ANILIST_REDIRECT_URL);toast(PudgeI18n.t('ui.redirectUrlCopied'));}catch(error){toast(t('error.generic',{error:error.message||error}));}return;}
   if(anilistContinue||anilistBack){const flow=(anilistContinue||anilistBack).closest('[data-anilist-flow]'),prefix=flow?.id?.startsWith('o_')?'o':'s',clientId=`${prefix}_anilist_client`,tokenId=`${prefix}_anilist_token`;if(anilistContinue&&!/^\d+$/.test(String($(clientId)?.value||'').trim())){toast(PudgeI18n.t('ui.enterTheNumericClientId'));return;}flow.dataset.step=anilistBack?'client':'token';syncAniListCredentialFlow(clientId,tokenId);if(anilistContinue)$(tokenId)?.focus();return;}
   if(e.target.id==='scanLibrary'){setStatus(t('status.scanning'));ui.state=await pywebview.api.scan_library();renderDataPages();setStatus(t('status.ready'));}
-  if(e.target.id==='repairLibrary'){e.target.disabled=true;try{const r=await pywebview.api.repair_library();if(r?.state){ui.state=r.state;renderDataPages();setPage('settings');}const repairLabels={missing_episode_rows:'missingEpisodeRows',stale_subtitles:'staleSubtitles',spurious_jobs:'spuriousJobs',bitmap_rows:'bitmapRows',jobs_created:'jobsCreated',library_rows:'libraryRows'};const summary=Object.entries(r?.result||{}).map(([k,v])=>`${repairLabels[k]?t(`uiC.repair.${repairLabels[k]}`):k}: ${v}`).join(' • ');const box=$('repairSummary');if(box)box.textContent=summary||t('status.ready');}catch(err){toast(t('error.generic',{error:err.message||err}));}finally{const btn=$('repairLibrary');if(btn)btn.disabled=false;}}
+  if(e.target.id==='repairLibrary'){e.target.disabled=true;try{const r=await pywebview.api.repair_library();if(r?.busy||r?.ok===false){toast(t('toast.maintenanceBusy'));return;}if(r?.state){ui.state=r.state;renderDataPages();setPage('settings');}const repairLabels={missing_episode_rows:'missingEpisodeRows',stale_subtitles:'staleSubtitles',spurious_jobs:'spuriousJobs',bitmap_rows:'bitmapRows',jobs_created:'jobsCreated',library_rows:'libraryRows'};const summary=Object.entries(r?.result||{}).map(([k,v])=>`${repairLabels[k]?t(`uiC.repair.${repairLabels[k]}`):k}: ${v}`).join(' • ');const box=$('repairSummary');if(box)box.textContent=summary||t('status.ready');}catch(err){toast(t('error.generic',{error:err.message||err}));}finally{const btn=$('repairLibrary');if(btn)btn.disabled=false;}}
   if(e.target.id==='refreshLogs')await loadLogs();
   if(e.target.id==='copyDiagnostics'){const button=e.target;button.disabled=true;try{const r=await pywebview.api.copy_diagnostics();let copied=Boolean(r?.copied);if(!copied&&r?.text&&navigator.clipboard?.writeText){try{await navigator.clipboard.writeText(r.text);copied=true;}catch(_){copied=false;}}toast(copied?(PudgeI18n.t('ui.diagnosticsCopiedPasteThemInto')):(PudgeI18n.t('ui.couldNotCopyTheDiagnostics')));}catch(err){toast(t('error.generic',{error:err.message||err}));}finally{button.disabled=false;}}
   if(e.target.id==='openLogs')await pywebview.api.open_log_folder();
@@ -5565,8 +5572,8 @@ document.addEventListener('click',async e=>{
   if(e.target.id==='onboardingCheckDependencies'){captureOnboardingStep();ui.onboardingDependencies=null;ui.onboardingDependenciesError='';const checking=loadOnboardingDependencies();renderOnboarding();await checking;return;}
   if(e.target.id==='onboardingInstallMpv'){captureOnboardingStep();e.target.disabled=true;e.target.textContent=PudgeI18n.t('ui.installingMpv');try{ui.onboardingDependencies=await pywebview.api.install_first_experience_mpv();ui.onboardingDependenciesError='';if(ui.state?.settings)ui.state.settings.mpv_installed=!!ui.onboardingDependencies?.mpv?.installed;toast(PudgeI18n.t('ui.mpvIsReady'));}catch(err){ui.onboardingDependenciesError=err.message||String(err);toast(t('error.generic',{error:ui.onboardingDependenciesError}));}finally{renderOnboarding();}return;}
   if(e.target.id==='onboardingInstallDependencies'){captureOnboardingStep();e.target.disabled=true;e.target.textContent=PudgeI18n.t('ui.installing');try{ui.onboardingDependencies=await pywebview.api.install_first_experience_dependencies({install_jiten_mpv:!!ui.onboardingDraft.install_jiten_mpv,jiten_api_key:ui.onboardingDraft.ln_jiten_api_key||'',jpdb_api_token:ui.onboardingDraft.ln_jpdb_api_token||'',mpv_study_plugin:ui.onboardingDraft.mpv_study_plugin||'auto'});ui.onboardingDependenciesError='';if(ui.onboardingDraft.install_jiten_mpv&&ui.onboardingDraft.mpv_study_plugin==='jiten'&&!ui.onboardingDraft.jiten_developer_tools_confirmed)await pywebview.api.open_developer_tools_settings();toast(PudgeI18n.t('ui.componentsAreReady'));}catch(err){ui.onboardingDependenciesError=err.message||String(err);toast(t('error.generic',{error:ui.onboardingDependenciesError}));}finally{renderOnboarding();}}
-  if(e.target.id==='checkReleaseUpgrades'){e.target.disabled=true;try{const r=await pywebview.api.check_release_upgrades();ui.state=r.state;renderDataPages();setPage('settings');toast(t('toast.releaseUpgradeChecked',{count:r.scheduled||0}));}catch(err){toast(t('error.generic',{error:err.message||err}));}finally{const b=$('checkReleaseUpgrades');if(b)b.disabled=false;}}
-  if(e.target.id==='checkSubtitleUpgrades'){e.target.disabled=true;try{const r=await pywebview.api.check_subtitle_upgrades();ui.state=r.state;renderDataPages();setPage('settings');toast(t('toast.subtitleUpgradeChecked',{count:r.scheduled||0}));if((r.scheduled||0)>0&&!ui.foregroundPollTimer)ui.foregroundPollTimer=setTimeout(pollForegroundWork,500);}catch(err){toast(t('error.generic',{error:err.message||err}));}finally{const b=$('checkSubtitleUpgrades');if(b)b.disabled=false;}}
+  if(e.target.id==='checkReleaseUpgrades'){e.target.disabled=true;try{const r=await pywebview.api.check_release_upgrades();if(r?.busy||r?.ok===false){toast(t('toast.maintenanceBusy'));return;}ui.state=r.state;renderDataPages();setPage('settings');toast(t('toast.releaseUpgradeChecked',{count:r.scheduled||0}));}catch(err){toast(t('error.generic',{error:err.message||err}));}finally{const b=$('checkReleaseUpgrades');if(b)b.disabled=false;}}
+  if(e.target.id==='checkSubtitleUpgrades'){e.target.disabled=true;try{const r=await pywebview.api.check_subtitle_upgrades();if(r?.busy||r?.ok===false){toast(t('toast.maintenanceBusy'));return;}ui.state=r.state;renderDataPages();setPage('settings');toast(t('toast.subtitleUpgradeChecked',{count:r.scheduled||0}));if((r.scheduled||0)>0&&!ui.foregroundPollTimer)ui.foregroundPollTimer=setTimeout(pollForegroundWork,500);}catch(err){toast(t('error.generic',{error:err.message||err}));}finally{const b=$('checkSubtitleUpgrades');if(b)b.disabled=false;}}
   if(e.target.id==='createBackup'){e.target.disabled=true;try{const r=await pywebview.api.create_full_backup();toast(t('toast.backupCreated',{path:r.path||''}));}catch(err){toast(t('error.generic',{error:err.message||err}));}finally{const b=$('createBackup');if(b)b.disabled=false;}}
   if(e.target.id==='restoreLocalCopy'){const path=$('localCopySelect')?.value||'';await restoreLocalCopy((ui.state?.safe_mode?.snapshots||[]).find(copy=>copy.path===path),e.target);return;}
   if(e.target.id==='restoreBackup'){const identity=await pudgeConfirm(t('confirm.restoreBackup'),{choice:{label:t('label.restoreIphoneIdentity'),value:'replace',options:[{value:'replace',label:t('option.restoreReplaceMac')},{value:'new',label:t('option.restoreNewMac')}]}});if(!identity)return;e.target.disabled=true;try{const r=await pywebview.api.restore_full_backup(identity==='new'?'new':'replace');if(r?.cancelled)return;if(!r?.ok)throw new Error(r?.error||t('error.uiC.restoreFailed'));ui.state=r.state;renderAll();setPage('settings');toast(t('toast.backupRestored'));}catch(err){toast(t('error.generic',{error:err.message||err}));}finally{const b=$('restoreBackup');if(b)b.disabled=false;}}

@@ -55,7 +55,7 @@ def test_v37_single_member_sup_cache_bootstraps_without_7zip(tmp_path: Path, mon
 
     assert len(candidates) == 1
     assert candidates[0].path == extracted
-    manifests = list(tmp_path.glob(".*.extract-v1.json"))
+    manifests = list(tmp_path.glob(".*.extract-v2.json"))
     assert len(manifests) == 1
     payload = json.loads(manifests[0].read_text(encoding="utf-8"))
     assert payload["members"][0]["output_name"] == extracted.name

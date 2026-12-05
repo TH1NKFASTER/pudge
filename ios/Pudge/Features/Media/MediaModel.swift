@@ -178,6 +178,17 @@ struct AnimeListResponse: Decodable {
 struct EpisodeWatchedRequest: Codable { let duration: Double; let activeSeconds: Double }
 
 struct GateReviewRequest: Codable { let wordId: Int; let readingIndex: Int; let grade: String; let attemptId: String }
+struct GateUndoRequest: Codable { let wordId: Int; let readingIndex: Int }
+/// An EPUB or CBZ picked in Files on its way to the Mac's library.
+struct LibraryUpload: Equatable { let name: String; var fraction: Double }
+struct LibraryImportRequest: Codable { let fileName: String; let sizeBytes: Int64; let sha256: String }
+struct LibraryImportPlan: Decodable { let importId: String; let offset: Int64 }
+struct LibraryImportResult: Decodable {
+    struct Added: Decodable { let kind: String; let title: String; let status: String }
+    struct Failed: Decodable { let name: String; let error: String }
+    let imports: [Added]
+    let failed: [Failed]
+}
 
 private final class ProgressThrottle: @unchecked Sendable { var last = 0.0 }
 
@@ -551,6 +562,8 @@ final class MediaModel: ObservableObject {
         novelsFromMac = false
         // The previous Mac's statistics and plans are not this one's.
         screenCache.clear(); stats = nil; statsSavedAt = nil; planning = nil
+        // Its study options (whose word IDs, its grades, its keys) are asked again.
+        options = nil; macKeysChecked = false
         loadLocalEpisodes()
         loadReadingDownloads()
     }
@@ -565,6 +578,13 @@ final class MediaModel: ObservableObject {
     func reconnected() async {
         await refreshEpisodes()
         await resumeInterruptedDownloads()
+        // Grades sent without the Mac are told to it now (not only with the Read tab), and its
+        // study options and keys are asked again (they may have changed while away).
+        if let client = app.macConnection { await sendDirectGrades(client) }
+        // The options stay until the new ones arrive: cleared, an open word panel showed
+        // "Study options…" for good when that one request failed.
+        macKeysChecked = false
+        await syncMacKeys()
         if readingError != nil || !readingDownloads.isEmpty { await refreshReading() }
         if planningError != nil || planning == nil || planningFromCache { await refreshPlanning() }
         Task(priority: .background) { await self.prefetchHeavyScreens() }
@@ -937,15 +957,132 @@ final class MediaModel: ObservableObject {
 
     // MARK: Review gate (as on the Mac before an episode)
 
-    func gateBegin(_ episode: Int) async throws -> GateStatus {
-        try await connection().media("episodes/\(episode)/gate/begin", post: EmptyRequest(), as: GateStatus.self)
+    // MARK: Books added on this device
+
+    /// The EPUB/CBZ being sent to the Mac now (its name and the share sent).
+    @Published var addingToMac: LibraryUpload?
+
+    /// EPUB (light novels) and CBZ (manga) picked in Files: sent to the Mac and added to its
+    /// library as a file dropped on the Mac's window is; the lists then show them.
+    func addToMacLibrary(_ urls: [URL]) async {
+        guard addingToMac == nil, !urls.isEmpty else { return }
+        var added: [String] = [], failures: [String] = []
+        for url in urls {
+            do { added += try await sendToMacLibrary(url) }
+            catch { failures.append(url.lastPathComponent + ": " + error.localizedDescription) }
+        }
+        addingToMac = nil
+        AppLog.write("library", "added on this device: \(added.count), failed: \(failures.count)")
+        if !added.isEmpty { await refreshReading(forceUpdates: true) }
+        let done = added.isEmpty ? nil : "Added to the Mac's library: " + added.joined(separator: ", ")
+        app.message = ([done] + failures.map { Optional($0) }).compactMap { $0 }.joined(separator: "\n")
+    }
+
+    private func sendToMacLibrary(_ url: URL) async throws -> [String] {
+        guard ["epub", "cbz", "zip"].contains(url.pathExtension.lowercased()) else {
+            throw PudgeError.invalid("Only EPUB and CBZ files can be added")
+        }
+        let mac = try connection()
+        let name = url.lastPathComponent
+        addingToMac = LibraryUpload(name: name, fraction: 0)
+        // A copy first (off the main thread): a file in iCloud Drive or another app's folder is
+        // downloaded or may change while it is sent.
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("library-import-" + UUID().uuidString)
+        let copy = folder.appendingPathComponent(name)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let (size, sha) = try await Task.detached(priority: .utility) { () throws -> (Int64, String) in
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let access = url.startAccessingSecurityScopedResource()
+            defer { if access { url.stopAccessingSecurityScopedResource() } }
+            var coordination: NSError?, failure: Error?
+            NSFileCoordinator().coordinate(readingItemAt: url, options: .withoutChanges, error: &coordination) { source in
+                do { try FileManager.default.copyItem(at: source, to: copy) } catch { failure = error }
+            }
+            if let error = coordination ?? failure { throw error }
+            let size = (try FileManager.default.attributesOfItem(atPath: copy.path)[.size] as? NSNumber)?.int64Value ?? 0
+            return (size, try FileIntegrity.sha256(copy))
+        }.value
+        guard size > 0 else { throw PudgeError.invalid("The file is empty") }
+        let plan = try await mac.post("/api/v2/imports", value: LibraryImportRequest(fileName: name, sizeBytes: size, sha256: sha),
+                                      as: LibraryImportPlan.self)
+        var offset = plan.offset
+        guard offset >= 0 && offset <= size else { throw PudgeError.invalid("The Mac asked for an invalid offset") }
+        let file = try FileHandle(forReadingFrom: copy); defer { try? file.close() }
+        try file.seek(toOffset: UInt64(offset))
+        while offset < size {
+            guard let chunk = try file.read(upToCount: 4 * 1024 * 1024), !chunk.isEmpty else { throw PudgeError.invalid("The file changed") }
+            var request = try mac.request("/api/v2/imports/\(plan.importId)?offset=\(offset)", method: "PUT", data: chunk)
+            request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+            let (data, response) = try await mac.data(for: request)
+            guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+                throw PudgeError.invalid("Sending was interrupted; adding the file again goes on from there")
+            }
+            let receipt = try JSONDecoder().decode(ChunkReceipt.self, from: data)
+            guard receipt.offset == offset + Int64(chunk.count) else { throw PudgeError.invalid("The Mac confirmed a different offset") }
+            offset = receipt.offset
+            addingToMac?.fraction = Double(offset) / Double(size)
+        }
+        let result = try await mac.post("/api/v2/imports/commit", value: ["importId": plan.importId], as: LibraryImportResult.self)
+        if result.imports.isEmpty, let failed = result.failed.first { throw PudgeError.invalid(failed.error) }
+        return result.imports.map(\.title)
+    }
+
+    /// Episodes whose reviews began and were left unfinished (Cancel): their next Play asks the
+    /// Mac again whatever the last quick check said (it said "unavailable" while the Mac was
+    /// answering the reviews, and the episode played without them).
+    private static let gateUnfinishedKey = "pudge.gateUnfinished"
+    func gateUnfinished(_ episode: Int) -> Bool {
+        (UserDefaults.standard.array(forKey: Self.gateUnfinishedKey) as? [Int] ?? []).contains(episode)
+    }
+    private func noteGate(_ episode: Int, _ status: GateStatus) {
+        var ids = UserDefaults.standard.array(forKey: Self.gateUnfinishedKey) as? [Int] ?? []
+        ids.removeAll { $0 == episode }
+        if status.blocking && !status.granted { ids.append(episode) }
+        UserDefaults.standard.set(Array(ids.suffix(50)), forKey: Self.gateUnfinishedKey)
+    }
+
+    /// The reviews' first request; `within`: given up after that many seconds (only the gate's
+    /// own request decides whether the Mac is there, see gateUnfinished).
+    func gateBegin(_ episode: Int, within seconds: Double? = nil) async throws -> GateStatus {
+        let mac = try self.connection()
+        let route = "episodes/\(episode)/gate/begin"
+        let status: GateStatus
+        if let seconds {
+            status = try await withThrowingTaskGroup(of: GateStatus.self) { group in
+                group.addTask { try await mac.media(route, post: EmptyRequest(), as: GateStatus.self) }
+                group.addTask {
+                    try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                    throw PudgeError.invalid("The Mac did not answer")
+                }
+                defer { group.cancelAll() }
+                guard let first = try await group.next() else { throw PudgeError.invalid("The Mac did not answer") }
+                return first
+            }
+        } else {
+            status = try await mac.media(route, post: EmptyRequest(), as: GateStatus.self)
+        }
+        noteGate(episode, status)
+        return status
     }
 
     func gateReview(_ episode: Int, card: GateCard, grade: String) async -> Result<GateStatus, Error> {
         do {
             let request = GateReviewRequest(wordId: card.wordId, readingIndex: card.readingIndex, grade: grade,
                                             attemptId: UUID().uuidString.lowercased())
-            return .success(try await connection().media("episodes/\(episode)/gate/review", post: request, as: GateStatus.self))
+            let status = try await connection().media("episodes/\(episode)/gate/review", post: request, as: GateStatus.self)
+            noteGate(episode, status)
+            return .success(status)
+        } catch { return .failure(error) }
+    }
+
+    /// The previous card's grade taken back (Undo, as on the Mac): outcome "undone", the card
+    /// counts no more and is reviewed again.
+    func gateUndo(_ episode: Int, card: GateCard) async -> Result<GateStatus, Error> {
+        do {
+            let request = GateUndoRequest(wordId: card.wordId, readingIndex: card.readingIndex)
+            let status = try await connection().media("episodes/\(episode)/gate/undo", post: request, as: GateStatus.self)
+            noteGate(episode, status)
+            return .success(status)
         } catch { return .failure(error) }
     }
 
@@ -1555,7 +1692,7 @@ final class MediaModel: ObservableObject {
         let updating = readingDownloads[key] != nil
         readingCancelled.remove(key)
         var removed = readingRemoved; removed.remove(key); readingRemoved = removed
-        readingJobs[key] = VideoJob(phase: "Preparing on the Mac…", fraction: 0)
+        readingJobs[key] = VideoJob(phase: JobPhase.preparing, fraction: 0)
         let partial = readingFolder.appendingPathComponent("\(kind)-\(id).part")
         defer { readingJobs[key] = nil; readingTasks[key] = nil }
         func checkCancelled() throws { if readingCancelled.contains(key) { throw CancellationError() } }
@@ -1566,7 +1703,7 @@ final class MediaModel: ObservableObject {
             var state = try await client.media(route, post: EmptyRequest(), as: ReadingPackageState.self)
             while state.state == "preparing" || state.state == "idle" {
                 try checkCancelled()
-                readingJobs[key] = VideoJob(phase: "Preparing on the Mac…", fraction: state.progress)
+                readingJobs[key] = VideoJob(phase: JobPhase.preparing, fraction: state.progress)
                 try await Task.sleep(nanoseconds: 1_500_000_000)
                 if state.state == "idle" {  // the Mac restarted: ask again
                     state = try await client.media(route, post: EmptyRequest(), as: ReadingPackageState.self)
@@ -1584,11 +1721,11 @@ final class MediaModel: ObservableObject {
             let free = (try? readingFolder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage) ?? Int64.max
             guard Int64(free) > package.sizeBytes * 2 + 300_000_000 else { throw PudgeError.invalid("Not enough free space on this \(PudgeTheme.device)") }
             try checkCancelled()
-            readingJobs[key] = VideoJob(phase: "Downloading…", fraction: 0)
+            readingJobs[key] = VideoJob(phase: JobPhase.downloading, fraction: 0)
             try await transfer("/api/v2/resources/\(package.resourceId)/content?sha256=\(package.sha256)", client: client, to: partial,
                                sha256: package.sha256, sizeBytes: package.sizeBytes,
                                started: { [weak self] task in self?.readingTasks[key] = task }) { [weak self] value in
-                if self?.readingJobs[key] != nil { self?.readingJobs[key] = VideoJob(phase: "Downloading…", fraction: value) }
+                if self?.readingJobs[key] != nil { self?.readingJobs[key] = VideoJob(phase: JobPhase.downloading, fraction: value) }
             }
             try checkCancelled()
             readingJobs[key] = VideoJob(phase: "Verifying…", fraction: 1)
@@ -1810,6 +1947,7 @@ final class MediaModel: ObservableObject {
     func sendReadingPositions() async {
         guard let client = app.macConnection, !app.macOffline else { return }
         await sendReadMarkers(client)
+        await sendDirectGrades(client)
         // Places of removed volumes come after the downloaded ones.
         let records = readingDownloads.values.filter { $0.positionDirty == true } + pendingReading.values.filter { $0.positionDirty == true }
         for record in records where !isOtherMac(record) {
@@ -1824,12 +1962,21 @@ final class MediaModel: ObservableObject {
                     sent.positionDirty = false; saveReadingRecord(sent)
                 }
                 if pendingReading[record.key] == record { forgetPendingReading(record) }
+            } catch let refusal as MacRefusal where refusal.status == 422 {
+                // A final answer (the volume is gone from the Mac): this place is not sent again,
+                // and the others still go (one refused volume held back every later place).
+                if var refused = readingDownloads[record.key], refused == record {
+                    refused.positionDirty = false; saveReadingRecord(refused)
+                }
+                if pendingReading[record.key] == record { forgetPendingReading(record) }
+                AppLog.write("reading", "\(record.key) place → Mac refused: \(refusal.localizedDescription)")
             } catch {
                 // A removed volume's place the Mac refuses (deleted there too) waits a month at most.
                 if !unreachable(error), pendingReading[record.key] == record, Date().timeIntervalSince1970 - (record.positionAt ?? 0) > 30 * 86_400 {
                     forgetPendingReading(record)
                 }
-                return
+                // The Mac is away: the others wait too. Any other failure keeps only this one back.
+                if unreachable(error) { return }
             }
         }
     }
@@ -1838,12 +1985,22 @@ final class MediaModel: ObservableObject {
 
     func loadOptions() async {
         if options != nil || app.macOffline { return }
-        options = try? await connection().media("study/options", as: StudyOptions.self)
+        guard let value = try? await connection().media("study/options", as: StudyOptions.self) else { return }
+        keep(value)
+    }
+
+    private func keep(_ value: StudyOptions) {
+        options = value
+        // Kept for grades without the Mac: its grade buttons and whose word IDs these are.
+        UserDefaults.standard.set(try? JSONEncoder().encode(value), forKey: Self.studyOptionsKey)
+        UserDefaults.standard.set(value.namespace ?? DirectProvider.jiten.rawValue, forKey: Self.studyNamespaceKey)
     }
 
     func word(_ token: StudyToken, surface: String, refresh: Bool = false) async throws -> WordDetail {
         let key = "\(token.wordId):\(token.readingIndex)"
         if !refresh, let cached = words[key], cached.complete { return cached }
+        // Without the Mac, with a key of the provider in Settings: asked of Jiten / jpdb itself.
+        if app.macOffline, let direct = directClient() { return try await directWord(token, surface: surface, direct) }
         do {
             let value = try await connection().media("study/word",
                 post: WordRequest(wordId: token.wordId, readingIndex: token.readingIndex, surface: surface), as: WordDetail.self)
@@ -1851,8 +2008,186 @@ final class MediaModel: ObservableObject {
             if value.complete { offlineWords.remember([value]); saveOfflineWords() }
             return value
         } catch {
-            if unreachable(error) { app.macAvailable = false }
+            if unreachable(error) {
+                app.macAvailable = false
+                if let direct = directClient() { return try await directWord(token, surface: surface, direct) }
+            }
             throw error
+        }
+    }
+
+    // MARK: Study without the Mac (the user's own Jiten or jpdb key)
+
+    static let studyOptionsKey = "pudge.studyOptions"
+    static let studyNamespaceKey = "pudge.studyNamespace"
+    static let directGradesKey = "pudge.directGrades"
+
+    /// Whose word IDs this device's texts carry: the Mac's study options say (kept for offline use).
+    var studyProvider: DirectProvider {
+        DirectProvider(namespace: options?.namespace ?? UserDefaults.standard.string(forKey: Self.studyNamespaceKey))
+    }
+
+    /// The key saved in Settings for `provider` (this device's Keychain; never sent to the Mac).
+    func directKey(_ provider: DirectProvider) -> String? {
+        guard let saved = (try? KeychainStore.load(provider.keychainKey, as: String.self)) ?? nil else { return nil }
+        let key = saved.trimmingCharacters(in: .whitespacesAndNewlines)
+        return key.isEmpty ? nil : key
+    }
+
+    func saveDirectKey(_ key: String, for provider: DirectProvider) throws {
+        let value = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.isEmpty { try KeychainStore.delete(provider.keychainKey) } else { try KeychainStore.save(provider.keychainKey, value) }
+        // Typed here: not the Mac's (a change of the Mac's key leaves it). Removed here: the Mac's
+        // key is not copied again by itself ("Use the Mac's key" still does).
+        UserDefaults.standard.removeObject(forKey: Self.macKeyPrintKey(provider))
+        UserDefaults.standard.set(value.isEmpty, forKey: Self.macKeyOptOutKey(provider))
+        objectWillChange.send()
+        AppLog.write("study", value.isEmpty ? "\(provider.title) key removed" : "\(provider.title) key saved on this device")
+    }
+
+    static func macKeyPrintKey(_ provider: DirectProvider) -> String { "pudge.directKeyFromMac.\(provider.rawValue)" }
+    static func macKeyOptOutKey(_ provider: DirectProvider) -> String { "pudge.directKeyOptOut.\(provider.rawValue)" }
+    /// The Mac's keys were looked at in this launch.
+    private var macKeysChecked = false
+
+    /// The Mac has a key of `provider` (its study options said; nil: not known yet).
+    func macHasKey(_ provider: DirectProvider) -> Bool? {
+        guard let keys = options?.macKeys else { return nil }
+        return !(keys[provider.rawValue] ?? "").isEmpty
+    }
+
+    /// This device's key of `provider` is the Mac's (copied from it).
+    func keyIsTheMacs(_ provider: DirectProvider) -> Bool {
+        UserDefaults.standard.string(forKey: Self.macKeyPrintKey(provider)) != nil && directKey(provider) != nil
+    }
+
+    /// The Mac's key of `provider`, asked over the paired connection, kept in this device's Keychain.
+    func copyMacKey(_ provider: DirectProvider) async throws {
+        struct Request: Codable { let provider: String }
+        struct Answer: Codable { let provider: String; let key: String; let fingerprint: String }
+        let answer = try await connection().media("study/key", post: Request(provider: provider.rawValue), as: Answer.self)
+        let key = answer.key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty, answer.provider == provider.rawValue else { throw PudgeError.invalid("The Mac has no \(provider.title) key") }
+        try KeychainStore.save(provider.keychainKey, key)
+        UserDefaults.standard.set(answer.fingerprint, forKey: Self.macKeyPrintKey(provider))
+        UserDefaults.standard.set(false, forKey: Self.macKeyOptOutKey(provider))
+        objectWillChange.send()
+        AppLog.write("study", "\(provider.title) key copied from the Mac")
+    }
+
+    /// Once per launch with the Mac: its keys come to this device. A key it has and this device
+    /// has not is copied; a changed one replaces the copy; a key typed or removed here stays so.
+    func syncMacKeys() async {
+        guard !macKeysChecked, !app.macOffline, let client = app.macConnection,
+              let value = try? await client.media("study/options", as: StudyOptions.self) else { return }
+        macKeysChecked = true
+        keep(value)
+        for provider in DirectProvider.allCases {
+            let macPrint = value.macKeys?[provider.rawValue] ?? ""
+            guard !macPrint.isEmpty, !UserDefaults.standard.bool(forKey: Self.macKeyOptOutKey(provider)) else { continue }
+            let copied = UserDefaults.standard.string(forKey: Self.macKeyPrintKey(provider))
+            if directKey(provider) == nil || (copied != nil && copied != macPrint) {
+                do { try await copyMacKey(provider) }
+                catch { AppLog.write("study", "\(provider.title) key not copied from the Mac: \(error.localizedDescription)") }
+            }
+        }
+    }
+
+    /// Jiten / jpdb asked by this device itself: a key for the provider of this Mac's words.
+    func directClient() -> DirectStudyClient? {
+        // Whose IDs the texts carry is not known yet (never connected since the update): asking
+        // Jiten with jpdb's IDs would show another word.
+        guard options != nil || UserDefaults.standard.string(forKey: Self.studyNamespaceKey) != nil else { return nil }
+        let provider = studyProvider
+        return directKey(provider).map { DirectStudyClient(provider: provider, key: $0) }
+    }
+
+    /// The grades offered without the Mac: its last ones for this provider, else the provider's own.
+    var directGradeChoices: [StudyGrade] {
+        if let data = UserDefaults.standard.data(forKey: Self.studyOptionsKey),
+           let saved = try? JSONDecoder().decode(StudyOptions.self, from: data),
+           // The Mac's grades are its study provider's: offered only when that is the provider
+           // asked here (jpdb chosen without a jpdb key: Jiten's IDs, jpdb's grades).
+           DirectProvider(namespace: saved.backend) == studyProvider, !saved.grades.isEmpty {
+            return saved.grades
+        }
+        return DirectStudy.defaultGrades(studyProvider)
+    }
+
+    private func directWord(_ token: StudyToken, surface: String, _ direct: DirectStudyClient) async throws -> WordDetail {
+        let answer = try await direct.word(token.wordId, token.readingIndex, surface: surface)
+        words[token.key] = answer.detail
+        // Not found there: the entry the Mac gave this word earlier stays.
+        if !answer.detail.meanings.isEmpty { offlineWords.remember([answer.detail]) }
+        if let states = answer.states {
+            offlineWords.remember(states: [DirectStudy.row(wordId: token.wordId, readingIndex: token.readingIndex, states: states,
+                                                           inDeck: answer.inDeck, provider: direct.provider, keeping: token.flags)])
+        }
+        saveOfflineWords()
+        AppLog.write("study", "\(token.wordId) looked up in \(direct.provider.title) without the Mac")
+        return answer.detail
+    }
+
+    /// A grade sent to the provider itself, once. It is told to the Mac when it answers again.
+    private func directReview(_ token: StudyToken, grade: String, _ direct: DirectStudyClient) async -> StudyActionResult {
+        let attempt = UUID().uuidString.lowercased()
+        let outcome = await direct.review(wordId: token.wordId, readingIndex: token.readingIndex, grade: grade, attemptId: attempt)
+        AppLog.write("study", "review \(grade) \(token.wordId) sent to \(direct.provider.title) without the Mac: \(outcome)")
+        // A grade that went (or may have gone) is told to the Mac later.
+        switch outcome {
+        case .confirmed, .unknown:
+            logDirectGrade(DirectGrade(provider: direct.provider.rawValue, wordId: token.wordId, readingIndex: token.readingIndex, grade: grade,
+                                       outcome: outcome == .confirmed ? "confirmed" : "unknown",
+                                       at: Date().timeIntervalSince1970, attemptId: attempt))
+        case .notSent, .failed: break
+        }
+        switch outcome {
+        case .confirmed:
+            words[token.key] = nil
+            var row: StudyStateRow?
+            if let fresh = try? await direct.word(token.wordId, token.readingIndex, surface: ""), let states = fresh.states {
+                row = DirectStudy.row(wordId: token.wordId, readingIndex: token.readingIndex, states: states, inDeck: fresh.inDeck,
+                                      provider: direct.provider, keeping: token.flags)
+            }
+            if let row {
+                offlineWords.remember(states: [row]); saveOfflineWords()
+                gradedWords.record([row])
+            }
+            return StudyActionResult(ok: true, outcome: "confirmed", message: "", row: row)
+        case .unknown(let message): return StudyActionResult(ok: false, outcome: "unknown", message: message)
+        case .notSent(let message), .failed(let message): return StudyActionResult(ok: false, outcome: "failed", message: message)
+        }
+    }
+
+    /// Grades sent without the Mac, waiting to be told to it.
+    private lazy var directGradeLog: [DirectGrade] = {
+        guard let data = UserDefaults.standard.data(forKey: Self.directGradesKey) else { return [] }
+        return (try? JSONDecoder().decode([DirectGrade].self, from: data)) ?? []
+    }()
+
+    private func logDirectGrade(_ grade: DirectGrade) {
+        directGradeLog.append(grade)
+        if directGradeLog.count > 2000 { directGradeLog.removeFirst(directGradeLog.count - 2000) }
+        UserDefaults.standard.set(try? JSONEncoder().encode(directGradeLog), forKey: Self.directGradesKey)
+    }
+
+    private var sendingDirectGrades = false
+
+    /// The Mac hears of the grades sent without it (it forgets its cached state of those words).
+    /// One send at a time; what it took leaves the journal by its attempt (two sends at once
+    /// removed entries never told by count).
+    func sendDirectGrades(_ client: MacConnection) async {
+        guard !sendingDirectGrades else { return }
+        sendingDirectGrades = true; defer { sendingDirectGrades = false }
+        struct Request: Codable { let grades: [DirectGrade] }
+        struct Answer: Codable { let ok: Bool; let accepted: Int }
+        while !directGradeLog.isEmpty {
+            let batch = Array(directGradeLog.prefix(500))
+            guard (try? await client.media("study/direct", post: Request(grades: batch), as: Answer.self)) != nil else { return }
+            let told = Set(batch.map(\.attemptId))
+            directGradeLog.removeAll { told.contains($0.attemptId) }
+            UserDefaults.standard.set(try? JSONEncoder().encode(directGradeLog), forKey: Self.directGradesKey)
+            AppLog.write("study", "\(batch.count) grades sent without the Mac told to it")
         }
     }
 
@@ -1873,6 +2208,10 @@ final class MediaModel: ObservableObject {
     /// Add or review through the Mac. One attempt id per tap: an unknown outcome is
     /// reported and never retried automatically.
     func study(_ action: String, grade: String? = nil, token: StudyToken, sentence: String, deck: String) async -> StudyActionResult {
+        // Without the Mac a grade goes to Jiten / jpdb itself (a key in Settings); adding to a deck waits for the Mac.
+        if app.macOffline, action == "review", let grade, let direct = directClient() {
+            return await directReview(token, grade: grade, direct)
+        }
         let request = StudyActionRequest(action: action, grade: grade, wordId: token.wordId, readingIndex: token.readingIndex,
                                          deckId: deck, sentence: sentence, attemptId: UUID().uuidString.lowercased())
         do {
@@ -2154,7 +2493,7 @@ final class MediaModel: ObservableObject {
             return
         }
         videoCancelled.remove(episode.id)
-        videoJobs[episode.id] = VideoJob(phase: "Preparing on the Mac…", fraction: 0)
+        videoJobs[episode.id] = VideoJob(phase: JobPhase.preparing, fraction: 0)
         videoJobItems[episode.id] = episode
         let background = BackgroundTaskBox()
         let episodeId = episode.id
@@ -2229,7 +2568,7 @@ final class MediaModel: ObservableObject {
                 AppLog.write("video", "episode \(episode.id) failed its check (\(integrity.localizedDescription)): downloading it again from 0")
                 Self.removePartial(partial)
                 try checkCancelled()
-                videoJobs[episode.id] = VideoJob(phase: "Downloading…", fraction: 0)
+                videoJobs[episode.id] = VideoJob(phase: JobPhase.downloading, fraction: 0)
                 try await fetch("/api/v2/resources/\(video.resourceId)/content?sha256=\(video.sha256)", client: client, to: partial, id: episode.id,
                                 sha256: video.sha256, sizeBytes: video.sizeBytes)
                 try checkCancelled()
@@ -2314,7 +2653,7 @@ final class MediaModel: ObservableObject {
         var unanswered = 0
         while state.state == "preparing" || state.state == "idle" {
             if (streaming ? streamCancelled : videoCancelled).contains(episode.id) { return nil }
-            let job = VideoJob(phase: "Preparing on the Mac…", fraction: state.progress)
+            let job = VideoJob(phase: JobPhase.preparing, fraction: state.progress)
             if streaming { streamJobs[episode.id] = job } else { videoJobs[episode.id] = job }
             try await Task.sleep(nanoseconds: 2_000_000_000)
             do {
@@ -2337,7 +2676,7 @@ final class MediaModel: ObservableObject {
         try await transfer(route, client: client, to: target, sha256: sha256, sizeBytes: sizeBytes,
                            cancelled: { self.videoCancelled.contains(id) },
                            started: { [weak self] task in self?.videoTasks[id] = task }) { [weak self] value in
-            if self?.videoJobs[id] != nil { self?.videoJobs[id] = VideoJob(phase: "Downloading…", fraction: value) }
+            if self?.videoJobs[id] != nil { self?.videoJobs[id] = VideoJob(phase: JobPhase.downloading, fraction: value) }
         }
     }
 
@@ -2486,7 +2825,7 @@ final class MediaModel: ObservableObject {
     func prepareStream(_ episode: EpisodeItem) async -> StreamPlayback? {
         guard streamJobs[episode.id] == nil else { return nil }
         streamCancelled.remove(episode.id)
-        streamJobs[episode.id] = VideoJob(phase: "Preparing on the Mac…", fraction: 0)
+        streamJobs[episode.id] = VideoJob(phase: JobPhase.preparing, fraction: 0)
         defer { streamJobs[episode.id] = nil }
         do {
             let client = try connection()

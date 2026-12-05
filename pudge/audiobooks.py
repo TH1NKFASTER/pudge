@@ -39,6 +39,7 @@ from .i18n import err, t
 from .junk_files import junk_part, junk_path
 from . import audiobook_finish, library_overrides
 from .anime_audiobooks import is_anime_audiobook_path
+from .jiten_ruby import ruby_reading
 from .memory_diagnostics import memory_step
 from .metadata_cache import MetadataCache
 from .player import mpv_supports_option
@@ -182,16 +183,13 @@ _CHAPTER_START_JITEN_BASE = "https://api.jiten.moe/api"
 _CHAPTER_START_JITEN_MAX_WAIT_SECONDS = 5.0
 
 
-_READING_NOTATION_RE = re.compile(r"([\u3400-\u9fff々〆ヵヶ]+)\[([^\]]+)\]")
-
-
 def _reading_notation_to_hiragana(value: Any) -> str:
     """Convert Jiten-style ruby notation into a compact spoken kana form."""
 
     text = unicodedata.normalize("NFKC", str(value or "")).strip()
     if not text:
         return ""
-    text = _READING_NOTATION_RE.sub(lambda match: match.group(2), text)
+    text = ruby_reading(text)
     out: list[str] = []
     for character in text:
         code = ord(character)
@@ -1469,9 +1467,7 @@ class AudiobookService:
     @staticmethod
     def _looks_like_disc_folder(path: Path) -> bool:
         name = unicodedata.normalize("NFKC", path.name).strip().casefold()
-        return bool(
-            re.match(r"^(?:cd|disc|disk|part|track|chapter|chap|volume|vol)[ ._-]*\d+(?:\D.*)?$", name)
-        )
+        return bool(re.match(r"^(?:cd|disc|disk|part|track|chapter|chap)[ ._-]*\d+(?:\D.*)?$", name))
 
     def folder_import_targets(self, folder: Path) -> list[Path]:
         """Resolve a selected folder into one or several audiobook roots.
@@ -1616,6 +1612,13 @@ class AudiobookService:
                     "end": duration,
                 }
             ]
+            with self.db.connect() as conn:
+                alive = conn.execute(
+                    "SELECT 1 FROM audiobooks WHERE id=? AND path=?", (int(book_id), str(path))
+                ).fetchone()
+            if alive is None:
+                # Deleted while the probe ran: never bring the book back.
+                return
             self._upsert(
                 path=path,
                 title=str(title_override or path.stem),
@@ -2207,8 +2210,12 @@ class AudiobookService:
         )
         return self.book(int(book_id))
 
-    def auto_link_audiobook(self, audiobook_id: int) -> dict[str, Any] | None:
-        """Link an unambiguous local LN/audiobook pair and share its AniList identity."""
+    def auto_link_audiobook(
+        self, audiobook_id: int, *, only_ln_book_id: int | None = None
+    ) -> dict[str, Any] | None:
+        """Link an unambiguous local LN/audiobook pair and share its AniList identity.
+        With ``only_ln_book_id`` nothing is linked unless that book is the match. A book
+        the user unlinked from its audiobook is never linked again by itself."""
 
         audiobook_id = int(audiobook_id)
         self._last_auto_link_reason = "starting"
@@ -2284,6 +2291,19 @@ class AudiobookService:
                 self._last_auto_link_reason = f"ambiguous:{best_score:.3f}:{margin:.3f}"
                 return None
             ln_book_id = int(novel["id"])
+            if only_ln_book_id is not None and ln_book_id != int(only_ln_book_id):
+                self._last_auto_link_reason = f"other-book:{ln_book_id}"
+                return None
+            if (
+                conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='state'").fetchone()
+                is not None
+                and conn.execute(
+                    "SELECT 1 FROM state WHERE key=?", (f"ln_audiobook_user_detached:{ln_book_id}",)
+                ).fetchone()
+                is not None
+            ):
+                self._last_auto_link_reason = f"user-detached:{ln_book_id}"
+                return None
             occupied = conn.execute(
                 "SELECT audiobook_id FROM reading_audio_links WHERE ln_book_id=?",
                 (ln_book_id,),
@@ -2338,7 +2358,7 @@ class AudiobookService:
         if linked is not None:
             return {"ln_book_id": int(ln_book_id), "audiobook_id": int(linked["audiobook_id"])}
         for audiobook_id in audiobook_ids:
-            result = self.auto_link_audiobook(audiobook_id)
+            result = self.auto_link_audiobook(audiobook_id, only_ln_book_id=int(ln_book_id))
             if result and int(result["ln_book_id"]) == int(ln_book_id):
                 return result
         return None
@@ -2727,7 +2747,9 @@ class AudiobookService:
 
         files = self._file_rows(book_id)
         selected_index = int(target.get("file_index") or 0)
-        local_position = max(0.0, float(target.get("local_position") or requested))
+        local_value = target.get("local_position")
+        # 0.0 is a real start (the top of a chapter file), not a missing value.
+        local_position = max(0.0, float(requested if local_value is None else local_value))
         if len(files) > 1:
             current_index = self._ipc_get(ipc_path, "playlist-pos")
             try:
@@ -3049,10 +3071,13 @@ class AudiobookService:
         book_id = int(book_id)
         speed = max(0.5, min(3.0, float(speed or 1.0)))
         paused = preserve_transport and self.is_paused(book_id)
+        # A sleep timer belongs to the listening, not to one mpv: a chapter clicked
+        # while the book plays restarts mpv and must not drop it.
+        keep_sleep = preserve_transport or self.is_playing(book_id)
         with self._lock:
             review_context = dict(self._review_contexts.get(book_id) or {}) if preserve_transport else {}
-            sleep_deadline = self._sleep_deadlines.get(book_id) if preserve_transport else None
-            sleep_chapter_end = self._sleep_chapter_ends.get(book_id) if preserve_transport else None
+            sleep_deadline = self._sleep_deadlines.get(book_id) if keep_sleep else None
+            sleep_chapter_end = self._sleep_chapter_ends.get(book_id) if keep_sleep else None
         if self.is_playing(book_id):
             # _playback_lock is re-entrant, so the public Stop path retains its
             # fast-stop contract while serializing this ownership transition.
@@ -3068,7 +3093,18 @@ class AudiobookService:
                 row = conn.execute("SELECT last_played_at FROM audiobooks WHERE id=?", (book_id,)).fetchone()
             if row is not None and time.time() - float(row["last_played_at"] or 0.0) > 5 * 60:
                 position = max(0.0, position - 10.0)
+        if (
+            start is None
+            and bool(book.get("finished"))
+            and float(book["position"] or 0.0) >= float(book["duration"] or 0.0) - 1.0
+        ):
+            # Resume on a finished book (Mark finished keeps the place at the end) starts over.
+            position = 0.0
         files = self._file_rows(book_id)
+        missing = [row["path"] for row in files if not Path(str(row["path"])).is_file()]
+        if missing:
+            # A disk unplugged or a file moved: mpv would quit at once, saving a rewind.
+            raise FileNotFoundError(missing[0])
         if not files:
             path = Path(str(book["path"]))
             if not path.is_file():
@@ -3167,6 +3203,12 @@ class AudiobookService:
             if sleep_deadline is not None:
                 self._sleep_deadlines[book_id] = sleep_deadline
             if sleep_chapter_end is not None:
+                if position >= sleep_chapter_end - 0.25:
+                    # Started at or past the chapter end it waited for (a click on the next
+                    # chapter): sleep at the end of the one playing now, not at once.
+                    chapter = self._chapter_for_position(book.get("chapters") or [], position)
+                    if chapter is not None:
+                        sleep_chapter_end = max(sleep_chapter_end, float(chapter["end"]))
                 self._sleep_chapter_ends[book_id] = sleep_chapter_end
             self._players[book_id] = process
             self._ipc_paths[book_id] = ipc_path
@@ -3223,6 +3265,15 @@ class AudiobookService:
         if sent and not value:
             with self._lock:
                 self._last_motion_at[book_id] = time.monotonic()
+            # Played again here after a handoff to the iPhone paused it: the Mac owns the
+            # place again (its saves were dropped as the phone's, and the hour was lost).
+            mobile = getattr(self, "mobile_progress", None)
+            reclaim = getattr(mobile, "reclaim_mac_session", None)
+            if callable(reclaim):
+                try:
+                    reclaim(book_id)
+                except Exception as exc:  # noqa: BLE001 - playback goes on regardless
+                    LOGGER.warning("FAIL step=audiobook.reclaim_session book_id=%s error=%r", book_id, exc)
         return {
             "ok": bool(sent),
             "book_id": book_id,
@@ -3340,6 +3391,15 @@ class AudiobookService:
                             "accepted_at": time.monotonic(),
                             "speed": 0.0 if paused else float(book["speed"] or 1.0),
                         }
+                with self._lock:
+                    waited = self._sleep_chapter_ends.get(book_id)
+                    if waited is not None and value >= waited - 0.25:
+                        # A skip to the next chapter (it starts exactly where the old one ended)
+                        # stopped playback at once: "end of chapter" now waits for the end of
+                        # the chapter the seek lands in.
+                        chapter = self._chapter_for_position(book.get("chapters") or [], value)
+                        if chapter is not None:
+                            self._sleep_chapter_ends[book_id] = float(chapter["end"])
                 self._publish_seek_position(book_id, value)
             else:
                 mobile = getattr(self, "mobile_progress", None)

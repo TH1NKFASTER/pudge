@@ -13,12 +13,111 @@ the same data as a list of timed lines (``transcript``).
 
 from __future__ import annotations
 
+import unicodedata
+
 from bisect import bisect_left
 from pathlib import Path
 from typing import Any
 
 SENTENCE_END = frozenset("。！？!?…")
 SENTENCE_CLOSE = frozenset("」』）)】〉》\"'")
+
+# Bumped when the document of the same alignment changes (the iPhone fetches it again).
+DOCUMENT_VERSION = 2
+# Narration runs ~6-10 spoken characters a second; an anchor step faster than this beside a
+# held anchor is the aligner's guess, not the narrator.
+BURST_CHARS_PER_SECOND = 16.0
+SPREAD_CHARS_PER_SECOND = 9.0
+HOLD_MS = 1500
+
+
+def spoken_gaps(line: str, group: list[list[int]]) -> list[list[int]]:
+    """``group`` (reader words, UTF-16 ``[start, end, wordId, readingIndex, state]``) with the
+    spoken text between them as words too (``wordId`` 0: no entry, nothing to tap).
+
+    Names and other text the dictionary has no word for (ルーデウス, シルフィ, フヒッ, 一〇〇) were
+    never highlighted: while the narrator said them the highlight stayed on the word before.
+    """
+    from .reading_audio_alignment import normalize_reading_text
+
+    # (UTF-16 start, UTF-16 end, character) of each character of the line.
+    places, at = [], 0
+    for character in line:
+        width = 2 if ord(character) > 0xFFFF else 1
+        places.append((at, at + width, character))
+        at += width
+    taken = [False] * at
+    for token in group:
+        for unit in range(max(0, token[0]), min(at, token[1])):
+            taken[unit] = True
+    extra: list[list[int]] = []
+    start = end = None
+    for begin, finish, character in places:
+        # Invisible characters (zero-width space, variation selectors, combining marks) are not
+        # a word of their own: inside a run they belong to it, alone they are left out.
+        if unicodedata.category(character) in {"Cf", "Mn", "Me"}:
+            if start is not None and not taken[begin]:
+                end = finish
+            continue
+        if not taken[begin] and normalize_reading_text(character):
+            start = begin if start is None else start
+            end = finish
+        elif start is not None:
+            extra.append([start, end, 0, 0, 0])
+            start = None
+    if start is not None:
+        extra.append([start, end, 0, 0, 0])
+    return sorted([*group, *extra], key=lambda row: (row[0], row[1]))
+
+
+def smooth_anchors(anchors: list[list[int]]) -> list[list[int]]:
+    """``[ms, offset]`` anchors without a burst beside a hold: the aligner put a few words in a
+    fraction of a second and then held still for seconds (or the other way round) where the
+    narrator spoke them at an even pace (the words flashed by, as if skipped)."""
+    points = [list(point) for point in anchors]
+    for index in range(1, len(points) - 1):
+        (t0, o0), (t1, o1), (t2, o2) = points[index - 1], points[index], points[index + 1]
+        chars_before, chars_after = o1 - o0, o2 - o1
+        burst_before = chars_before >= 4 and chars_before * 1000 > BURST_CHARS_PER_SECOND * max(1, t1 - t0)
+        burst_after = chars_after >= 4 and chars_after * 1000 > BURST_CHARS_PER_SECOND * max(1, t2 - t1)
+        if burst_before and t2 - t1 >= HOLD_MS and chars_after <= 1:
+            points[index][0] = min(t2, max(t1, round(t0 + chars_before * 1000 / SPREAD_CHARS_PER_SECOND)))
+        elif burst_after and t1 - t0 >= HOLD_MS and chars_before <= 1 and not (index == 1 and o0 == o1 == 0):
+            # (Not the chapter's opening hold: the aligner holds offset 0 while the narrator
+            # says the part's name before the prose.)
+            points[index][0] = max(t0, min(t1, round(t2 - chars_after * 1000 / SPREAD_CHARS_PER_SECOND)))
+    return points
+
+
+def hand_over_titles(chapters: list[dict[str, Any]]) -> None:
+    """A chapter whose first words (its title) burst in at its start while the chapter before
+    ends on a held anchor: the narrator read the title during that hold, so the chapter starts
+    there (the title was highlighted for a blink)."""
+    for before, chapter in zip(chapters, chapters[1:]):
+        tail, head = before["anchors"], chapter["anchors"]
+        if len(tail) < 3 or len(head) < 2:
+            continue
+        (hold, offset), (end, last) = tail[-2], tail[-1]
+        (first, start), (second, reached) = head[0], head[1]
+        chars = reached - start
+        if (
+            end - hold >= HOLD_MS
+            and last - offset <= 1
+            and abs(first - end) <= 1000
+            and chars >= 4
+            and chars * 1000 > BURST_CHARS_PER_SECOND * max(1, second - first)
+        ):
+            # The title at a reading pace before the words after it (a long hold is music or
+            # silence between chapters, not the title).
+            begin = max(hold, round(second - chars * 1000 / SPREAD_CHARS_PER_SECOND))
+            if begin < end:
+                # (A begin past the chapter's last anchor would put that anchor past its end.)
+                tail[-1] = [begin, last]
+                if tail[-1][0] <= tail[-2][0]:
+                    tail.pop()
+            before["endMs"] = min(int(before["endMs"]), begin)
+            head[0] = [begin, start]
+            chapter["startMs"] = min(int(chapter["startMs"]), begin)
 
 
 def split_sentences(line: str) -> list[str]:
@@ -95,7 +194,11 @@ def light_novel_document(db: Any, reader: Any, ln_id: int, alignment: dict[str, 
             parse_index += 1
             if _IMAGE_PARAGRAPH_RE.fullmatch(line):
                 continue
-            group = compact_tokens(groups[parse_index], vocabulary, line) if parse_index < len(groups) else []
+            group = (
+                spoken_gaps(line, compact_tokens(groups[parse_index], vocabulary, line))
+                if parse_index < len(groups)
+                else []
+            )
             to_python = utf16_to_index(line)
             to_utf16 = [0]
             for character in line:
@@ -136,6 +239,7 @@ def light_novel_document(db: Any, reader: Any, ln_id: int, alignment: dict[str, 
             anchors.append(point)
         if not sentences or len(anchors) < 2:
             continue
+        anchors = smooth_anchors(anchors)
         chapters.append(
             {
                 "index": index,
@@ -146,6 +250,7 @@ def light_novel_document(db: Any, reader: Any, ln_id: int, alignment: dict[str, 
                 "anchors": anchors,
             }
         )
+    hand_over_titles(chapters)
     return {"schema": 1, "title": str(title_row["title"]) if title_row else "", "chapters": chapters}
 
 

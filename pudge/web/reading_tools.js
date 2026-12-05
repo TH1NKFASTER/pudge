@@ -262,12 +262,14 @@
   function rubyReading(value) {
     const text = String(value || '');
     let out = '', last = 0;
-    // Digits right before a kanji run share its reading (１０万[じゅうまん]); digits alone too (2[に]).
-    const pattern = /([0-9０-９]*[\u3400-\u9fff々〆ヵヶ]+|[0-9０-９]+)\[([^\]\r\n]+)\]/g;
+    // Digits right before a kanji run share its reading (１０万[じゅうまん]); digits alone too (2[に]);
+    // one kana read by its bracket (1[いっ]カ[か]月[げつ]) shows plain when read as itself.
+    const pattern = /([0-9０-９]*[\u3400-\u9fff々〆ヵヶ]+|[0-9０-９]+|[ぁ-ゖァ-ヺ])\[([^\]\r\n]+)\]/gu;
     let match;
     while ((match = pattern.exec(text)) !== null) {
       out += esc(text.slice(last, match.index));
-      out += `<ruby class="pudge-study-term-ruby"><span>${esc(match[1])}</span><rt>${esc(match[2])}</rt></ruby>`;
+      const plain = /^[ぁ-ゖァ-ヺ]$/u.test(match[1]) && match[1].replace(/[ァ-ヶ]/g, c => String.fromCharCode(c.charCodeAt(0) - 0x60)) === match[2];
+      out += plain ? esc(match[1]) : `<ruby class="pudge-study-term-ruby"><span>${esc(match[1])}</span><rt>${esc(match[2])}</rt></ruby>`;
       last = pattern.lastIndex;
     }
     out += esc(text.slice(last));
@@ -275,7 +277,7 @@
   }
 
   function annotatedStudySpelling(value) {
-    return String(value || '').replace(/([0-9０-９]*[\u3400-\u9fff々〆ヵヶ]+|[0-9０-９]+)\[[^\]\r\n]+\]/g, '$1').replace(/\s+/g, '');
+    return String(value || '').replace(/([0-9０-９]*[\u3400-\u9fff々〆ヵヶ]+|[0-9０-９]+|[ぁ-ゖァ-ヺ])\[[^\]\r\n]+\]/gu, '$1').replace(/\s+/g, '');
   }
 
   function kanjiOnlyStudyTerm(spelling, reading) {
@@ -1447,6 +1449,37 @@
     return task;
   }
 
+  // Every translation popup has its own close button (Escape or a click elsewhere also close it).
+  function translationClose() {
+    const label = PudgeI18n.t('action.close');
+    return `<button type="button" class="pudge-translation-close" data-pudge-translation-close title="${esc(label)}" aria-label="${esc(label)}">×</button>`;
+  }
+
+  // The whole text of a reading area (a visual novel's line, the Screen text panel) selected,
+  // for its Translate and Explain grammar buttons.
+  function selectWhole(root) {
+    const selection = window.getSelection?.();
+    if (!root || !selection || !document.createRange) return false;
+    const range = document.createRange();
+    range.selectNodeContents(root);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    return !selection.isCollapsed;
+  }
+
+  async function translateWhole(root) {
+    if (!selectWhole(root)) return false;
+    translationOffer = null;
+    return translateSelection(root, {targetLanguage: root.dataset.pudgeTranslateLanguage || ''});
+  }
+
+  async function explainWhole(root) {
+    if (!selectWhole(root)) return false;
+    lastTranslationSelection = null;
+    if (!offerTranslation(root, {targetLanguage: root.dataset.pudgeTranslateLanguage || ''})) return false;
+    return analyzeGrammarForTranslation();
+  }
+
   // Selecting text only offers a translation: the request goes out when the
   // user presses Translate (or T). Selecting to copy sends nothing.
   function offerTranslation(root, {targetLanguage = ''} = {}) {
@@ -1468,7 +1501,7 @@
     // "Explain grammar" (LLM) is offered next to Translate right away.
     const explainLabel = PudgeI18n.t('reading.explainGrammar');
     const explain = llmAvailable() && API()?.analyze_grammar ? `<button type="button" data-pudge-grammar title="${esc(explainLabel)} (G)">${esc(explainLabel)} <kbd>G</kbd></button>` : '';
-    pop.innerHTML = `<div class="pudge-translation-actions pudge-translation-offer"><button type="button" data-pudge-translate-now title="${esc(label)} (T)">${esc(label)} <kbd>T</kbd></button>${explain}</div>${explain ? '<div class="pudge-grammar" hidden></div>' : ''}`;
+    pop.innerHTML = `${translationClose()}<div class="pudge-translation-actions pudge-translation-offer"><button type="button" data-pudge-translate-now title="${esc(label)} (T)">${esc(label)} <kbd>T</kbd></button>${explain}</div>${explain ? '<div class="pudge-grammar" hidden></div>' : ''}`;
     pop.classList.remove('loading');
     pop.classList.add('open');
     position(pop, rememberTranslationAnchor(translationOffer.range));
@@ -1504,13 +1537,13 @@
     const grammarActions = !(llmAvailable() && API()?.analyze_grammar) ? ''
       : explained ? explained.outerHTML
       : `<div class="pudge-translation-actions"><button type="button" data-pudge-grammar title="${esc(PudgeI18n.t('reading.explainGrammar'))} (G)">${esc(PudgeI18n.t('reading.explainGrammar'))} <kbd>G</kbd></button></div><div class="pudge-grammar" hidden></div>`;
-    pop.innerHTML = `<div class="pudge-translation-text">${esc(PudgeI18n.t('reading.translating'))}</div>${grammarActions}`;
+    pop.innerHTML = `${translationClose()}<div class="pudge-translation-text">${esc(PudgeI18n.t('reading.translating'))}</div>${grammarActions}`;
     pop.classList.add('open', 'loading');
     position(pop, rememberTranslationAnchor(range));
     const paint = (value, provider = '') => {
       const box = pop.querySelector?.('.pudge-translation-text');
       if (box) box.textContent = String(value || '');
-      else pop.innerHTML = `<div class="pudge-translation-text">${esc(value || '')}</div>${grammarActions}`;
+      else pop.innerHTML = `${translationClose()}<div class="pudge-translation-text">${esc(value || '')}</div>${grammarActions}`;
       // Say when the text went to Google (no local LLM, or it failed).
       pop.querySelector?.('.pudge-translation-source')?.remove?.();
       if (String(provider || '') === 'google' && box?.insertAdjacentHTML) {
@@ -1715,9 +1748,22 @@
   function renderParsedText(payload, {backend = 'jiten', contextText = '', contextOffset = 0, mediaContext = null, highlightOptimalWords = true} = {}) {
     if (payload?.settings) applyStudyAppearance(payload.settings);
     const paragraphs = payload?.paragraphs || [];
-    const html = paragraphs.map((_, paragraphIndex) =>
-      renderParsedParagraph(payload, paragraphIndex, {backend, contextText, contextOffset, mediaContext, highlightOptimalWords})
-    ).join('');
+    // Each row's tokens count from that row's start: a word on the second OCR row of a line
+    // took the position of the whole line and mined a sentence without it.
+    const context = String(contextText || '');
+    let cursor = Number(contextOffset || 0);
+    const html = paragraphs.map((paragraph, paragraphIndex) => {
+      let offset = Number(contextOffset || 0);
+      const row = String(paragraph || '');
+      if (context && row && paragraphs.length > 1) {
+        const found = context.indexOf(row, cursor);
+        if (found >= 0) {
+          offset = found;
+          cursor = found + row.length;
+        }
+      }
+      return renderParsedParagraph(payload, paragraphIndex, {backend, contextText, contextOffset: offset, mediaContext, highlightOptimalWords});
+    }).join('');
     queueLiveStateHydration(payload, backend);
     return html;
   }
@@ -2052,9 +2098,26 @@
       targetLanguage: root.dataset.pudgeTranslateLanguage || '',
     }), 0);
   });
+  document.addEventListener('click', event => {
+    if (!event.target.closest?.('[data-pudge-translation-close]')) return;
+    event.preventDefault();
+    event.stopPropagation();
+    hideTranslation();
+    window.getSelection?.()?.removeAllRanges?.();
+  }, true);
+  // The reading area's own buttons: Translate or Explain grammar for all of its text.
+  document.addEventListener('click', event => {
+    const button = event.target.closest?.('[data-pudge-translate-all],[data-pudge-grammar-all]');
+    if (!button) return;
+    const root = document.querySelector(button.getAttribute('data-pudge-translate-all') || button.getAttribute('data-pudge-grammar-all') || '');
+    if (!root) return;
+    event.preventDefault();
+    if (button.hasAttribute('data-pudge-grammar-all')) void explainWhole(root);
+    else void translateWhole(root);
+  });
   // Keep the text selection when the Translate button is pressed.
   document.addEventListener('mousedown', event => {
-    if (event.target.closest?.('[data-pudge-translate-now],[data-pudge-grammar]')) event.preventDefault();
+    if (event.target.closest?.('[data-pudge-translate-now],[data-pudge-grammar],[data-pudge-translate-all],[data-pudge-grammar-all]')) event.preventDefault();
   }, true);
   // G explains the grammar of the selected sentence, offered or translated (KeyG also
   // covers the Russian layout).
@@ -2107,6 +2170,8 @@
 
   window.PudgeReadingTools = {
     llmAvailable,
+    translateWhole,
+    explainWhole,
     study: {
       open: openStudyCard,
       openElement: openStudyElement,

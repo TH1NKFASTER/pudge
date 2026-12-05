@@ -230,6 +230,14 @@
     const body=$('statsBody');if(body)body.setAttribute('aria-busy',state.loading||state.loadingMore?'true':'false');
     const more=document.querySelector('[data-stats-more]');if(more)more.disabled=state.loadingMore;
   }
+  // The other period buttons of the shown filter are built in the background
+  // (statistics_cache): switching to one answers at once instead of in 1-2 s.
+  function prefetchPeriods(scope){
+    try{
+      const api=API();
+      if(typeof api?.consumption_statistics_prefetch==='function')Promise.resolve(api.consumption_statistics_prefetch(scope,state.journalLimit)).catch(()=>{});
+    }catch(_error){}
+  }
   async function load({more=false}={}){
     ensureShell();
     if(!API()?.consumption_statistics_query){
@@ -272,6 +280,7 @@
           updateMediaOptions(result,scope);
         }
         render();
+        if(!more)prefetchPeriods(scope);
       }catch(error){if(isCurrent())state.error=String(error?.message||error);}
       finally{
         if(isCurrent()){

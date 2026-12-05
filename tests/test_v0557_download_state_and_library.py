@@ -221,7 +221,8 @@ def test_download_card_keeps_normal_height_and_hides_button_while_active(tmp_pat
         assert out["toast"] == out["already"]
     # The state label replaces the button without changing the card's height.
     rules = css_rules("index.html")
-    assert rules.get(".download-available-card .airing-meta", "height") == "68px"
-    assert rules.get(".download-available-card .airing-meta", "min-height") == "68px"
+    # (80 px: the state may take two lines, tests/test_fix_card_states_fit.py.)
+    assert rules.get(".download-available-card .airing-meta", "height") == "80px"
+    assert rules.get(".download-available-card .airing-meta", "min-height") == "80px"
     assert rules.get(".download-available-card .cover-action", "display") == "block"
     assert rules.get(".download-available-card .cover-action", "width") == "100%"

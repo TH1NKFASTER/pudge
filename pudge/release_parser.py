@@ -69,7 +69,7 @@ _TYPE_WORDS = "|".join(
 _TYPE_NUMBER = r"(?:\s*[#.]?\s*\d{1,3}(?:[-.]\d{1,3})?(?:v\d+)?)"
 _TITLE_TYPE_RE = re.compile(rf"(?i)\s[-–—]\s*(?P<kind>{_TYPE_WORDS}){_TYPE_NUMBER}?$")
 _DASH_TYPE_RE = re.compile(
-    rf"(?i)(?P<kind>{_TYPE_WORDS}){_TYPE_NUMBER}?(?=$|\s*[\[(]|\s+[-–—]\s|\.[A-Za-z0-9]{{2,4}}$)"
+    rf"(?i)(?P<kind>{_TYPE_WORDS}){_TYPE_NUMBER}?(?:\s+shorts?)?(?=$|\s*[\[(]|\s+[-–—]\s|\.[A-Za-z0-9]{{2,4}}$)"
 )
 _BRACKET_TYPE_RE = re.compile(
     rf"(?i)(?<=.)[\[(]\s*(?P<kind>{_TYPE_WORDS})(?P<number>{_TYPE_NUMBER})?\s*[\])]"
@@ -79,7 +79,17 @@ _BRACKET_TYPE_RE = re.compile(
 _NAMED_SPECIAL_KEYS = {"sp", "sps", "special", "specials"}
 _NAMED_TYPE_KEYS = {word.replace(" ", "") for word in EXTRA_TYPES | SPECIAL_TYPES}
 _RANGE_TAIL_RE = re.compile(r"^\s*[~\-–—]\s*0*(\d{1,4})\b")
-_JP_EPISODE_RE = re.compile(r"第\s*0*(\d{1,4})\s*[話回]")
+_JP_EPISODE_RE = re.compile(r"第\s*0*(\d{1,4})\s*[話话集回]")
+# "A Returner's Magic Should Be Special S02E08": a regular season's episode after the word, so
+# the word is the title's (Anitomy reads the type "Special" and drops the episode).
+_REGULAR_EPISODE_RE = re.compile(
+    r"(?i)(?<![a-z0-9])S0*[1-9]\d?E(?P<episode>\d{1,4})(?:v\d+)?(?![a-z0-9])|第\s*0*(?P<cn>\d{1,4})\s*[話话集]"
+)
+# After that marker the word still makes a special when it follows right away ("S01E12 Special
+# 1080p") or stands alone in brackets ("S01E13 (Special)"); an alternative title in brackets
+# ("[A Returner's Magic Should Be Special]") does not.
+_SPECIAL_AFTER_RE = re.compile(r"(?i)^[\s._-]*(?:[\[(]\s*)?(?:sp|sps|specials?|omake)(?![a-z])")
+_SPECIAL_TAG_RE = re.compile(r"(?i)[\[(]\s*(?:sp|sps|specials?|omake)\s*\d*\s*[\])]")
 # "Show - S00E03", "Show.S0E03": season 0 is the specials season (Anitomy does not read it).
 _SEASON_ZERO_RE = re.compile(r"(?i)(?:^|[\s._\-\[(])S0{1,2}E0*(?P<episode>\d{1,4})(?:v\d+)?(?=$|[\s._\-\])])")
 _LEGACY_RANGE_RE = re.compile(
@@ -261,6 +271,15 @@ def parse_release_name(name: str) -> ParsedRelease:
             extra = not special
             anime_type = f"{anime_type} {named}".strip()
             warnings.append("type_from_name")
+    regular = _REGULAR_EPISODE_RE.search(text)
+    after = text[regular.end() :] if regular else ""
+    if special and regular and not (_SPECIAL_AFTER_RE.search(after) or _SPECIAL_TAG_RE.search(after)):
+        special = False
+        anime_type = ""  # the library would file the episode as an extra "Special"
+        if episode is None and span is None and not fractional:
+            episode = int(regular.group("episode") or regular.group("cn"))
+            raw_episodes = (str(episode),)
+        warnings.append("special_word_in_title")
     if type_key in {"ova", "ona", "oad"}:
         warnings.append("ova_numbering_may_differ")
     if span is not None or fractional or extra or special:
@@ -273,7 +292,7 @@ def parse_release_name(name: str) -> ParsedRelease:
             re.search(rf"\[\s*(?:E|EP)?\s*{number}\s*\]", text, re.IGNORECASE)
             or re.search(rf"(?:^|\s)[-–—]\s*{number}(?=$|[\s\[(._])", text)
             or re.search(rf"(?i)(?:\bS\d{{1,2}}E|\bEP?\.?\s*|\bEpisode\s*|\d+x){number}(?!\d)", text)
-            or re.search(rf"第\s*{number}\s*[話回]", text)
+            or re.search(rf"第\s*{number}\s*[話话集回]", text)
         )
 
     season_values = [_int_or_none(value) for value in _as_list(data.get("anime_season"))]

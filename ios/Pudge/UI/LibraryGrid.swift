@@ -323,7 +323,7 @@ struct LibraryCard<Cover: View, Actions: View>: View {
                     .lineLimit(status.lines).truncationMode(.tail).multilineTextAlignment(.center)
             }
             .padding(.horizontal, 5).padding(.top, 6).padding(.bottom, 7)
-            .frame(width: width, height: 78)
+            .frame(width: width, height: 88)
             .background(PudgeTheme.cardMeta)
         }
         .background(PudgeTheme.panel2)

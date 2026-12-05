@@ -2,6 +2,59 @@
 
 ## Unreleased
 
+## v0.8.2 — Study on the iPhone without the Mac, steadier subtitle timing and release names, word lists, and five review rounds
+
+Range: [v0.8.1 → v0.8.2](https://github.com/TH1NKFASTER/pudge/compare/v0.8.1...v0.8.2).
+
+These notes are derived from the changes since v0.8.1. The database schema stays at v13. Rebuild the iPhone / iPad app from `ios/` in Xcode for its changes; the Mac release works without it.
+
+### Before you update
+- Ready episodes prepared by older final timing steps are prepared again in the background, once per change; their subtitles stay playable meanwhile. Watched episodes and subtitles you chose yourself are left alone.
+- Jimaku archives are unpacked again the first time each one is needed (a new cache layout).
+
+### iPhone and iPad
+- Study without the Mac with your own Jiten or jpdb key, or the Mac's key copied to the phone; jpdb word colours on the phone.
+- Review cards before an episode: the word and its answer side by side in landscape, Undo of the previous grade as on the Mac, the next card at once with the grade sent behind it, and reviews left unfinished asked for again.
+- EPUB and CBZ files picked in Files go into the Mac's library (a cut upload goes on from what arrived).
+- Audiobook player: the current chapter is marked on the timeline with its time left, chapter rows fill as they are listened, and Mark finished sits in the player, on the book and on its card (it asks first when more than 5 minutes are left).
+- Read-along highlights names and other words the dictionary does not know, and keeps the spoken text between 10 % and 90 % of the screen.
+- The headphones and the lock screen follow what is open: Done forgets a paused audiobook, an episode takes Now Playing, and it plays on behind Control Center.
+- The word card fits the compact landscape panel; the video player follows the phone upright; card states fit on two lines and a download says "Preparing on the Mac" first.
+- The app builds without Xcode warnings of its own.
+
+### Subtitles
+- A numbered later season of a long-running show finds Jimaku files numbered on from the prequel (Black Clover 2nd Season episode 8 is Jimaku 178), also when exact season rules keep the season local.
+- Cold opens before an opening without music marks are timed from the dialogue gap and the video's own non-Japanese track; lines clamped to the file start get their places back.
+- Jimaku season packs, VobSub subtitles, very long file names and archive unpacking are steadier; a subtitle you chose is kept through rebuilds.
+- Double episodes, furigana, speaker labels and Chinese-text hints are read more carefully; the quality of OCR subtitles is kept with their file.
+
+### Release search
+- Release names were checked against more than 50 000 real names and the misses fixed: codecs, bit depth, audio channels, years, resolutions and volumes are no longer taken for episodes; `S01E08v2`, Chinese 第1话 markers, four-digit packs, movie numbers and a bare year after the title are read right.
+
+### Review gate and study
+- Words spelled alike say "Don't confuse with" on their cards; card pictures are taller and open large on a click or a pinch.
+- A grade whose answer never came is settled later from Jiten's history instead of staying uncounted, and a grade that may have reached Jiten is never sent twice.
+- The gate lets the episode play when Jiten is down, and due cards Jiten refuses are left out of the episode's target.
+
+### Word lists and Statistics
+- Word lists (Statistics → "Met often, not in deck", an episode's new words): one tidy row per word, meanings blurred until the pointer is on them, add and grade in one click, the checked words added with one grade, and every control on one line. The Jiten check runs by itself; names Jiten spells out are hidden with the other names.
+- Statistics answers a period switch at once: answers are kept while nothing they were built from changed, and the other period buttons are built in the background.
+
+### Reading
+- Visual novels: words wrapped over two rows are recognised, the page no longer redraws all the time, text that grows line by line (Umineko) is read sooner, and Translate / Explain grammar work on the whole text (the translation closes with ×). The Screen text window has the same buttons.
+- Manga: page sizes of WebP pages, a failed re-read keeps the cache, and volumes of a series stay together; the phone's reading packages keep their place.
+- Audiobooks: chapters are filled by listening on the Mac, the sleep timer survives Play, and a finished book starts again from the beginning.
+
+### Window and focus
+- A full-screen video leaves full screen before it closes: no other app's Space flashes in between.
+- After a video closes Pudge stays in front unless you switched away, the app you were using keeps the focus when the video closed while you were elsewhere, and Cmd+Tab brings the video back.
+- A card still downloading or waiting for subtitles no longer offers Make audiobook or Episode words.
+
+### Reliability and security
+- An archive's member names are never read as options by the unpacker.
+- The app's own loops start again after a refused update or a restore; pages keep polling after one failed request; dialogs leave their spinner when the first request fails.
+- Five line-by-line review rounds of the changes since 0.8.1 (Jiten transport errors, places synced between devices, torrents, AniList links, archive limits and more).
+
 ## v0.8.1 — Watch from the Mac on iPhone and iPad, subtitle timing to 0.01 s, anime audiobooks, a lighter Pudge, and six review rounds
 
 Range: [v0.8.0 → v0.8.1](https://github.com/TH1NKFASTER/pudge/compare/v0.8.0...v0.8.1).

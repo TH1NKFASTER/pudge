@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import contextvars
 import hashlib
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
@@ -36,13 +38,23 @@ class ReviewNotSent(ReviewProviderError):
         self.retry_after = max(0.0, float(retry_after))
 
 
+class ReviewLookupFailed(ReviewProviderError):
+    """A read of a card's review history did not get an answer (transport error, 408,
+    429 or 5xx). Nothing was changed on the provider, so the read may simply go again."""
+
+
 class ReviewOutcomeUnknown(ReviewProviderError):
-    """A mutation may have reached the provider; the caller must not blindly retry it."""
+    """A mutation may have reached the provider; the caller must not blindly retry it.
+
+    ``review_count_before`` (the card's review count read just before the mutation) and
+    ``attempted_at`` (wall clock) let a later check tell whether the grade landed."""
 
     def __init__(self, provider: str, attempt_id: str, message: str) -> None:
         super().__init__(message)
         self.provider = provider
         self.attempt_id = attempt_id
+        self.review_count_before: int | None = None
+        self.attempted_at: float = time.time()
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,6 +183,20 @@ def _error_detail(response: httpx.Response) -> str:
         if detail:
             return str(detail)
     return ""
+
+
+def _jiten_time(value: Any) -> float | None:
+    """Jiten's UTC timestamps ("2026-11-21T18:55:02.1234567Z") as epoch seconds."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.timestamp()
 
 
 def _json_or_error(response: httpx.Response, provider: str) -> Any:
@@ -415,17 +441,25 @@ class JitenReviewProvider:
         except httpx.HTTPError as exc:
             # One dropped history read used to abort the whole review pool;
             # as a provider error the pool just skips this card.
-            raise ReviewProviderError(err("ln.jitenRequestFailed", error=exc)) from exc
+            raise ReviewLookupFailed(err("ln.jitenRequestFailed", error=exc)) from exc
         if response.status_code >= 400:
             detail = _error_detail(response)
-            raise ReviewProviderError(
-                err("ln.jitenHttp", status=response.status_code, detail=": " + detail if detail else "")
-            )
+            message = err("ln.jitenHttp", status=response.status_code, detail=": " + detail if detail else "")
+            if response.status_code in {408, 429} or response.status_code >= 500:
+                raise ReviewLookupFailed(message)
+            raise ReviewProviderError(message)
         payload = _json_or_error(response, "Jiten")
         if not isinstance(payload, dict):
             raise ReviewProviderError(err("review.jitenHistoryInvalid"))
         reviews = payload.get("reviews") or []
         card = payload.get("card") if isinstance(payload.get("card"), dict) else None
+        review_times = [
+            moment
+            for moment in (
+                _jiten_time(item.get("reviewDateTime")) for item in reviews if isinstance(item, dict)
+            )
+            if moment is not None
+        ]
         return {
             "provider": "jiten",
             "account_key": self.account_key,
@@ -436,7 +470,28 @@ class JitenReviewProvider:
             "state": card.get("state") if card else None,
             "due": card.get("due") if card else None,
             "last_review": card.get("lastReview") if card else None,
+            "review_times": review_times,
         }
+
+    # Clock difference allowed between this Mac and Jiten when a review's time is
+    # compared with the moment a grade was sent.
+    REVIEW_CLOCK_SLACK_SECONDS = 120.0
+
+    def reviewed_since(
+        self, word_id: int, reading_index: int, *, since: float, review_count_before: int | None = None
+    ) -> bool:
+        """Whether Jiten holds a review of this card from ``since`` on (wall clock): more
+        reviews than ``review_count_before``, or a review (or the card's last review)
+        timed at or after ``since``."""
+        state = self.lookup_state(int(word_id), int(reading_index))
+        if review_count_before is not None and int(state.get("review_count") or 0) > int(review_count_before):
+            return True
+        floor = float(since) - self.REVIEW_CLOCK_SLACK_SECONDS
+        moments = list(state.get("review_times") or [])
+        last = _jiten_time(state.get("last_review"))
+        if last is not None:
+            moments.append(last)
+        return any(moment >= floor for moment in moments)
 
     def submit_review(
         self,
@@ -447,6 +502,7 @@ class JitenReviewProvider:
         attempt_id: str,
         session_id: str = "",
         review_duration_ms: int | None = None,
+        timeout: float = 30.0,
     ) -> dict[str, Any]:
         attempt = str(attempt_id or "").strip()
         if not attempt or len(attempt) > 64:
@@ -470,11 +526,14 @@ class JitenReviewProvider:
                 f"{JITEN_API_BASE}/srs/review",
                 headers=self._headers(),
                 json=body,
-                timeout=30,
+                timeout=timeout,
             )
         except jiten_client.JitenRefused as exc:
             # not sent: the card is not graded and the same grade can go again later
             raise ReviewNotSent(str(exc), retry_after=exc.retry_after) from exc
+        except httpx.PoolTimeout as exc:
+            # No free connection: the grade never left this Mac.
+            raise ReviewNotSent(str(exc)) from exc
         except httpx.TransportError as exc:
             # Any transport failure, including a connection dropped after the
             # request was sent (RemoteProtocolError) or a proxy error, may
@@ -485,6 +544,12 @@ class JitenReviewProvider:
         if response.status_code == 408 or response.status_code >= 500:
             raise ReviewOutcomeUnknown(
                 "jiten", attempt, err("review.jitenOutcomeUnknownHttp", status=response.status_code)
+            )
+        if response.status_code == 429:
+            # Rate limited: Jiten did not take the grade, the same one may simply go again.
+            raise ReviewNotSent(
+                err("ln.jitenHttp", status=429, detail=""),
+                retry_after=jiten_client.retry_after_seconds(response.headers.get("Retry-After")),
             )
         if response.status_code >= 400:
             detail = _error_detail(response)
@@ -515,7 +580,7 @@ class JitenReviewProvider:
                 json={"wordId": int(word_id), "readingIndex": int(reading_index)},
                 timeout=30,
             )
-        except (httpx.TimeoutException, httpx.NetworkError, jiten_client.JitenRefused) as exc:
+        except (httpx.TransportError, jiten_client.JitenRefused) as exc:
             raise ReviewProviderError(err("review.jitenUndoFailed", error=exc)) from exc
         if response.status_code >= 400:
             detail = _error_detail(response)

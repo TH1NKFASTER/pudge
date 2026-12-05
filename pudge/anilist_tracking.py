@@ -14,7 +14,12 @@ from .fsutil import atomic_write_json
 from .models import AniListAnime, VideoIdentity
 
 
-_ANILIST_ID_RE = re.compile(r"(?:anilist\.co/anime/)?(?P<id>\d+)", re.IGNORECASE)
+# The whole input: an AniList anime link or a bare number. A number anywhere (a MyAnimeList or
+# AniDB link) pinned the wrong title.
+_ANILIST_ID_RE = re.compile(
+    r"\s*(?:(?:https?://)?(?:www\.)?anilist\.co/anime/(?P<link>\d+)(?:[/?#]\S*)?|(?P<id>\d+))\s*",
+    re.IGNORECASE,
+)
 
 
 @dataclass(slots=True)
@@ -112,8 +117,9 @@ def save_mapping(
 
 # A run's tracking file outlives mpv: the "count on close" helper starts as mpv
 # exits and reads it a moment later. Old ones are removed at the next launch;
-# a day is far longer than any player session.
-TRACKING_FILE_MAX_AGE = 24 * 3600
+# a week is far longer than any player session (one left paused overnight lost its file
+# with a day, and its episode was never counted).
+TRACKING_FILE_MAX_AGE = 7 * 24 * 3600
 
 
 def remove_stale_tracking_files(run_dir: Path, *, max_age: float = TRACKING_FILE_MAX_AGE) -> None:
@@ -167,10 +173,10 @@ def update_tracking_media(path: Path, anime: AniListAnime) -> TrackingPayload:
 
 
 def parse_anilist_id(value: str) -> int:
-    match = _ANILIST_ID_RE.search(value.strip())
+    match = _ANILIST_ID_RE.fullmatch(value.strip())
     if not match:
         raise ValueError(err("cli.anilistIdRequired"))
-    media_id = int(match.group("id"))
+    media_id = int(match.group("link") or match.group("id"))
     if media_id < 1:
         raise ValueError(err("cli.anilistIdPositive"))
     return media_id

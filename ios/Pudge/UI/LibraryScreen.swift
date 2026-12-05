@@ -162,6 +162,78 @@ struct BookGroup: Identifiable {
     }
 }
 
+/// The book's chapters: listened ones filled green, the place's chapter filled as far as it is
+/// listened, with a bar at its edge and a sound mark (moving while it plays here). It follows
+/// the player while this book plays.
+private struct AudiobookChapterRows: View {
+    @ObservedObject var model: PudgeModel
+    @ObservedObject var player: AudioPlayerService
+    let book: AudioManifest
+    let ready: Bool
+    let play: (Int64) -> Void
+
+    /// The player's place while it holds this book; else the one saved here (the Mac's when
+    /// nothing is saved here).
+    private var positionMs: Int64 {
+        if player.book?.assetId == book.assetId { return player.positionMs }
+        let local = (try? model.store.localPosition(assetId: book.assetId, editionId: book.editionId)) ?? 0
+        if local > 0 { return local }
+        if let saved = model.progress[book.assetId]?.selected, saved.editionId == book.editionId { return saved.positionMs }
+        return 0
+    }
+
+    var body: some View {
+        let states = ChapterListening.states(chapters: book.chapters, positionMs: positionMs,
+                                             durationMs: book.durationMs, finished: model.isFinished(book))
+        let playingHere = player.playing && player.book?.assetId == book.assetId
+        ForEach(Array(book.chapters.enumerated()), id: \.offset) { index, chapter in
+            let state = index < states.count ? states[index] : .ahead
+            Button { play(chapter.startMs) } label: {
+                HStack(spacing: 10) {
+                    if state.isCurrent {
+                        Image(systemName: playingHere ? "speaker.wave.2.fill" : "pause.fill")
+                            .symbolEffect(.variableColor.iterative, isActive: playingHere)
+                            .foregroundStyle(PudgeTheme.accent).frame(width: 22)
+                            .accessibilityLabel(playingHere ? "Playing" : "Listening stopped here")
+                    } else if state == .listened {
+                        Image(systemName: "checkmark").font(.caption.bold()).foregroundStyle(PudgeTheme.good).frame(width: 22)
+                            .accessibilityLabel("Listened")
+                    }
+                    Text(chapter.title).fontWeight(state.isCurrent ? .semibold : .regular)
+                    Spacer()
+                    Text(PudgeTheme.time(chapter.startMs)).font(.caption.monospacedDigit())
+                }
+            }
+            .disabled(!ready)
+            .listRowBackground(ChapterFill(state: state))
+            .accessibilityIdentifier("chapter-\(index)")
+        }
+    }
+}
+
+/// A chapter row's background: green when listened, the accent as far as the place's chapter
+/// is listened (and a bar at its edge).
+private struct ChapterFill: View {
+    let state: ChapterListening
+
+    var body: some View {
+        GeometryReader { proxy in
+            ZStack(alignment: .leading) {
+                Color(uiColor: .secondarySystemGroupedBackground)
+                switch state {
+                case .listened:
+                    PudgeTheme.good.opacity(0.16)
+                case .current(let share):
+                    PudgeTheme.accent.opacity(0.28).frame(width: proxy.size.width * share)
+                    PudgeTheme.accent.frame(width: 4)
+                case .ahead:
+                    EmptyView()
+                }
+            }
+        }
+    }
+}
+
 extension PudgeModel {
     /// Downloaded share of a book while its parts are coming (nil when nothing is downloading).
     func downloadFraction(_ book: AudioManifest) -> Double? {
@@ -201,6 +273,11 @@ struct BookCard: View {
             BookCardCover(store: model.store, book: book, generation: model.coverGeneration)
         } actions: {
             Button(action: open) { Label("Open", systemImage: "headphones") }
+            if !model.isFinished(book) {
+                Button { model.markFinished(book) } label: { Label("Mark finished", systemImage: "checkmark.circle") }
+            } else if model.macSupports("progress-unfinish") {
+                Button { model.markUnfinished(book) } label: { Label("Mark unfinished", systemImage: "arrow.uturn.backward.circle") }
+            }
             if let novel = model.novelToFinish(book) {
                 Button { Task { await model.markNovelFinished(novel) } } label: {
                     Label("Mark light novel read", systemImage: "book.closed")
@@ -416,6 +493,7 @@ struct BookScreen: View {
     @State private var playerVisible = false
     @State private var offloadConfirmation = false
     @State private var startOverConfirmation = false
+    @State private var finishConfirmation = false
     var ready: Bool { (try? model.store.ready(book)) == true }
     var bookTransfers: [TransferRecord] { model.transfers.filter { $0.assetId == book.assetId } }
     var activeTransfers: [TransferRecord] { bookTransfers.filter { ["queued", "running", "verifying"].contains($0.status) } }
@@ -443,6 +521,12 @@ struct BookScreen: View {
                         Button("Mark unfinished") { model.markUnfinished(book) }.accessibilityIdentifier("mark-unfinished")
                     }
                     NovelFinishOffer(model: model, media: model.media, book: book)
+                } else {
+                    // Asked first: a stray tap marked a book finished at 2:19 of 7:21.
+                    Button("Mark finished") { finishConfirmation = true }.accessibilityIdentifier("mark-finished")
+                        .confirmationDialog("Mark this book finished?", isPresented: $finishConfirmation, titleVisibility: .visible) {
+                            Button("Mark finished") { model.markFinished(book) }
+                        } message: { Text("Finished shows on every device; the place stays.") }
                 }
             }
             Section {
@@ -507,10 +591,8 @@ struct BookScreen: View {
             }
             Section("Chapters") {
                 if book.chapters.isEmpty { Text("No chapter map").foregroundStyle(.secondary) }
-                ForEach(book.chapters) { chapter in
-                    Button { Task { await model.play(book, position: chapter.startMs); playerVisible = model.player.book != nil } } label: {
-                        HStack { Text(chapter.title); Spacer(); Text(PudgeTheme.time(chapter.startMs)).font(.caption.monospacedDigit()) }
-                    }.disabled(!ready)
+                AudiobookChapterRows(model: model, player: model.player, book: book, ready: ready) { start in
+                    Task { await model.play(book, position: start); playerVisible = model.player.book != nil }
                 }
             }
             Section("Bookmarks") {
@@ -526,7 +608,8 @@ struct BookScreen: View {
         // Only books downloaded here are asked on every sync: this one's place and bookmarks now.
         .task { await model.refreshState(book) }
         .task { await model.media.loadNovelListIfNeeded() }
-        .sheet(isPresented: $playerVisible) { PlayerScreen(model: model, player: model.player) }
+        // Done or swiped down: a paused book is forgotten (headphones and the lock screen let it go).
+        .sheet(isPresented: $playerVisible, onDismiss: { model.player.playerDismissed() }) { PlayerScreen(model: model, player: model.player) }
         .confirmationDialog("Delete local audio files?", isPresented: $offloadConfirmation, titleVisibility: .visible) {
             Button("Verify archive and free up space", role: .destructive) { Task { await model.offload(book) } }
         } message: { Text("Pudge verifies an exact copy on the Mac first. Position, chapters and bookmarks stay. Without the Mac's confirmation the files stay on this \(PudgeTheme.device).") }

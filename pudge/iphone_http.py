@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import http.server
 import json
+import math
 import re
 import socket
 import ssl
@@ -37,7 +38,15 @@ def request_json(data: bytes) -> Any:
     """A request body as JSON. NaN and Infinity (Python's extension of JSON, never sent by the
     phone's encoder) are refused: an infinite "activeSeconds" counted a watch, an infinite place
     was stored and every later answer carrying it was no JSON a browser or phone could read."""
-    return json.loads(data, parse_constant=_no_constant)
+    return json.loads(data, parse_constant=_no_constant, parse_float=_finite_float)
+
+
+def _finite_float(text: str) -> float:
+    """``1e999`` parses as infinity without passing ``parse_constant``: refused the same way."""
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"Invalid number {text}")
+    return value
 
 
 def media_refusal(exc: BaseException) -> bool:
@@ -331,6 +340,14 @@ class IPhoneHandler(http.server.BaseHTTPRequestHandler):
                 ),
             )
             return
+        import_match = re.fullmatch("/api/v2/imports/([^/]+)", route)
+        if self.command == "PUT" and import_match:
+            offset = int(parse_qs(request.query).get("offset", ["-1"])[0])
+            self.json(
+                200,
+                service.library_import_chunk(device, import_match[1], offset, self.body(4 * 1024 * 1024)),
+            )
+            return
         if self.command == "POST" and route == "/api/v2/inventory":
             from .iphone_inventory import BODY_LIMIT
 
@@ -345,6 +362,10 @@ class IPhoneHandler(http.server.BaseHTTPRequestHandler):
                 raise ValueError("Invalid body")
             if route == "/api/v2/archives":
                 result = service.begin_archive(device, payload)
+            elif route == "/api/v2/imports":
+                result = service.begin_library_import(device, payload)
+            elif route == "/api/v2/imports/commit":
+                result = service.commit_library_import(device, str(payload.get("importId") or ""))
             elif route == "/api/v2/archives/commit":
                 result = service.commit_archive(device, payload["transferId"])
             elif route == "/api/v2/archives/verify":
@@ -545,16 +566,32 @@ class IPhoneHandler(http.server.BaseHTTPRequestHandler):
                 self.drain_unread_body()
             except PermissionError as exc:
                 self.close_connection = True
-                if access_refused(exc):
+                if self._streaming:
+                    pass  # bytes of a file are on their way: nothing may be written into them
+                elif access_refused(exc):
                     self.json(401, {"error": "Device access revoked or invalid"})
-                elif not self._streaming:
+                else:
                     # The file system refused a file (access_refused): sent again later. Once a
                     # file's bytes are on their way nothing is added (an "HTTP/1.1 401" answer
                     # written into the body of a 200 broke the phone's copy).
                     self.json(503, {"error": "Storage or network unavailable"})
-            except (ValueError, KeyError, TypeError, json.JSONDecodeError):
+            except TypeError:
+                # A fault of this Mac, not of the phone's data: the phone keeps it and
+                # sends it again (a 409 made it set queued places aside for good).
                 self.close_connection = True
-                self.json(409, {"error": "Invalid request or resource revision; refresh and retry"})
+                if not self._streaming:
+                    self.json(500, {"error": "Internal error"})
+            except (ValueError, KeyError, json.JSONDecodeError) as exc:
+                self.close_connection = True
+                if not self._streaming:
+                    detail = str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc)
+                    self.json(
+                        409,
+                        {
+                            "error": "Invalid request or resource revision; refresh and retry",
+                            "detail": detail[:300],
+                        },
+                    )
             except (BrokenPipeError, ConnectionResetError):
                 self.close_connection = True
             except OSError:

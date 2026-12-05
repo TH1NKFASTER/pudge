@@ -154,6 +154,23 @@ final class CoreTests: XCTestCase {
         XCTAssertTrue(value.state.pinned)
     }
 
+    func testLaunchReleasesPartsTheLastRunLeftMarkedAsPlaying() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = try LocalStore.open(at: folder)
+        let url = folder.appendingPathComponent("one.mp3")
+        try Data("a".utf8).write(to: url)
+        var part = try manifest().parts[0]; part.sha256 = try FileIntegrity.sha256(url)
+        try store.markVerified(part, at: url)
+        try store.setProtection(resourceId: part.resourceId, pinned: true, active: true)
+        let relaunched = try LocalStore.open(at: folder)
+        XCTAssertEqual(try relaunched.clearActive(), 1)
+        let value = try XCTUnwrap(relaunched.resource(part.resourceId))
+        XCTAssertFalse(value.state.active)
+        XCTAssertTrue(value.state.pinned)  // a download the user kept stays kept
+        XCTAssertEqual(try relaunched.clearActive(), 0)
+    }
+
     func testMissingOptionalCoverDoesNotBlockOfflineAudio() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }

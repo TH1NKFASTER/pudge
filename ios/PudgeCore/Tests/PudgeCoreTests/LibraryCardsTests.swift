@@ -67,9 +67,14 @@ final class LibraryCardsTests: XCTestCase {
         XCTAssertEqual(status(4, position: 600_000, download: .downloaded, ready: [4]).tone, .good)
         // A few seconds in is not started yet.
         XCTAssertEqual(status(4, position: 3000, ready: [4]).text, "Episode 4")
-        // The phone's own download, as compact as the Mac's progress line.
-        XCTAssertEqual(status(5, download: .running(phase: "Downloading", fraction: 0.426), ready: [5]),
+        // The phone's own download, as compact as the Mac's progress line; the Mac preparing the
+        // copy first says so (it used to read "Downloading" twice: 0-100 %, then 0-100 % again).
+        XCTAssertEqual(status(5, download: .running(phase: JobPhase.downloading, fraction: 0.426), ready: [5]),
                        CardStatus("Downloading: 43%", .accent, progress: 0.426))
+        XCTAssertEqual(status(5, download: .running(phase: JobPhase.preparing, fraction: 0.9), ready: [5]),
+                       CardStatus("Preparing on the Mac: 90%", .accent, progress: 0.9))
+        XCTAssertEqual(status(5, download: .running(phase: "Subtitles…", fraction: 0), ready: [5]).text, "Subtitles…")
+        XCTAssertEqual(MacCardText.job(phase: JobPhase.preparing, fraction: 0.05), "Preparing on the Mac: 5%")
         XCTAssertEqual(status(5, download: .queued, ready: [5]), CardStatus("Waiting for download", .warn))
         // Caught up (caughtUpHomeCard).
         XCTAssertEqual(status(nil), CardStatus("Up-to-date", .muted))
@@ -170,7 +175,9 @@ final class LibraryCardsTests: XCTestCase {
         XCTAssertEqual(card("waiting", status: "waiting_preparation").text, "Waiting for subs")
         XCTAssertEqual(card("waiting", status: "waiting_text_subtitles").text, "Waiting for text subs")
         XCTAssertEqual(card("waiting", status: "waiting_verification").text, "Waiting for Japanese speech verification")
-        XCTAssertEqual(card("waiting", status: "couldnt_sync").text, "Not aligned — raw subtitles shown, timing may be off")
+        XCTAssertEqual(card("waiting", status: "couldnt_sync").text, "Not aligned: timing may be off")
+        // Every state may take two lines, as on the Mac (one line cut many of them short).
+        XCTAssertEqual(card("waiting", status: "waiting_verification").lines, 2)
         XCTAssertEqual(card("waiting", status: "queued_torrents_off").text, "Waiting for torrents to be turned on")
         XCTAssertEqual(card("waiting", status: "download_error"), CardStatus("Download error", .danger))
         XCTAssertEqual(card("waiting", status: "missing", next: 6).text, "Episode 6 is not ready")

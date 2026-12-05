@@ -444,9 +444,11 @@ def test_read_along_sentences_carry_word_offsets(service, tmp_path):
     output = service.resource(read_along["resourceId"], read_along["sha256"])
     sentences = json.loads(output.read_text(encoding="utf-8"))["chapters"][0]["sentences"]
     # おはよう starts the text (offset 0); 言っ is in the second sentence at offset 5 (おはようと).
+    # Spoken text between the reader's words is a word too (no entry, wordId 0): the highlight
+    # walks over it as the narrator says it.
     assert sentences[0]["w"] == [[1, 5, 0, 11, 0]]
-    assert sentences[1]["w"] == [[1, 3, 5, 12, 0]]
-    assert sentences[2]["w"] == [[0, 1, 8, 13, 0]]
+    assert sentences[1]["w"] == [[0, 1, 4, 0, 0], [1, 3, 5, 12, 0], [3, 4, 7, 0, 0]]
+    assert sentences[2]["w"] == [[0, 1, 8, 13, 0], [1, 5, 9, 0, 0]]
     assert sentences[3]["w"] == [[0, 2, 13, 14, 0]]
 
 

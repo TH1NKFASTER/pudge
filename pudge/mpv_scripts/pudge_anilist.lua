@@ -921,6 +921,26 @@ end)
 if mp.add_hook then
     mp.add_hook('on_unload', 50, function() save_playback(true) end)
 end
+-- A full-screen video has its own macOS Space. Closed as it was, macOS went to the Space used
+-- before it (Discord, say) and only then brought Pudge forward on its own desktop: the other
+-- app flashed in between. Full screen is left first, so the window goes back to the desktop it
+-- came from (Pudge's), and the file closes once the animation is over. Not when the window is
+-- being closed (it is going away anyway) or with mpv's own full screen (native-fs=no: no Space).
+local FULLSCREEN_EXIT_SECONDS = 0.8
+local function leave_fullscreen_first(hook)
+    local platform = mp.get_property_native('platform')
+    if platform ~= nil and platform ~= 'darwin' then return end
+    if not mp.get_property_bool('fullscreen', false) then return end
+    if mp.get_property_bool('native-fs', true) == false then return end
+    if mp.get_property_native('user-data/pudge/closing') then return end
+    if not (hook and hook.defer and hook.cont) then return end
+    hook:defer()
+    mp.set_property_bool('fullscreen', false)
+    mp.add_timeout(FULLSCREEN_EXIT_SECONDS, function() hook:cont() end)
+end
+if mp.add_hook then
+    mp.add_hook('on_unload', 40, leave_fullscreen_first)
+end
 -- OP/ED skip (pudge_skip_segments.lua): close the active-time interval at
 -- the jump.  Active seconds are wall-clock play time, so the skipped part is
 -- never counted as watched; percent/remaining checks stay as they are and the

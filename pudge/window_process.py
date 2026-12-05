@@ -1097,6 +1097,7 @@ class _ChildWindow:
 
         if native is not None:
             _on_main_thread(restore)
+        _note_deliberate_activation()
         self.window.show()
         if was_hidden:
             self.channel.notify("event", {"name": "shown"})
@@ -1105,6 +1106,7 @@ class _ChildWindow:
         native = getattr(self.window, "native", None)
         if self.hidden or native is None:
             return
+        _note_deliberate_activation()
 
         def bring() -> None:
             _activate_this_app()
@@ -1252,6 +1254,18 @@ class _ChildWindow:
         )
         BrowserView._shared_app_delegate = delegate
         NSApplication.sharedApplication().setDelegate_(delegate)
+        # Cmd+Tab to Pudge brings the video back when it was in front last; the minutes after
+        # a video closes are traced (where this window is: it showed up over a full-screen app).
+        try:
+            from .player_focus import describe_native_window, install as install_player_focus
+
+            install_player_focus(
+                root_pid=os.getppid(),
+                log=self.log,
+                describe_window=lambda: describe_native_window(getattr(self.window, "native", None)),
+            )
+        except Exception:  # noqa: BLE001 - cosmetics
+            pass
 
     # ------------------------------------------------------------------ run
     def run(self) -> int:
@@ -1300,6 +1314,16 @@ def _remote_exception(name: str, message: str) -> Exception:
     """An exception whose type name is the main process's (pywebview shows ``name`` to the page)."""
     safe = name if name.isidentifier() else "Exception"
     return type(safe, (Exception,), {})(message)
+
+
+def _note_deliberate_activation() -> None:
+    """Pudge brings its window forward itself: Cmd+Tab's hand-over to the video stays out."""
+    try:
+        from .player_focus import note_deliberate_activation
+
+        note_deliberate_activation()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _on_main_thread(function: Callable[[], None]) -> None:

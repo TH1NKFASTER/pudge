@@ -104,7 +104,8 @@ class PinnedDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate, @unc
                     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
         guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
               let trust = challenge.protectionSpace.serverTrust,
-              let certificate = SecTrustGetCertificateAtIndex(trust, 0) else {
+              let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
+              let certificate = chain.first else {
             completionHandler(.cancelAuthenticationChallenge, nil); return
         }
         let data = SecCertificateCopyData(certificate) as Data
@@ -285,7 +286,8 @@ final class MacConnection: @unchecked Sendable {
 /// every Pudge service found is tried; only the paired Mac passes the pinned certificate check.
 /// Older Macs still advertise their server ID as the name (`named`: that one is ours).
 @MainActor
-final class MacDiscovery: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
+// NetService calls its delegate on the run loop it was scheduled on: the main one here.
+final class MacDiscovery: NSObject, @preconcurrency NetServiceBrowserDelegate, @preconcurrency NetServiceDelegate {
     private var browser = NetServiceBrowser()
     /// Every Pudge Mac seen on the network (by its advertised name): switching Macs needs no new search.
     private var services: [String: NetService] = [:]

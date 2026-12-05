@@ -385,7 +385,7 @@ class JitenClient:
                 self.sent += 1
                 response = self._send(method, url, **kwargs)
             except httpx.TransportError as exc:
-                if isinstance(exc, _SERVER_TROUBLE) and not failed:
+                if isinstance(exc, _SERVER_TROUBLE) and not isinstance(exc, httpx.PoolTimeout) and not failed:
                     failed = True
                     self._note_failure(f"{type(exc).__name__}: {exc}")
                 if last:

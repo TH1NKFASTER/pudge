@@ -199,16 +199,33 @@ class ReadingPackages:
                     (item,),
                 ).fetchall()
                 parts = [f"{r['chapter_index']}:{r['text_hash']}:{r['title']}" for r in rows]
+                namespace = self.media._study_namespace()
                 try:
-                    # Words appear once chapters are parsed (Jiten parse cache), as for read-along.
-                    parsed = conn.execute(
-                        "SELECT COUNT(*) FROM ln_parse_cache WHERE text_hash IN "
-                        "(SELECT text_hash FROM ln_chapters WHERE book_id=?)",
-                        (item,),
-                    ).fetchone()[0]
+                    # Words appear once chapters are parsed (the provider's parse cache), as for
+                    # read-along.
+                    if namespace == "jiten":
+                        parsed = conn.execute(
+                            "SELECT COUNT(*) FROM ln_parse_cache WHERE text_hash IN "
+                            "(SELECT text_hash FROM ln_chapters WHERE book_id=?)",
+                            (item,),
+                        ).fetchone()[0]
+                    else:
+                        # jpdb's parse rows are keyed per account: counted under their own keys.
+                        novels = self.media.api.light_novels
+                        scope = novels._parse_scope()
+                        keys = [novels._parse_cache_key(str(r["text_hash"]), scope) for r in rows]
+                        parsed = 0
+                        for start in range(0, len(keys), 500):
+                            chunk = keys[start : start + 500]
+                            parsed += conn.execute(
+                                f"SELECT COUNT(*) FROM ln_parse_cache WHERE text_hash IN ({','.join('?' * len(chunk))})",
+                                chunk,
+                            ).fetchone()[0]
                 except Exception:  # noqa: BLE001 - no reader cache yet
                     parsed = 0
-                return {"revision": digest(*parts, f"parsed:{parsed}")}
+                # The provider whose word IDs the volume carries (Jiten keeps its old revision).
+                provider = [] if namespace == "jiten" else [f"ns:{namespace}"]
+                return {"revision": digest(*parts, f"parsed:{parsed}", *provider)}
             row = conn.execute("SELECT path FROM manga_books WHERE id=?", (item,)).fetchone()
             # A CBZ whose __MACOSX/ junk pages stopped counting has other page numbers.
             junk = conn.execute(
@@ -237,7 +254,9 @@ class ReadingPackages:
             except (OSError, ValueError):
                 pass
         ocr = self.ocr_status(item)
-        ocr_revision = digest("ocr", *ocr["fingerprint"], of="manga") if ocr["complete"] else ""
+        namespace = self.media._study_namespace()
+        provider = [] if namespace == "jiten" else [f"ns:{namespace}"]
+        ocr_revision = digest("ocr", *ocr["fingerprint"], *provider, of="manga") if ocr["complete"] else ""
         revision = (
             (ocr_revision or digest("ocr-missing")) if kind == "manga-ocr" else digest(pages, ocr_revision)
         )
@@ -297,7 +316,7 @@ class ReadingPackages:
         A volume deleted on the Mac is ``missing`` with ``deletedAt`` (seconds): the phone
         keeps it readable, marked, and removes it a week later unless it was opened since.
         """
-        from .iphone_media import MediaError
+        from .iphone_media import MediaError, MediaTemporaryError
 
         # A malformed request is refused for good (MediaError: HTTP 422); a dict for the list
         # or an id SQLite cannot hold used to fail as a temporary 503 the phone sent again.
@@ -321,6 +340,10 @@ class ReadingPackages:
                 raise MediaError("The volume id is out of range")
             try:
                 items.append({"kind": row["kind"], "id": item, **self.revisions(row["kind"], item)})
+            except MediaTemporaryError:
+                # The Mac still starting (OCR status not ready) is no deleted volume: marked
+                # "missing", the phone removed its manga on the same check.
+                raise
             except MediaError:
                 items.append(
                     {
@@ -381,12 +404,15 @@ class ReadingPackages:
     # ----------------------------------------------------------------- worker
     def _worker(self, kind: str, item: int, revision: str) -> None:
         key = f"{kind}:{item}"
-        writer = PackageWriter(self.folder)
+        writer: PackageWriter | None = None
 
         def progress(value: float) -> None:
             self.jobs.setdefault(key, {}).update(progress=max(0.0, min(0.99, value)))
 
         try:
+            # Inside the try: a writer that cannot start (disk full, no folder) left the job
+            # "preparing" until the Mac restarted.
+            writer = PackageWriter(self.folder)
             if kind == "ln":
                 description = self._light_novel(item, writer, progress)
             elif kind == "manga":
@@ -396,6 +422,8 @@ class ReadingPackages:
             # Packing parses chapters (the parse cache grows): the package is of the volume now.
             revisions = self.revisions(kind, item)
             revision = revisions["revision"]
+            if description.pop("_withoutWords", False):
+                revision = f"{revision}-nowords"
             description = {**{k: v for k, v in revisions.items() if k != "revision"}, **description}
             writer.add(
                 "package.json",
@@ -424,7 +452,8 @@ class ReadingPackages:
             self.jobs[key] = {"state": "ready", "progress": 1.0, "message": "", "revision": revision}
             self._prune()
         except Exception as exc:  # noqa: BLE001 - reported to the phone
-            writer.discard()
+            if writer is not None:
+                writer.discard()
             logger = getattr(getattr(self.media.service, "api", None), "logger", None)
             if logger is not None:
                 logger.warning("FAIL iphone.reading_package key=%s error=%s", key, exc)
@@ -561,13 +590,16 @@ class ReadingPackages:
             writer.add(name, data)
             names.append(name)
             progress((page + 1) / max(1, total) * (0.7 if complete else 0.95))
+        without_words = False
         if complete:
-            self._ocr_files(book_id, total, writer, progress)
+            without_words = self._ocr_files(book_id, total, writer, progress)
         try:
             writer.add("cover.jpg", media.cover("manga", book_id)[0])
         except Exception:  # noqa: BLE001 - no cover
             pass
         description: dict[str, Any] = {"title": item["title"], "item": item, "pages": names, "ocr": complete}
+        if without_words:
+            description["_withoutWords"] = True
         try:
             # The pages are renamed page-<n> here, so their spread names ("012-013") go along.
             spreads = media.api.manga.spread_pages(book_id)
@@ -587,11 +619,13 @@ class ReadingPackages:
         item = self.media.manga_book(book_id)
         if not self.ocr_status(book_id)["complete"]:
             raise MediaTemporaryError("The Mac has not finished the OCR of this volume yet")
-        self._ocr_files(book_id, int(item["pages"] or 0), writer, progress)
-        return {"title": item["title"], "ocr": True}
+        without_words = self._ocr_files(book_id, int(item["pages"] or 0), writer, progress)
+        return {"title": item["title"], "ocr": True, **({"_withoutWords": True} if without_words else {})}
 
-    def _ocr_files(self, book_id: int, total: int, writer: PackageWriter, progress: Any) -> None:
-        """text-<n>.json for every page and parsed.json (each text box split into words once)."""
+    def _ocr_files(self, book_id: int, total: int, writer: PackageWriter, progress: Any) -> bool:
+        """text-<n>.json for every page and parsed.json (each text box split into words once).
+        True when the text could not be split into words (the provider failed): the package
+        then carries another revision, so a later update check packs it again with words."""
         media = self.media
         texts: list[str] = []
         seen: set[str] = set()
@@ -603,6 +637,7 @@ class ReadingPackages:
                     seen.add(region["text"])
                     texts.append(region["text"])
             progress(0.7 + (page + 1) / max(1, total) * 0.2)
-        views = media.parse_lines(texts) or []
-        parsed = [{"text": text, "paragraphs": [view]} for text, view in zip(texts, views)]
+        views = media.parse_lines(texts)
+        parsed = [{"text": text, "paragraphs": [view]} for text, view in zip(texts, views or [])]
         writer.add("parsed.json", _json({"items": parsed}))
+        return bool(texts) and views is None

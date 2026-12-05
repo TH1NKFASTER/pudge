@@ -79,6 +79,11 @@ DERIVED_CACHE_POLICIES: dict[str, FolderPolicy] = {
             "stt-timeline-late-cut",
             "speech-constant",
             "source-repairs",
+            # Final-step corrections: a new file each time an episode is prepared again
+            # (keyed on the rewritten input's mtime), so they piled up forever.
+            "onset-lead",
+            "clock-blocks",
+            "speech-japanese-lines",
         )
     },
     # Japanese speech transcripts, one folder per video and model (about 1 MB, plus

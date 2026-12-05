@@ -6,7 +6,37 @@
   let activeWindow = null, selecting = false, pollTimer = null, pollGeneration = 0, renderRequestId = 0;
   let lastLineId = 0, lastCurrentKey = '', transcriptRows = [];
   const regionPresets={lower62:[0,0.38,1,0.62],lower50:[0,0.5,1,0.5],lower40:[0,0.6,1,0.4],full:[0,0,1,1]};
+  // Parsed lines by their text (the same line committed after being current is not parsed or
+  // drawn again); the oldest go once there are many.
   const parsed = new Map();
+  const PARSED_LIMIT = 300;
+  // Asked often: text that keeps growing (Umineko adds sentence after sentence) shows soon after
+  // it appears. The state call is cheap.
+  const POLL_MS = 300;
+  // OCR read the same line slightly differently (a stray mark or two): not a new line.
+  const compactText=value=>String(value||'').replace(/[\s、。，．,.!！?？…‥「」『』（）()〜~ー－-]/g,'');
+  function sameLine(a,b){
+    const x=compactText(a),y=compactText(b);
+    if(x===y)return true;
+    if(Math.abs(x.length-y.length)>2||x.startsWith(y)||y.startsWith(x))return false;
+    let differ=0;
+    for(let i=0;i<Math.min(x.length,y.length);i+=1)if(x[i]!==y[i]&&++differ>2)return false;
+    return true;
+  }
+  let transcriptSignature = '', pendingCurrent = '', pendingSeen = 0;
+  // A dialogue box wraps a sentence over several rows, and OCR returns each row as a line: a
+  // word broken over two rows was split as two halves and never recognised. Rows are joined
+  // (a space only between two Latin letters or digits).
+  function joinRows(text){
+    const rows=String(text||'').split(/\r?\n/).map(row=>row.trim()).filter(Boolean);
+    let out='';
+    for(const row of rows){
+      const latin=/[A-Za-z0-9]$/.test(out)&&/^[A-Za-z0-9]/.test(row);
+      out+=(out&&latin?' ':'')+row;
+    }
+    return out;
+  }
+  window.PudgeVisualNovelText={joinRows};
 
   function shell() {
     const root = $('visualNovelsContent');
@@ -15,7 +45,7 @@
     // language switch relabels them in place (applyStaticLanguage, and relabel() on load).
     const label = key => `<span data-i18n="${key}">${esc(PudgeI18n.t(key))}</span>`;
     const option = (value, key) => `<option value="${value}" data-i18n="${key}">${esc(PudgeI18n.t(key))}</option>`;
-    if (!root.firstChild) root.innerHTML = `<div class="vn-shell"><div class="vn-head"><label>${label('vn.gameTitle')}<input id="vnGameTitle" type="text" placeholder="${esc(PudgeI18n.t('vn.visualNovel'))}" data-i18n-placeholder="vn.visualNovel"></label><label>${label('vn.dialogueArea')}<select id="vnRegion">${option('lower62','vn.lower62')}${option('lower50','vn.lower50')}${option('lower40','vn.lower40')}${option('full','vn.fullWindow')}</select></label><button id="vnStart" class="primary" data-i18n="vn.chooseGameWindow">${esc(PudgeI18n.t('vn.chooseGameWindow'))}</button><button id="vnStop" hidden data-i18n="vn.stop">${esc(PudgeI18n.t('vn.stop'))}</button></div><div id="vnStatus" class="vn-status"></div><div id="vnGrid" class="vn-grid" hidden><section class="vn-live"><h3 data-i18n="vn.currentLine">${esc(PudgeI18n.t('vn.currentLine'))}</h3><div id="vnSpeaker" class="vn-speaker"></div><div id="vnCurrent" class="vn-current" data-pudge-study-hover data-pudge-translate-root></div></section><section class="vn-transcript"><h3 data-i18n="vn.transcript">${esc(PudgeI18n.t('vn.transcript'))}</h3><div id="vnTranscript" class="vn-transcript-list"></div></section></div></div>`;
+    if (!root.firstChild) root.innerHTML = `<div class="vn-shell"><div class="vn-head"><label>${label('vn.gameTitle')}<input id="vnGameTitle" type="text" placeholder="${esc(PudgeI18n.t('vn.visualNovel'))}" data-i18n-placeholder="vn.visualNovel"></label><label>${label('vn.dialogueArea')}<select id="vnRegion">${option('lower62','vn.lower62')}${option('lower50','vn.lower50')}${option('lower40','vn.lower40')}${option('full','vn.fullWindow')}</select></label><button id="vnStart" class="primary" data-i18n="vn.chooseGameWindow">${esc(PudgeI18n.t('vn.chooseGameWindow'))}</button><button id="vnStop" hidden data-i18n="vn.stop">${esc(PudgeI18n.t('vn.stop'))}</button></div><div id="vnStatus" class="vn-status"></div><div id="vnGrid" class="vn-grid" hidden><section class="vn-live"><h3 data-i18n="vn.currentLine">${esc(PudgeI18n.t('vn.currentLine'))}</h3><div class="pudge-text-actions"><button id="vnTranslateAll" type="button" data-pudge-translate-all="#vnCurrent" data-i18n="reading.translate">${esc(PudgeI18n.t('reading.translate'))}</button><button id="vnGrammarAll" type="button" data-pudge-grammar-all="#vnCurrent" data-i18n="reading.explainGrammar">${esc(PudgeI18n.t('reading.explainGrammar'))}</button></div><div id="vnSpeaker" class="vn-speaker"></div><div id="vnCurrent" class="vn-current" data-pudge-study-hover data-pudge-translate-root></div></section><section class="vn-transcript"><h3 data-i18n="vn.transcript">${esc(PudgeI18n.t('vn.transcript'))}</h3><div id="vnTranscript" class="vn-transcript-list"></div></section></div></div>`;
     else relabel(root);
     return root;
   }
@@ -28,8 +58,8 @@
   function studyContextOptions(text,lineId){
     const index=transcriptRows.findIndex(row=>Number(row.id)===Number(lineId));
     if(index<0)return {backend:'jiten'};
-    const previous=String(transcriptRows[index-1]?.text||''),next=String(transcriptRows[index+1]?.text||'');
-    const contextText=[previous,String(text||''),next].filter(Boolean).join('\n');
+    const previous=joinRows(transcriptRows[index-1]?.text),next=joinRows(transcriptRows[index+1]?.text);
+    const contextText=[previous,joinRows(text),next].filter(Boolean).join('\n');
     return {backend:'jiten',contextText,contextOffset:previous?previous.length+1:0};
   }
 
@@ -37,21 +67,44 @@
     const root=$('vnCurrent'); if(!root)return;
     const requestId=++renderRequestId;
     if(sessionGeneration!==pollGeneration)return;
-    if(!text){root.textContent='';return;}
+    text=joinRows(text);
+    if(!text){root.textContent='';delete root.dataset.vnShown;return;}
+    // The same text already drawn with its words: left as it is (redrawing it every poll closed
+    // the word card under the pointer and made the line flicker).
+    if(root.dataset.vnShown===text&&parsed.has(text))return;
     // A word card made from this line gets the game frame it was read from as its picture.
     const options={...studyContextOptions(text,lineId),mediaContext:{kind:'vn',frame_id:Number(frameId||0)}};
-    if(parsed.has(lineId)){
-      if(requestId===renderRequestId&&sessionGeneration===pollGeneration)root.innerHTML=window.PudgeReadingTools?.study?.renderParsedText(parsed.get(lineId),options)||esc(text);
+    if(parsed.has(text)){
+      if(requestId===renderRequestId&&sessionGeneration===pollGeneration){
+        root.innerHTML=window.PudgeReadingTools?.study?.renderParsedText(parsed.get(text),options)||esc(text);
+        root.dataset.vnShown=text;
+      }
       return;
     }
-    root.textContent=text;
+    const before=root.dataset.vnShown||'';
+    if(before&&text.startsWith(before)&&root.querySelector('[data-pudge-study-token]')){
+      // The line grew (the game typed more): the words already drawn stay, the new part shows
+      // at once, and the whole line gets its words when the parse returns.
+      root.querySelector('.vn-pending-tail')?.remove();
+      const tail=document.createElement('span');
+      tail.className='vn-pending-tail';
+      tail.textContent=text.slice(before.length);
+      root.lastElementChild?root.lastElementChild.appendChild(tail):root.appendChild(tail);
+    }else{
+      root.textContent=text;
+      delete root.dataset.vnShown;
+    }
     try{
       const payload=await pywebview.api.visual_novel_parse(text);
       if(sessionGeneration!==pollGeneration||requestId!==renderRequestId)return;
-      parsed.set(lineId,payload);
+      parsed.set(text,payload);
+      while(parsed.size>PARSED_LIMIT)parsed.delete(parsed.keys().next().value);
       const currentKey=`current:${lastCurrentKey}`;
       const stillCurrent=Number(lastLineId)===Number(lineId)||String(lineId)===currentKey;
-      if(stillCurrent)root.innerHTML=window.PudgeReadingTools?.study?.renderParsedText(payload,options)||esc(text);
+      if(stillCurrent){
+        root.innerHTML=window.PudgeReadingTools?.study?.renderParsedText(payload,options)||esc(text);
+        root.dataset.vnShown=text;
+      }
     }catch(error){console.debug?.('VN parse',error);}
   }
 
@@ -68,7 +121,7 @@
         const status=$('vnStatus');
         if(status){status.textContent=PudgeI18n.message(String(error?.message||error));status.classList.add('error');}
       });
-    },500);
+    },POLL_MS);
   }
 
   function renderStatus(state){
@@ -119,21 +172,44 @@
     if(state.running&&titleInput&&state.window_title&&document.activeElement!==titleInput)titleInput.value=String(state.window_title);
     renderStatus(state);
     if($('vnSpeaker'))$('vnSpeaker').textContent=String(state.speaker_text||'');
+    // Translate / Explain grammar of the whole line (grammar needs the LLM).
+    const hasText=Boolean($('vnCurrent')?.textContent?.trim());
+    if($('vnTranslateAll'))$('vnTranslateAll').disabled=!hasText;
+    if($('vnGrammarAll')){$('vnGrammarAll').hidden=!window.PudgeReadingTools?.llmAvailable?.();$('vnGrammarAll').disabled=!hasText;}
 
     const rows=state.transcript||[];
     transcriptRows=rows;
     // Current line / Transcript only once a capture runs (and while this session has text).
     $('vnGrid').hidden=!(state.running||rows.length||state.current_text);
-    $('vnTranscript').innerHTML=rows.slice().reverse().map(row=>`<button class="vn-line ${Number(row.id)===lastLineId?'active':''}" data-vn-line="${Number(row.id)}">${esc(row.text)}</button>`).join('');
-
     const newest=rows.at(-1);
-    if(newest&&Number(newest.id)!==lastLineId){
+    // The line the pointer is on (or its word card) is never replaced under it: the update waits.
+    const reading=Boolean($('vnCurrent')?.matches?.(':hover')||document.querySelector('.pudge-study-card.open'));
+    const activeId=newest&&Number(newest.id)!==lastLineId&&!reading?Number(newest.id):lastLineId;
+    // The transcript is redrawn only when it changed (every half second it was rebuilt).
+    const signature=`${activeId}|${rows.map(row=>`${Number(row.id)}:${String(row.text)}`).join('|')}`;
+    if(signature!==transcriptSignature){
+      transcriptSignature=signature;
+      $('vnTranscript').innerHTML=rows.slice().reverse().map(row=>`<button class="vn-line ${Number(row.id)===activeId?'active':''}" data-vn-line="${Number(row.id)}">${esc(row.text)}</button>`).join('');
+    }
+
+    if(reading){
+      // Nothing changes while the person reads this line.
+    } else if(newest&&Number(newest.id)!==lastLineId){
       lastLineId=Number(newest.id);
-      lastCurrentKey='';
+      lastCurrentKey='';pendingCurrent='';
       void renderCurrent(newest.text,lastLineId,generation,newest.frame_id);
     } else if(state.current_text) {
       const key=`${Number(state.generation||0)}:${Number(state.current_text_id||0)}:${String(state.current_text)}`;
-      if(key!==lastCurrentKey){
+      // A line still being typed (or read slightly differently by each OCR pass) is shown once it
+      // has held for two polls, not redrawn at every step.
+      const text=joinRows(state.current_text);
+      if(text!==pendingCurrent){pendingCurrent=text;pendingSeen=1;}
+      else pendingSeen+=1;
+      const shown=$('vnCurrent')?.dataset?.vnShown||'';
+      // New or grown text shows at once; a re-read of the same line that differs by a mark or
+      // two (OCR noise) waits until it holds.
+      const settled=!shown||!sameLine(text,shown)||pendingSeen>=2;
+      if(key!==lastCurrentKey&&text!==shown&&!(shown&&compactText(text)===compactText(shown))&&settled){
         lastCurrentKey=key;
         void renderCurrent(state.current_text,`current:${key}`,generation,state.current_frame_id);
       }

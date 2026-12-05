@@ -55,7 +55,7 @@ def test_finishing_an_earlier_volume_never_rolls_anilist_back(monkeypatch, tmp_p
             return False
 
         def execute(self, *_args):
-            return None
+            return SimpleNamespace(fetchone=lambda: (None,))
 
     monkeypatch.setattr(service, "_connection", lambda: Connection(), raising=False)
     service.finish_volume(1)

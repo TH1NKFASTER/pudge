@@ -6,6 +6,7 @@ button{font:inherit;color:inherit;background:#132237;border:1px solid #334862;bo
 .screen-text-status{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:12px}
 .screen-text-status.paused{color:#f4bd63}
 #screenTextRefresh{width:26px;height:24px;padding:0;line-height:1}
+#screenTextTranslateAll,#screenTextGrammarAll{height:24px;padding:0 8px;font-size:12px;white-space:nowrap}
 .screen-text-body{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:8px 10px;border:1px solid #2a3c55;border-radius:8px;background:#0f1b2a;font-family:var(--ln-font-family,"Hiragino Mincho ProN","Yu Mincho",serif);font-size:17px;line-height:1.75;user-select:text;-webkit-user-select:text}
 .screen-text-body p{margin:0 0 6px}
 .screen-text-problem{padding:8px;border-radius:8px;background:#3b2630;color:#ffd5d5}

@@ -10,6 +10,7 @@ from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 
 from .database_storage import pack_json, unpack_json
+from .jiten_ruby import ruby_reading
 
 FIELDS = {
     "wordId",
@@ -41,7 +42,7 @@ FIELDS = {
 
 def kana(value):
     text = unicodedata.normalize("NFKC", str(value or ""))
-    text = re.sub(r"([\u3400-\u9fff々〆ヵヶ]+)\[([^\]]+)\]", lambda m: m[2], text)
+    text = ruby_reading(text)
     return "".join(chr(ord(c) - 0x60) if "ァ" <= c <= "ヶ" else c for c in text if not c.isspace())
 
 

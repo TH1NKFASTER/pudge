@@ -1064,6 +1064,16 @@ _WAITING_UNLESS_SETTLED_SQL = (
 _SELECTED_HISTORY_STATUSES_SQL = "('selected','upgraded','manual','legacy')"
 
 
+class LibraryDiskAbsent(RuntimeError):
+    """The library database is on a disk that is not connected (``/Volumes/<name>`` not
+    mounted). Nothing is created: an empty library on the system disk took the disk's name,
+    and the real disk then mounted as "/Volumes/<name> 1" while Pudge used the empty one."""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(f"The disk of {path} is not connected")
+        self.path = Path(path)
+
+
 class Database:
     def __init__(
         self,
@@ -1089,6 +1099,10 @@ class Database:
         for helper processes, which must not keep the file open between calls.
         """
         self.path = path.expanduser()
+        from .config import _on_absent_volume
+
+        if _on_absent_volume(self.path):
+            raise LibraryDiskAbsent(self.path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._connection_scope_local = threading.local()
         self._connection_condition = threading.Condition()
@@ -3516,6 +3530,12 @@ class Database:
                 missing_ready_external = False
                 subtitle_raw = str(row["subtitle_path"] or "").strip()
                 if state == "ready" and subtitle_raw and row["embedded_subtitle_id"] is None:
+                    from .config import _on_absent_volume
+
+                    if _on_absent_volume(Path(subtitle_raw)) or _on_absent_volume(Path(video_path)):
+                        # A disk that is away (unplugged): its subtitle is not missing, and the
+                        # user's own choice there was cleared for good.
+                        continue
                     try:
                         subtitle_file = Path(subtitle_raw)
                         missing_ready_external = not (

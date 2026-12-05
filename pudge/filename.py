@@ -6,7 +6,7 @@ import re
 import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Iterator, TypeVar
+from typing import Any, Callable, Iterable, Iterator, TypeVar
 
 from rapidfuzz import fuzz
 
@@ -20,7 +20,10 @@ COMMON_PAREN_RE = re.compile(
     re.IGNORECASE,
 )
 SEASON_EP_RE = re.compile(r"(?i)(?:^|[\s._-])S(?P<season>\d{1,2})E(?P<episode>\d{1,4})(?:v\d+)?(?:$|[\s._-])")
-BRACKET_EP_RE = re.compile(r"(?i)(?<!\d)\[(?:E|EP)?\s*0*(?P<episode>\d{1,3})(?:v\d+)?\](?!\d)")
+# "[06]", "[EP06]", "[12FIN]" / "[12END]" (a series' last episode).
+BRACKET_EP_RE = re.compile(
+    r"(?i)(?<!\d)\[(?:E|EP)?\s*0*(?P<episode>\d{1,3})(?:v\d+)?(?:\s*(?:FIN|END))?\](?!\d)"
+)
 EPISODE_LABEL_RE = re.compile(
     r"(?i)(?:^|[\s._-])(?:EP?|Episode)\s*0*(?P<episode>\d{1,4})(?:v\d+)?(?:$|[\s._-])"
 )
@@ -35,6 +38,13 @@ TAGGED_DASH_EP_RE = re.compile(
     r"(?=(?:jpn?|jap|ja|japanese|eng?|english|chs|cht|zh|sc|tc|v\d+)(?:$|[\s._-]))"
 )
 TRAILING_EP_RE = re.compile(r"(?i)(?:^|\s)0*(?P<episode>\d{1,3})(?:v\d+)?$")
+# Japanese TV captures and streaming copies: "Title 05話", "Title 第05話", "Title #10".
+JP_EPISODE_RE = re.compile(r"(?:^|[\s._-])(?:第\s*)?0*(?P<episode>\d{1,3})\s*話")
+# Chinese groups' "第5话" / "第5集" (with 第 only: "全集" is a complete set).
+CN_EPISODE_RE = re.compile(r"(?:^|[\s._-])第\s*0*(?P<episode>\d{1,3})\s*[话集]")
+HASH_EP_RE = re.compile(
+    r"(?:^|\s)[#＃]\s*0*(?P<episode>\d{1,3})(?=$|[\s._\-])(?!\s*[-–~]\s*[#＃]?\s*\d{1,3}(?!\d))"
+)
 ARCHIVE_BDSUP_EP_RE = re.compile(r"(?i)(?:^|\s)0*(?P<episode>\d{1,3})(?:v\d+)?\s+(?:BD\s*SUP|BDSUP)$")
 SEASON_LABEL_RE = re.compile(r"(?i)(?:season|saison)\s*(?P<season>\d{1,2})")
 # "2nd Season 05": the ordinal names the season; the number after "Season" is the episode.
@@ -79,6 +89,21 @@ _SUBTITLE_LANGUAGE_SUFFIXES = {
     ".chs",
     ".cht",
     ".zho",
+    # Bilingual fansub tags (Nekomoe kissaten and others): "Title 08 [WebRip].JPSC.ass".
+    ".jpsc",
+    ".jptc",
+    ".sc",
+    ".tc",
+    ".sc&ja",
+    ".tc&ja",
+    ".ja&sc",
+    ".ja&tc",
+    ".sc&jp",
+    ".tc&jp",
+    ".chs&jpn",
+    ".cht&jpn",
+    ".jpn&chs",
+    ".jpn&cht",
 }
 
 
@@ -251,6 +276,34 @@ def _normalize_title(value: str) -> str:
     return " ".join(tokens)
 
 
+# "Black Clover 2nd Season", "Re:Zero Season 2", "Dr. Stone S2": a numbered later season at
+# the end of a title.
+_LATER_SEASON_SUFFIX_RE = re.compile(
+    r"(?i)[\s:\-\u2013\u2014]*(?:\b(?P<ordinal>\d{1,2})(?:st|nd|rd|th)\s+season"
+    r"|\bseason\s*(?P<number>\d{1,2})|\bs(?P<short>\d{1,2}))\s*$"
+)
+
+
+def later_season_base(title: str) -> str:
+    """The work a numbered later season continues, normalized ("Black Clover 2nd Season" ->
+    "black clover"); "" for a title that names no season after the first."""
+    text = str(title or "")
+    match = _LATER_SEASON_SUFFIX_RE.search(text)
+    if match is None:
+        return ""
+    number = next(value for value in match.group("ordinal", "number", "short") if value)
+    if int(number) < 2:
+        return ""
+    return normalize_title(text[: match.start()])
+
+
+def continues_as_numbered_season(titles: Iterable[str], prequel_titles: Iterable[str]) -> bool:
+    """Whether one of ``titles`` is a numbered later season of the work named by one of
+    ``prequel_titles`` ("Black Clover 2nd Season" of "Black Clover")."""
+    bases = {base for base in (later_season_base(title) for title in titles) if base}
+    return bool(bases) and any(normalize_title(str(name or "")) in bases for name in prequel_titles if name)
+
+
 def title_similarity(left: str, right: str) -> float:
     a, b = normalize_title(left), normalize_title(right)
     if not a or not b:
@@ -258,7 +311,24 @@ def title_similarity(left: str, right: str) -> float:
     return float(max(fuzz.WRatio(a, b), fuzz.token_set_ratio(a, b)))
 
 
+# Codec and audio-channel tokens ("H.264", "x265", "DDP5.1", "AAC2.0", "Opus 2.0"): never an
+# episode, a season or a year. Read as numbers they made "Show S01 ... H.264" episode 264 (so a
+# season pack without "Batch" was no pack) and a film "(2018) ... H.264" episode 264.
+# Bit depth ("10-Bit", also after a dot: "BluRay.10-Bit" made season packs episode 10), frame
+# size ("480 x 360", "704x400") and frame rate ("23.98fps") are no numbers of the show either.
+TECH_TOKEN_RE = re.compile(
+    r"(?i)(?<![a-z0-9])(?:[hx][ ._-]?26[45]"
+    r"|(?:DDP|DD\+|DD|E-?AC-?3|AC-?3|AAC|FLAC|Opus|DTS(?:-HD(?:[ ._-]?MA)?)?|TrueHD|L?PCM|Atmos)"
+    r"[ ._-]?[1-7][ ._][01]"
+    r"|(?:8|10|12)[ ._-]?bits?"
+    r"|\d{3,4}[ ]?[x×][ ]?\d{3,4}p?"
+    r"|\d{2,3}(?:\.\d{1,4})?[ ]?fps"
+    r"|26[45](?=[ ._-]*(?:HEVC|AVC)\b))(?![0-9])"
+)
+
+
 def _clean_display_name(name: str) -> str:
+    name = TECH_TOKEN_RE.sub(" ", name)
     name = BRACKET_RE.sub(" ", name)
     name = COMMON_PAREN_RE.sub(" ", name)
     name = name.replace("_", " ").replace(".", " ")
@@ -283,7 +353,15 @@ def parse_anime_filename(path_or_name: str | Path) -> VideoIdentity:
         episode = int(match.group("episode"))
         episode_match = match
     else:
-        patterns = [EPISODE_LABEL_RE, DASH_EP_RE, TAGGED_DASH_EP_RE, TRAILING_EP_RE]
+        patterns = [
+            EPISODE_LABEL_RE,
+            DASH_EP_RE,
+            TAGGED_DASH_EP_RE,
+            JP_EPISODE_RE,
+            CN_EPISODE_RE,
+            HASH_EP_RE,
+            TRAILING_EP_RE,
+        ]
         # Jimaku commonly stores bitmap subtitle packs as archives named like
         # ``Rakudai Kishi no Cavalry 02 BDSUP.7z``.  The bare number is an
         # episode only in this narrow archive convention; treating arbitrary
@@ -296,8 +374,15 @@ def parse_anime_filename(path_or_name: str | Path) -> VideoIdentity:
                 episode = int(match.group("episode"))
                 episode_match = match
                 break
-        if episode is None and bracket_episode_match is not None:
+        trailing = episode_match is not None and episode_match.re is TRAILING_EP_RE
+        if trailing and bracket_episode_match is not None:
+            # "[720]" next to "Show 05" is the resolution.
+            trailing = int(bracket_episode_match.group("episode")) not in {360, 480, 540, 576, 720}
+        if bracket_episode_match is not None and (episode is None or trailing):
+            # "[Nekomoe kissaten] Zom 100 [03][Web].JPSC.ass": the bracketed number is the
+            # episode, the bare one at the end of what is left the title's own.
             episode = int(bracket_episode_match.group("episode"))
+            episode_match = None
 
     ordinal_match = ORDINAL_SEASON_RE.search(cleaned)
     if season is None and ordinal_match:

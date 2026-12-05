@@ -291,7 +291,9 @@ def test_card_lines_end_in_an_ellipsis_and_rows_stay_even():
     assert ".lineLimit(2).truncationMode(.tail)" in grid  # the title, -webkit-line-clamp:2
     assert ".lineLimit(1).truncationMode(.tail)" in grid  # the middle line, nowrap + ellipsis
     assert ".lineLimit(status.lines).truncationMode(.tail)" in grid
-    assert ".frame(width: width, height: 78)" in grid  # one meta height: equal cards in a row
+    assert (
+        ".frame(width: width, height: 88)" in grid
+    )  # one meta height (two state lines): equal cards in a row
     assert "minimumScaleFactor" not in grid  # the Mac's CSS does not shrink text
     assert "subtitle ?? status.detail" in grid
     core = source(CORE)

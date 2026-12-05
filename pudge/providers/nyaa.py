@@ -22,10 +22,10 @@ from urllib.parse import parse_qs, quote_plus, urlparse
 
 import httpx
 
-from ..filename import fold_search_title, normalize_title, title_similarity, with_title_memo
+from ..filename import TECH_TOKEN_RE, fold_search_title, normalize_title, title_similarity, with_title_memo
 from ..fsutil import atomic_write_json
 from ..release_parser import double_episode_span, parse_release_name
-from ..episode_numbering import EpisodeNumbering, is_split_stage, match_release_episode
+from ..episode_numbering import EpisodeNumbering, is_split_stage, match_release_episode, season_scoped_aliases
 from .seadex import SeaDexRecommendation, SeaDexTorrent, bonus_for
 from ..branding import APP_SLUG
 from ..manager_models import LibraryAnime, NyaaRelease
@@ -108,27 +108,49 @@ MANUAL_QUERY_CACHE_SECONDS = 300.0
 _MANUAL_QUERY_CACHE: dict[tuple[str, ...], tuple[float, list[NyaaRelease]]] = {}
 _MANUAL_QUERY_CACHE_LOCK = threading.Lock()
 EPISODE_PATTERNS = (
-    re.compile(r"(?i)\bS\d{1,2}E(?P<ep>\d{1,4})\b"),
-    re.compile(r"(?i)\bE(?:P(?:ISODE)?)?[ ._-]?(?P<ep>\d{1,4})\b"),
-    re.compile(r"(?:^|[\s._-])-(?:[\s._-])*(?P<ep>\d{1,4})(?:v\d+)?(?:[\s._-]|$)"),
+    # "S01E08v2": a re-release of episode 8 (the version is no part of the number). Letters or
+    # digits around the marker, not word boundaries: "Show_S01E05_[...]", "Show_Ep07v3_(...)".
+    re.compile(r"(?i)(?<![a-z0-9])S\d{1,2}E(?P<ep>\d{1,4})(?:v\d+)?(?![a-z0-9])"),
+    re.compile(r"(?i)(?<![a-z0-9])E(?:P(?:ISODE)?)?[ ._-]?(?P<ep>\d{1,4})(?:v\d+)?(?![a-z0-9])"),
+    # "第3話", "第3话" (Chinese groups), "第3集".
+    re.compile(r"第\s*0*(?P<ep>\d{1,4})\s*(?:v\d+\s*)?[話话集回]"),
+    # "Toward_The_Terra_-_03(Xvid_SubITA)": a bracket may follow right away.
+    re.compile(r"(?:^|[\s._-])-(?:[\s._-])*(?P<ep>\d{1,4})(?:v\d+)?(?:[\s._\[(-]|$)"),
     re.compile(r"(?:^|[\s._-])(?P<ep>\d{2,4})(?:v\d+)?(?:[\s._-]|$)"),
 )
+# The patterns before the dashed one name their episode explicitly.
+_EXPLICIT_EPISODE_PATTERNS = 4
 BATCH_RE = re.compile(r"(?i)\b(batch|complete|全集|全話|season\s*pack)\b")
-VOLUME_MARKER_RE = re.compile(r"(?i)\bvol(?:ume)?[ ._-]*0*\d{1,3}\b")
+# "Vol.02", "_Vol.04_", "Volume 5-6" (volumes, no episodes).
+VOLUME_MARKER_RE = re.compile(
+    r"(?i)(?<![a-z0-9])vol(?:ume)?[ ._-]*0*\d{1,3}(?:\s*[-~&+]\s*0*\d{1,3})?(?![0-9])"
+)
+# "-", "~", and the en/em dashes and wave dashes some groups write ("S01E67–S01E69").
 EPISODE_RANGE_PATTERNS = (
-    re.compile(r"(?i)\bS\d{1,2}E(?P<start>\d{1,3})\s*[-~]\s*(?:S\d{1,2}E)?(?P<end>\d{1,3})\b"),
+    re.compile(r"(?i)\bS\d{1,2}E(?P<start>\d{1,4})\s*[-~–—〜～]\s*(?:S\d{1,2}E)?(?P<end>\d{1,4})\b"),
     re.compile(
-        r"(?i)\bE(?:P(?:ISODES?)?)?[ ._-]*0*(?P<start>\d{1,3})\s*[-~]\s*"
-        r"(?:E(?:P(?:ISODES?)?)?[ ._-]*)?0*(?P<end>\d{1,3})\b"
+        r"(?i)\bE(?:P(?:ISODES?)?)?[ ._-]*0*(?P<start>\d{1,4})\s*[-~–—〜～]\s*"
+        r"(?:E(?:P(?:ISODES?)?)?[ ._-]*)?0*(?P<end>\d{1,4})\b"
     ),
+    # "Episodes 32 & 33", "Episode 13 to 24", "Naruto Shippuuden - 48 al 50".
     re.compile(
-        r"(?i)(?:^|[\s\[(._-])0*(?P<start>\d{1,3})\s*[-~]\s*0*(?P<end>\d{1,3})"
+        r"(?i)(?:\bEp(?:isodes?)?\.?|(?<=\s)-)\s*0*(?P<start>\d{1,4})\s*(?:&|\bto\b|\bal\b)\s*"
+        r"0*(?P<end>\d{1,4})(?![0-9])"
+    ),
+    # "第01-28話", "第01～19話".
+    re.compile(r"第\s*0*(?P<start>\d{1,4})\s*[-~–—〜～]\s*0*(?P<end>\d{1,4})\s*[話话集回]"),
+    re.compile(
+        r"(?i)(?:^|[\s\[(._-])0*(?P<start>\d{1,4})\s*[-~–—〜～]\s*0*(?P<end>\d{1,4})"
         r"(?=$|[\s\])._-])"
     ),
 )
+# A range marked as episodes (S01E/E/Episodes) may run past 500 ("Doraemon (2005) Episodes
+# 922-935"); a bare pair stays under it (resolutions, title numbers).
+_MARKED_RANGE_MAX = 1999
 RESOLUTION_RE = re.compile(r"(?i)\b(2160p|1440p|1080p|720p|480p)\b")
 SEASON_PATTERNS = (
-    re.compile(r"(?i)\bS(?:eason)?(?:[ ._]*|-(?!\s))0*(?P<season>\d{1,2})(?:\b|(?=E\d))"),
+    # Not the possessive "5D's 05" (season 5).
+    re.compile(r"(?i)(?<!['’])\bS(?:eason)?(?:[ ._]*|-(?!\s))0*(?P<season>\d{1,2})(?:\b|(?=E\d))"),
     re.compile(r"(?i)\b0*(?P<season>\d{1,2})(?:st|nd|rd|th)[ ._-]+Season\b"),
     re.compile(r"(?i)\bSeason(?:[ ._]*|-(?!\s))0*(?P<season>\d{1,2})\b"),
     re.compile(r"第\s*0*(?P<season>\d{1,2})\s*期"),
@@ -585,32 +607,135 @@ def _release_episode_match(title: str) -> tuple[int | None, bool]:
     kept as a low-confidence fallback because numbers can be part of an anime
     title (for example ``86``).
     """
+    title = _INVISIBLE_RE.sub("", title)
     clean = re.sub(r"\[[^\]]*\]", " ", title)
+    volume = VOLUME_MARKER_RE.search(clean) is not None
     clean = VOLUME_MARKER_RE.sub(" ", clean)
     # "(BD 1080p HEVC x265 10-bit FLAC)": the bit depth is not episode 10.
     clean = re.sub(r"(?i)(?<![\w.])(?:8|10|12)[ ._-]?bits?\b", " ", clean)
+    # "H.264", "DDP5.1": no episode 264 or 5 (nyaa audit 2026-11).
+    clean = TECH_TOKEN_RE.sub(" ", clean)
     for index, pattern in enumerate(EPISODE_PATTERNS):
         matches = list(pattern.finditer(clean))
+        if index >= _EXPLICIT_EPISODE_PATTERNS - 1:
+            # A bare or dashed year ("Show (1997)", "Season 1 2026") is no episode; no series
+            # has reached episode 1900.
+            matches = [match for match in matches if not _YEAR_RE.fullmatch(match.group("ep"))]
+        if index == len(EPISODE_PATTERNS) - 1:
+            if _has_pack_word(title) or volume or _MOVIE_TAG_RE.search(title):
+                # "Fairy Tail 100 Years Quest (Season 1) [Batch]", "Taimadou Gakuen 35 Shiken
+                # Shoutai - Vol.06", "The Phoenix 2772 (Movie)": a bare number is the name's.
+                return None, False
+            pack = _SEASON_PACK_MARKER_RE.search(clean)
+            matches = [match for match in matches if not _bare_number_is_the_name(clean, match, pack)]
         if not matches:
             continue
         try:
-            return int(matches[-1].group("ep")), index < 3
+            return int(matches[-1].group("ep")), index < _EXPLICIT_EPISODE_PATTERNS
         except (TypeError, ValueError):
             continue
     return None, False
 
 
+_DOTTED_EPISODE_AFTER_RE = re.compile(
+    r"(?i)(?:[\s._-]*$|[\s._-]*[\[(]|[._ -]+(?:v\d\b|end\b|fin\b|raw\b|\d{3,4}[pi]\b|\d{3,4}x\d{3,4}|"
+    r"(?:web|bd|bluray|blu-ray|bdrip|hdtv|tv|dvd|dvdrip|amzn|cr|nf|dsnp|hidi|x26[45]|h\.?26[45]|hevc|avc|"
+    r"aac|flac|opus|10bit|8bit|multi|dual|eng|jpn|ja|subs?|vostfr)\b))"
+)
+
+
+def _bare_number_is_the_name(clean: str, match: re.Match[str], pack: re.Match[str] | None) -> bool:
+    """A bare number that belongs to the name (10k nyaa names checked by hand, 2026-11-29)."""
+    before, after, number = clean[: match.start("ep")], clean[match.end("ep") :], match.group("ep")
+    return bool(
+        # "Season 01" is the season ("Da Capo II Second Season 05" stays episode 5).
+        (_SEASON_WORD_BEFORE_RE.search(before) and not _ORDINAL_SEASON_BEFORE_RE.search(before))
+        # "Nineteen 19 OVA", "Brave 10 (2012)", "Gundam 00 The Movie".
+        or _BARE_NUMBER_BEFORE_TYPE_RE.match(clean, match.end("ep"))
+        # "Detective Conan Movie 27 - ...", "Dragon Ball - Box 07", "Evangelion 3.33", "1.11".
+        or _NUMBERED_THING_BEFORE_RE.search(before)
+        # (Not after words with dots for spaces: "Kaiju.No.8.05.1080p" is episode 5; "2.43.Seiin"
+        # still is a name.)
+        or (
+            re.search(r"\d\.$", before)
+            and bool(
+                re.search(r"[\s_]", before.strip())
+                or not re.search(r"[^\W\d_]", before)
+                # "Evangelion.3.33.You.Can.Not.Redo": a dotted name goes on after the number;
+                # an episode is followed by the release's tags or nothing.
+                or not _DOTTED_EPISODE_AFTER_RE.match(after)
+            )
+        )
+        # "30-sai no Hoken Taiiku", "Slime Taoshite 300-nen".
+        or re.match(r"-(?!(?i:end|fin|final|raw|hd|sd|subs?|dub)\b)(?:[a-z]{2,}|[A-Z][a-z]{3,})", after)
+        # "100 Meters 2025", "86 Part 2": the first word of the name.
+        or (re.fullmatch(r"\s*|.*[|/]\s*", before) and re.match(r"[\s.]+[^\W\d_]", after))
+        # "Gundam 0083": the year of the setting, not episode 83.
+        or (len(number) == 4 and number.startswith("00"))
+        # "Mob Psycho 100 S1 (BD)": the name before the season; "Shopper - S01 [Dub] (Around 40
+        # Otoko)": a season pack's other names.
+        or re.match(r"[\s.]+S\d{1,2}(?![0-9E])", after, re.IGNORECASE)
+        or (pack is not None and pack.end() <= match.start("ep"))
+    )
+
+
+def _has_pack_word(title: str) -> bool:
+    """A pack word; "S01E27 Mission Complete-Reception" names the episode, it is no pack."""
+    for word in BATCH_RE.finditer(title):
+        if word.group(1).casefold() == "complete" and _SINGLE_SXXEYY_RE.search(title, 0, word.start()):
+            continue
+        return True
+    return False
+
+
 def release_episode(title: str) -> int | None:
     episode, _explicit = _release_episode_match(title)
     parsed = parse_release_name(title)
-    if parsed.unsafe_single_episode:
+    if parsed.unsafe_single_episode and not (
+        # "Ranma 1-2 2024 S03E02": the pair is the name's, S03E02 the one episode.
+        _SINGLE_SXXEYY_RE.search(title)
+        and parsed.episode_range is not None
+        and not (parsed.fractional or parsed.special or parsed.extra)
+        and release_episode_range(title) is None
+    ):
         return None  # a range, 12.5, an extra or a special is not one episode
+    span = release_episode_range(title)
+    if span is not None and span[1] - span[0] >= 2:
+        return None  # "Loveless 01 - 12", "Episode 7 - 16": a pack names no single episode
     if episode is None and parsed.episode is not None and parsed.explicit_episode:
         return parsed.episode  # e.g. "[Grp] Show [03] [1080p]"
     return episode
 
 
 _PACK_WORD_RE = re.compile(r"(?i)\b(?:batch|complete|全集|全話|season\s*pack)\b")
+_SINGLE_SXXEYY_RE = re.compile(
+    r"(?i)(?<![a-z0-9])S\d{1,2}E\d{1,4}(?:v\d+)?(?![a-z0-9])(?!\s*[-~–—]\s*(?:S\d|E\d|\d))"
+)
+_MOVIE_TAG_RE = re.compile(r"(?i)\(\s*movie\s*\)")
+_NUMBERED_THING_BEFORE_RE = re.compile(r"(?i)\b(?:movie|film|gekijouban|box|disc|disk)[ ._-]*$")
+# "Show S01 (BD 1080p)", "Show - S01 [Dub]", "Show (Season 1) [BD]": a whole season, so a bare
+# number after it is another name's ("(S4) 12" and "(Season 2) 09" stay episodes).
+_SEASON_PACK_MARKER_RE = re.compile(
+    r"(?i)(?<![a-z0-9])(?:S\d{1,2}|Season[ ._]*\d{1,2})(?:[ ._]*v\d+)?"
+    r"(?=[ ._]*(?:$|[\[(|]|(?:480|540|576|720|810|1080|1440|2160)p\b|\)[ ._]*(?:$|[\[(|])))"
+)
+_YEAR_RE = re.compile(r"(?:19|20)\d{2}")
+# "Da Capo II Second Season 05": after a named season the number is the episode.
+_ORDINAL_SEASON_BEFORE_RE = re.compile(
+    r"(?i)\b(?:\d{1,2}(?:st|nd|rd|th)|first|second|third|fourth|fifth|sixth|final)[ ._-]+season[ ._-]*0*$"
+)
+# "Brave 10 (2012)": a number right before the year is the name's.
+_BARE_NUMBER_BEFORE_TYPE_RE = re.compile(
+    r"(?i)(?:v\d+)?\s+(?:(?:the\s+)?(?:OVA|OAD|Movie|Film)\b|\((?:19|20)\d{2}\))"
+)
+# "Shikabane\u200b_Hime\u200b_Aka\u200b_-\u200b_01": zero-width spaces hid the episode.
+_INVISIBLE_RE = re.compile("[\u200b-\u200f\u2060\ufeff]")
+# "Strike Witches 2 - 11", "Eyeshield 21 - 83": a name's own number, then the episode.
+_TITLE_NUMBER_BEFORE_RE = re.compile(r"[^\W\d_][!?.]?\s$")
+# "Season 2 - 08", "2nd Season Part 2 - 07", "Cour 2 - 05": the number after the word is the
+# season or part, the dashed one the episode; no range 2-8 (80 weekly releases of 3750 in the
+# nyaa audit were packs, kept only when AniList's season agreed with the title's).
+_SEASON_WORD_BEFORE_RE = re.compile(r"(?i)\b(?:season|part|cour)[ ._-]*0*$")
 
 
 def _season_episode_pair_range(
@@ -633,7 +758,7 @@ def _season_episode_pair_range(
     if season <= 1:
         # "Cyberpunk: Edgerunners 2 - 01" without a PREQUEL relation: the title's own number.
         season = _own_title_season(anime, title) or 0
-    if season <= 1 or _season_number(title) != season or _PACK_WORD_RE.search(title):
+    if season <= 1 or _season_number(title) != season or _has_pack_word(title):
         return False
     found_episode, explicit = _release_episode_match(title)
     allowed = {int(requested_episode), *(int(value) for value in alternative_episodes if int(value) > 0)}
@@ -694,7 +819,7 @@ def _release_is_eligible_for_episode(
         anime and _season_episode_pair_range(title, anime, requested_episode, alternative_episodes)
     ):
         return False
-    if BATCH_RE.search(title) and not (
+    if _has_pack_word(title) and not (
         anime and _season_episode_pair_range(title, anime, requested_episode, alternative_episodes)
     ):
         return False
@@ -713,6 +838,7 @@ def _release_is_eligible_for_episode(
     allowed_episodes = {
         int(requested_episode),
         *(int(value) for value in alternative_episodes if int(value) > 0),
+        *season_scoped_aliases(numbering_context, requested_episode, _season_number(title)),
     }
     if explicit and found_episode not in allowed_episodes:
         return False
@@ -724,6 +850,7 @@ _EPISODE_MARKER_AFTER_RE = re.compile(r"\s-\s*(?!(?:19|20)\d{2}\b)\d{1,4}(?:v\d+
 
 
 def release_episode_range(title: str) -> tuple[int, int] | None:
+    title = _INVISIBLE_RE.sub("", title)
     clean = re.sub(r"\[(?!\s*\d{1,3}\s*[-~]\s*\d{1,3}\s*\])[^\]]*\]", " ", title)
     for pattern in EPISODE_RANGE_PATTERNS:
         position = 0
@@ -733,22 +860,71 @@ def release_episode_range(title: str) -> tuple[int, int] | None:
                 end = int(match.group("end"))
             except (TypeError, ValueError):
                 break
-            if not 1 <= start < end <= 500:
+            bare = pattern is EPISODE_RANGE_PATTERNS[-1]
+            if (
+                bare
+                and 500 < end
+                and not (
+                    # "One Piece 1001-1025": four-digit episodes; not years.
+                    1000 <= start < end <= start + 300 and not _YEAR_RE.fullmatch(str(start))
+                )
+            ):
                 break
+            if not 1 <= start < end <= _MARKED_RANGE_MAX:
+                break
+            if bare and re.match(r"\s*[-~–—]\s*\d", clean[match.end("end") :]):
+                # "Eyeshield 21- 82-86": the pair is "82-86".
+                position = match.end("start")
+                continue
+            if bare and _SINGLE_SXXEYY_RE.search(clean, match.end()):
+                # "Ranma 1-2 2024 S03E02": the pair is the name's.
+                position = match.end()
+                continue
+            if pattern is EPISODE_RANGE_PATTERNS[-1] and _SEASON_WORD_BEFORE_RE.search(
+                clean[: match.start("start")]
+            ):
+                position = match.end()
+                continue
+            if (
+                pattern is EPISODE_RANGE_PATTERNS[-1]
+                and match.end("start") - match.start("start") == 1
+                and clean[match.start("start") - 1 : match.start("start")] != "0"
+                and clean[match.start("end") - 1 : match.start("end")] == "0"
+            ):
+                # "Nisekoi 2 - 09", "Persona 5 - 06": a bare title number, then a padded episode
+                # (109 weekly releases of 51k were packs); "1 - 12", "01-12" stay ranges.
+                position = match.end()
+                continue
+            if (
+                pattern is EPISODE_RANGE_PATTERNS[-1]
+                and start >= 2
+                and clean[match.start("start")] != "0"
+                and re.fullmatch(r"\s+-\s+", clean[match.end("start") : match.start("end")])
+                and _TITLE_NUMBER_BEFORE_RE.search(clean[: match.start("start")])
+            ):
+                # "Strike Witches 2 - 11", "Eyeshield 21 - 83": the name's number and the episode;
+                # a range starts at 1 ("Show 1 - 12") or is written without spaces ("Conan 123-145").
+                position = match.end()
+                continue
             if pattern is EPISODE_RANGE_PATTERNS[-1] and _EPISODE_MARKER_AFTER_RE.search(clean, match.end()):
                 # "[Erai-raws] Ranma 1-2 (2024) - 05": the pair is part of the name, " - 05" the episode.
                 position = match.end()
                 continue
             return start, end
     parsed = parse_release_name(title)
-    if parsed.episode_range is not None and 1 <= parsed.episode_range[0] < parsed.episode_range[1] <= 500:
+    if (
+        parsed.episode_range is not None
+        and 1 <= parsed.episode_range[0] < parsed.episode_range[1] <= 500
+        # "Ranma 1-2 2024 S03E02": one episode, the pair is the name's.
+        and not _SINGLE_SXXEYY_RE.search(clean)
+    ):
         return parsed.episode_range
     return None
 
 
 def release_title_is_pack(title: str) -> bool:
     """A pack word or a real (ascending) episode range; "Mob Psycho 100 - 07" is no pack."""
-    return bool(BATCH_RE.search(title) or release_episode_range(title) is not None)
+    return bool(_has_pack_word(title) or release_episode_range(title) is not None)
 
 
 def _text(item: ET.Element, name: str, default: str = "") -> str:
@@ -1258,6 +1434,18 @@ def _contains_any(value: str, terms: Iterable[str]) -> bool:
 
 
 def _season_number(title: str) -> int | None:
+    # "Kimi_ni_Todoke_2nd_Season_-_12": underscores are the spaces.
+    title = title.replace("_", " ")
+    explicit = re.search(r"(?i)(?<![a-z0-9])S0*(?P<season>\d{1,2})E\d", title)
+    if explicit:
+        return int(explicit.group("season"))  # "S00E07 ... 2nd Season": the marker's season
+    # "Da Capo II Second Season 05": the named season wins; 05 is the episode, not season 5.
+    ordinal = SEASON_PATTERNS[1].search(title)
+    if ordinal:
+        return int(ordinal.group("season"))
+    word_match = re.search(r"(?i)\b(" + "|".join(SEASON_WORDS) + r")[ ._-]+Season\b", title)
+    if word_match:
+        return SEASON_WORDS[word_match.group(1).casefold()]
     for pattern in SEASON_PATTERNS:
         match = pattern.search(title)
         if match:
@@ -1278,14 +1466,24 @@ def _season_number(title: str) -> int | None:
     # titles ending in a year are intentionally ignored.
     roman_match = re.search(
         # "x.264" is the codec, not season X.
-        r"(?i)(?:^|[ ._:-])(?P<roman>II|III|IV|V|VI|VII|VIII|IX|X)(?!\.26[45]\b)(?=\s*(?:$|[-._]\s*\d{1,3}\b|\[|\(|S\d{1,2}E))",
+        # "V.2" is a version ("OVA DVD-Remux V.2"), not season 5.
+        # Capitals only: "Dou Medereba Ii [BD]" is the word "ii" (good), not season 2.
+        r"(?:^|[ ._:-])(?P<roman>II|III|IV|V|VI|VII|VIII|IX|X)(?!\.26[45]\b)(?!\.\d)"
+        r"(?=\s*(?:$|[-._]\s*\d{1,3}\b|\[|\(|[Ss]\d{1,2}[Ee]))",
         title,
     )
     if roman_match:
         return ROMAN_SEASONS.get(roman_match.group("roman").casefold())
     numeric_match = re.search(
         # Not "1-2"/"22-7" (a fraction or pair in the name), not "2.0"/"5.1" (audio channels, "2.5-jigen").
-        r"(?:^|(?<!\d)[ ._:-])(?P<season>[2-9])(?![.,]\d)(?=\s*(?:$|[-._]\s*(?:\d{1,3}\b|(?:OVA|OAD|SPECIAL)\b)|\[|\(|S\d{1,2}E))",
+        # Nor "Vol 5", "Pack 3", "Disc 2" (a volume of a set), nor a version "V.2".
+        # Nor "Episode 6" (an episode).
+        r"(?:^|(?<!\d)(?<!vol)(?<!volume)(?<!\bpack)(?<!_pack)(?<!\bdisc)(?<!_disc)(?<!\bdisk)(?<!_disk)"
+        r"(?<!\bbox)(?<!_box)(?<!dvdbox)(?<!bdbox)(?<!\bdvd)(?<!_dvd)(?<![^a-z]v)"
+        # Nor the episode after a dash ("Break_Blade_-_5_(720p)").
+        r"(?<!episode)(?<![^a-z]ep)(?<!vol\.)(?<!-)[ ._:-])"
+        # Nor the start of a range ("Nougami Neuro 8-25", "Gundam 00 Episodes 9-12").
+        r"(?P<season>[2-9])(?![.,]\d)(?!-\d)(?=\s*(?:$|[-._]\s*(?:\d{1,3}\b|(?:OVA|OAD|SPECIAL)\b)|\[|\(|S\d{1,2}E))",
         title,
         flags=re.IGNORECASE,
     )
@@ -1518,6 +1716,14 @@ def _explicit_season_numbers(title: str) -> set[int]:
     return result
 
 
+# A year right after the title, bare, then the episode (scene style).
+_BARE_TITLE_YEAR_RE = re.compile(
+    r"^(?:\s*\[[^\]]*\])*\s*(?:REPACK\s+)?(?P<name>[^\[\]()|]*[^\W\d_][^\[\]()|]*?)[ ._]+"
+    r"(?P<year>(?:19|20)\d{2})[ ._]+(?:S\d{1,2}E\d{1,4}|-[ ._]*(?:S\d{1,2}E)?\d)",
+    re.IGNORECASE,
+)
+
+
 def release_identity_mismatch_reason(anime: LibraryAnime, title: str) -> str | None:
     """Return a hard identity contradiction shared by search and final selection.
 
@@ -1549,16 +1755,41 @@ def release_identity_mismatch_reason(anime: LibraryAnime, title: str) -> str | N
     ):
         return "cross-entry-named-continuation"
     target_year = int(getattr(anime, "season_year", 0) or 0)
-    if target_format in {"TV", "TV_SHORT"} and target_year and parsed.title:
-        year_match = re.search(
+    if target_format in {"TV", "TV_SHORT"} and target_year:
+        year_match = parsed.title and re.search(
             re.escape(parsed.title) + r"\s*\(((?:19|20)\d{2})\)\s*-\s*\d",
             value,
             re.IGNORECASE,
         )
-        is_web = bool(re.search(r"(?i)\b(?:WEB[ ._-]?(?:DL|Rip)|CR|HIDIVE)\b", value))
+        is_web = bool(
+            re.search(r"(?i)\b(?:WEB[ ._-]?(?:DL|Rip)|CR|HIDIVE)\b|\bWEB(?=[ ._-]*[HX]\.?26[45])", value)
+        )
         is_disc = bool(re.search(r"(?i)\b(?:BD|BDRip|Blu[ ._-]?Ray)\b", value))
         if year_match and is_web and not is_disc and abs(int(year_match[1]) - target_year) > 1:
             return "cross-season-year"
+        # Scene names put it bare: "Sgt Frog 2026 S01E06", "Ranma 1-2 2024 S03E07". That year
+        # is the series' (a later season keeps its first one's year), so a newer year is
+        # another series; an older one only where both are a first season. A year in this
+        # entry's own names is part of the name.
+        bare = _BARE_TITLE_YEAR_RE.match(value)
+        if bare and not year_match and is_web and not is_disc:
+            release_year = int(bare.group("year"))
+            names = " ".join(str(item or "") for item in targets)
+            if release_year <= datetime.now().year + 1 and not re.search(
+                rf"(?<!\d){release_year}(?!\d)", names
+            ):
+                seasons = _explicit_season_numbers(value)
+                first = 1 in _accepted_seasons(anime) and seasons <= {1}
+                # "Ranma 1/2 (2024) 2nd Season": its series began in 2024, so "Ranma 1-2 1989
+                # S02E05" is the original's second season, not this one's.
+                own_years = [int(year) for year in re.findall(r"(?<!\d)((?:19|20)\d{2})(?!\d)", names)]
+                older_series = bool(own_years) and release_year < min(own_years) - 1
+                if (
+                    release_year > target_year + 1
+                    or (first and release_year < target_year - 1)
+                    or older_series
+                ):
+                    return "cross-season-year"
     if re.search(r"(?i)(?:^|[\s._\-\[(])(?:OVA|OAD)(?=$|[\s._\-\])])", _without_pack_extras(value)):
         if target_format not in {"OVA", "SPECIAL"}:
             return "special-release-ova"
@@ -1644,6 +1875,26 @@ def _season_sized_pack(release: NyaaRelease, anime: LibraryAnime, per_episode_mi
     elif episodes >= 4:
         floor = max(floor, 1024**3)
     return release.size_bytes >= floor
+
+
+def _continued_entry_ranges(
+    anime: LibraryAnime, numbering: EpisodeNumbering | None, release_season: int | None
+) -> set[tuple[int, int]]:
+    """Episode ranges that are exactly this entry in a continued numbering: the chain's
+    absolute numbers, or (with that season's marker in the name) the TVDB season's."""
+    episodes = int(anime.episodes or 0)
+    if (
+        numbering is None
+        or episodes < 2
+        or numbering.status != "resolved"
+        or int(numbering.media_episode) != 1
+    ):
+        return set()
+    starts = {int(numbering.offset) + 1} if int(numbering.offset) > 0 else set()
+    for _source, season, first in numbering.season_aliases:
+        if release_season is not None and int(season) == int(release_season) and int(first) > 1:
+            starts.add(int(first))
+    return {(start, start + episodes - 1) for start in starts}
 
 
 def release_is_safe_batch_candidate(
@@ -2342,6 +2593,14 @@ def score_release(
             elif anime.episodes and start <= 1 and end >= anime.episodes:
                 score += 24
                 reasons.append("full-series-range")
+            elif anime.episodes and (start, end) in _continued_entry_ranges(
+                anime, numbering_context, release_season
+            ):
+                # "Mushoku Tensei S2 (13-24) [Batch]" for the 12-episode "Part 2": the whole
+                # entry under the numbering the release continues (absolute, or its season's).
+                score += 24
+                reasons.append("full-series-range")
+                reasons.append(f"continued-range={start}-{end}")
             elif anime.episodes:
                 coverage = min(1.0, range_count / max(1, anime.episodes))
                 if start <= 1 and coverage >= 0.75:
@@ -2410,6 +2669,15 @@ def score_release(
         elif found_episode in {int(value) for value in alternative_episodes if int(value) > 0}:
             score += 34
             reasons.append(f"absolute-ep={found_episode}")
+            reasons.append(f"relative-ep={episode}")
+        elif (
+            episode_match is not None
+            and episode_match.status == "resolved"
+            and episode_match.rule_id == "external-season-alias"
+            and episode_match.mapped_media_episode == episode
+        ):
+            score += 34
+            reasons.append(f"season-ep={episode_match.raw_release_season}x{found_episode}")
             reasons.append(f"relative-ep={episode}")
         elif found_episode is None:
             score -= 90

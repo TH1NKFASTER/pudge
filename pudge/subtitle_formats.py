@@ -41,7 +41,8 @@ _RUBY_READING_RE = re.compile(
 _RUBY_TAG_RE = re.compile(r"</?(?:ruby|rb|rtc|rt|rp)(?:[.\s][^>]*)?>", re.IGNORECASE)
 _KANA = r"ぁ-ゖァ-ヺーゝゞヽヾ"
 _KANJI = r"一-龯々〆ヵヶ"
-_FURIGANA_BASE = rf"([{_KANJI}][{_KANJI}{_KANA}・]*)"
+# The base ends in a kanji: "大丈夫だよ（うそ）" is a line and an aside, not 大丈夫 read うそ.
+_FURIGANA_BASE = rf"([{_KANJI}](?:[{_KANJI}{_KANA}・]*[{_KANJI}])?)"
 _FURIGANA_READING = rf"[{_KANA}\s・]{{1,40}}"
 _FURIGANA_PATTERNS = (
     re.compile(rf"[｜|]?{_FURIGANA_BASE}《{_FURIGANA_READING}》"),
@@ -50,7 +51,9 @@ _FURIGANA_PATTERNS = (
     re.compile(rf"{_FURIGANA_BASE}［{_FURIGANA_READING}］"),
     re.compile(rf"{_FURIGANA_BASE}\[{_FURIGANA_READING}\]"),
 )
-_SPEAKER_LABEL_RE = re.compile(r"^\s*[（(]([^（）()\r\n]{1,24})[）)]\s*(.*)$")
+# A name in brackets ("（ヒロ）"): words in brackets with a pause, a stop or a space are said
+# ("（何なのよ あいつ…）"), not a speaker, and stay.
+_SPEAKER_LABEL_RE = re.compile(r"^\s*[（(]([^（）()\r\n…‥、。！？!?\s　]{1,24})[）)]\s*(.*)$")
 _ANGLE_BRACKET_TRANSLATION = str.maketrans({"<": "", ">": "", "＜": "", "＞": ""})
 _STRAY_HANGUL_BEFORE_JAPANESE_RE = re.compile(r"(?m)^[\uac00-\ud7af](?=[\u3040-\u30ff\u3400-\u9fff])")
 _MIN_PLAYBACK_CUE_GAP_SECONDS = 0.100
@@ -737,7 +740,9 @@ def _filter_parallel_chinese_cues(
             continue
         compact = re.sub(r"[^\u3400-\u4dbf\u4e00-\u9fff]", "", text)
         duration = end - start
-        has_simplified_hint = any(ch in _SIMPLIFIED_CHINESE_HINTS for ch in compact)
+        # Only characters Japanese does not use: the broad set (会, 当, 学…) removed unpaired
+        # Japanese lines such as 会長！ or 本当.
+        has_simplified_hint = any(ch in _STRONG_SIMPLIFIED_CHINESE_HINTS for ch in compact)
         # A Han-only line sharing its interval with a kana-containing line is the
         # parallel Chinese track. Remove it regardless of duration, while keeping
         # unpaired short kanji-only Japanese cues such as 私, 本当 or 大丈夫.

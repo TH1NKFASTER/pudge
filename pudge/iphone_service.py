@@ -8,6 +8,7 @@ import json
 import math
 import os
 import secrets
+import shutil
 import subprocess
 import threading
 import time
@@ -288,6 +289,18 @@ def listening_chunks(
         b = end if index == count - 1 else start + (index + 1) * step
         pieces.append((a, b, first + (a - start) * rate, first + (b - start) * rate))
     return pieces
+
+
+def _without_older_saves_of(
+    conflicts: list[dict[str, Any]], device: str, observed: int
+) -> list[dict[str, Any]]:
+    """Conflict candidates without the device's saves made no later than `observed` (its
+    clock): the device has moved on from them itself."""
+    return [
+        item
+        for item in conflicts
+        if not (item.get("deviceId") == device and int(item.get("observedAt") or 0) <= observed)
+    ]
 
 
 class IPhoneService:
@@ -774,6 +787,14 @@ class IPhoneService:
                 if final.exists() and self.file_sha256(final) == part["sha256"]
                 else (stage.stat().st_size if stage.exists() else 0)
             )
+        # What is still to come, plus room: a phone archiving onto a nearly full Mac
+        # filled the disk (and every SQLite write of the app failed meanwhile).
+        remaining = sum(
+            max(0, int(part["sizeBytes"]) - int(offsets.get(part["resourceId"], 0)))
+            for part in resources(manifest)
+        )
+        if remaining and shutil.disk_usage(folder).free < remaining + 1024**3:
+            raise ValueError("Not enough free space on the Mac")
         return {"transferId": transfer, "offsets": offsets}
 
     def _archive(self, device: str, transfer: str) -> dict[str, Any]:
@@ -824,6 +845,123 @@ class IPhoneService:
 
     def _transfer_lock(self, transfer: str):
         return self._keyed_lock(self._transfer_locks, str(transfer))
+
+    # ------------------------------------------------- books added on the phone
+    # An EPUB (light novel) or CBZ (manga) picked in the phone's Files: sent in chunks like an
+    # archive, checked (size, SHA-256), then added to the library as a file dropped on the
+    # Mac's window is. A cut upload goes on from what arrived (same file, same identity).
+    LIBRARY_IMPORT_SUFFIXES = (".epub", ".cbz", ".zip")
+    LIBRARY_IMPORT_MAX_BYTES = 4 * 1024**3
+    LIBRARY_IMPORT_STALE_SECONDS = 2 * 24 * 3600
+
+    def _library_import_folder(self, transfer: str) -> Path:
+        return self.root / "staging" / ("import-" + identifier(transfer))
+
+    def begin_library_import(self, device: str, payload: dict[str, Any]) -> dict[str, Any]:
+        name = Path(str(payload.get("fileName") or "")).name.strip()
+        if not name or name.startswith(".") or not name.casefold().endswith(self.LIBRARY_IMPORT_SUFFIXES):
+            raise ValueError("Only EPUB and CBZ files can be added")
+        size = integer(payload.get("sizeBytes"), "sizeBytes", 1)
+        if size > self.LIBRARY_IMPORT_MAX_BYTES:
+            raise ValueError("The file is too large")
+        sha = str(payload.get("sha256") or "").lower()
+        if len(sha) != 64 or any(char not in "0123456789abcdef" for char in sha):
+            raise ValueError("Invalid sha256")
+        staging = self.root / "staging"
+        self._drop_stale_library_imports()
+        transfer = str(uuid.uuid5(uuid.NAMESPACE_URL, f"library-import:{device}:{sha}:{size}:{name}"))
+        folder = self._library_import_folder(transfer)
+        arrived = (folder / "upload").stat().st_size if (folder / "upload").is_file() else 0
+        # What is still to come (a resumed upload has the rest of it to arrive), plus room.
+        if shutil.disk_usage(staging).free < size - arrived + 1024**3:
+            raise ValueError("Not enough free space on the Mac")
+        folder.mkdir(exist_ok=True, mode=0o700)
+        (folder / "import.json").write_text(
+            encoded({"device": device, "name": name, "size": size, "sha256": sha}), encoding="utf-8"
+        )
+        part = folder / "upload"
+        return {"importId": transfer, "offset": part.stat().st_size if part.exists() else 0}
+
+    def _drop_stale_library_imports(self) -> None:
+        cutoff = time.time() - self.LIBRARY_IMPORT_STALE_SECONDS
+        try:
+            folders = [path for path in (self.root / "staging").glob("import-*") if path.is_dir()]
+        except OSError:
+            return
+        for folder in folders:
+            try:
+                # Appending a chunk or rewriting import.json leaves the folder's own time
+                # alone: the newest time inside tells whether the upload still goes on.
+                newest = max(
+                    [folder.stat().st_mtime]
+                    + [child.stat().st_mtime for child in folder.iterdir() if child.is_file()]
+                )
+                if newest >= cutoff:
+                    continue
+                with self._transfer_lock(folder.name):
+                    shutil.rmtree(folder, ignore_errors=True)
+            except OSError:
+                continue
+
+    def _library_import(self, device: str, transfer: str) -> tuple[Path, dict[str, Any]]:
+        folder = self._library_import_folder(transfer)
+        try:
+            meta = json.loads((folder / "import.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            # Gone (committed, or cleaned up): add the file again. Not an access error (a
+            # PermissionError said "Access was revoked on the Mac" on the phone).
+            raise KeyError("Unknown import: add the file again") from exc
+        if meta.get("device") != device:
+            raise KeyError("Unknown import: add the file again")
+        return folder, meta
+
+    def library_import_chunk(self, device: str, transfer: str, offset: int, data: bytes) -> dict[str, Any]:
+        integer(offset, "offset")
+        if not 1 <= len(data) <= 4 * 1024 * 1024:
+            raise ValueError("Invalid chunk size")
+        folder, meta = self._library_import(device, transfer)
+        with self._transfer_lock("import-" + transfer):
+            if offset + len(data) > int(meta["size"]):
+                raise ValueError("Chunk outside the file")
+            path = folder / "upload"
+            with path.open("a+b") as handle:
+                handle.seek(0, os.SEEK_END)
+                current = handle.tell()
+                if offset < current:
+                    handle.seek(offset)
+                    if handle.read(len(data)) != data:
+                        raise ValueError("Conflicting repeated chunk")
+                    return {"offset": current}
+                if offset != current:
+                    raise ValueError("Unexpected chunk offset")
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            return {"offset": offset + len(data)}
+
+    def commit_library_import(self, device: str, transfer: str) -> dict[str, Any]:
+        folder, meta = self._library_import(device, transfer)
+        with self._transfer_lock("import-" + transfer):
+            upload = folder / "upload"
+            if not upload.is_file() or upload.stat().st_size != int(meta["size"]):
+                raise ValueError("Incomplete file or SHA-256 mismatch: send it again")
+            if digest(upload) != meta["sha256"]:
+                # Whole but wrong: the next add sends it from the start (kept, it was taken as
+                # complete and failed again until the cleanup two days later).
+                upload.unlink(missing_ok=True)
+                raise ValueError("Incomplete file or SHA-256 mismatch: send it again")
+            # The file's own name: the library names the book's copy after it.
+            named = folder / "file" / str(meta["name"])
+            named.parent.mkdir(exist_ok=True, mode=0o700)
+            os.replace(upload, named)
+            try:
+                result = self.media.import_library_file(named)
+            except Exception:
+                if named.exists():
+                    os.replace(named, upload)  # the bytes stay for another try
+                raise
+            shutil.rmtree(folder, ignore_errors=True)
+            return result
 
     def commit_archive(self, device: str, transfer: str) -> dict[str, Any]:
         transfer = self._archive(device, transfer)["id"]
@@ -1094,10 +1232,17 @@ class IPhoneService:
             row = conn.execute("SELECT * FROM iphone_progress WHERE asset=?", (asset,)).fetchone()
         if row is None:
             return {"revision": 0, "selected": None, "conflicts": [], "finished": False}
+        selected = json.loads(row["selected"]) if row["selected"] else None
+        conflicts = json.loads(row["conflicts"])
+        if selected and selected.get("deviceId") not in {None, "", "mac"}:
+            # Kept before a device's own sessions stopped conflicting: none is a choice.
+            conflicts = _without_older_saves_of(
+                conflicts, str(selected["deviceId"]), int(selected.get("observedAt") or 0)
+            )
         return {
             "revision": row["revision"],
-            "selected": json.loads(row["selected"]) if row["selected"] else None,
-            "conflicts": json.loads(row["conflicts"]),
+            "selected": selected,
+            "conflicts": conflicts,
             "finished": bool(row["finished"]),
         }
 
@@ -1377,14 +1522,40 @@ class IPhoneService:
                 and selected["playbackSessionId"] == session
             )
             causal = same_session and base >= (fence["revision"] if fence else 0)
+            # Another session of the device whose place this is: one device plays one book at a
+            # time, so its newer save is the place and an older one arriving late is outdated.
+            # (A phone's earlier session sent after the next began showed "Different position
+            # on iPhone" for a book listened to only there.)
+            own_device = bool(
+                selected
+                and not same_session
+                and device != "mac"
+                and selected["editionId"] == manifest["editionId"]
+                and selected["deviceId"] == device
+                and base >= (fence["revision"] if fence else 0)
+            )
             if same_session and sequence <= selected["sequence"]:
                 status = "outdated"
-            elif base == revision or (causal and sequence > selected["sequence"]):
+            elif own_device and base < revision and observed < int(selected.get("observedAt") or 0):
+                # (A save that continues the place, base == revision, goes in whatever the
+                # phone's clock says. A late finish, unfinish or start over of an older session
+                # is outdated too: accepted, it put the place back to that session's.)
+                status = "outdated"
+            elif base == revision or (causal and sequence > selected["sequence"]) or own_device:
                 status = "accepted"
                 revision += 1
                 # Mac clock receive time: "still playing there?" must not depend
                 # on the phone's clock.
+                previous = selected
                 selected = {**checkpoint, "receivedAt": now_ms()}
+                # This device's older candidates are behind its place now, and so are those
+                # of the device whose place this replaces (they came back as "Different
+                # position on iPhone" once another device saved).
+                conflicts = _without_older_saves_of(conflicts, device, observed)
+                if previous and previous.get("deviceId") not in {None, "", "mac", device}:
+                    conflicts = _without_older_saves_of(
+                        conflicts, str(previous["deviceId"]), int(previous.get("observedAt") or 0)
+                    )
                 # Finished is set by "finish" or a place at the end (audiobook_finish, the
                 # Mac player's rule) and cleared only by an explicit "unfinish" (Mark
                 # unfinished); "reset" (Start over) moves the place and keeps it.
@@ -1766,6 +1937,18 @@ class IPhoneService:
                 errors.append(
                     {"title": book["title"], "error": type(exc).__name__, "assetId": asset_of(book)}
                 )
+                # The reason (ffmpeg's own words) reaches the log: the phone only shows the type.
+                logger = getattr(self.api, "logger", None)
+                if logger is not None:
+                    stderr = getattr(exc, "stderr", None)
+                    if isinstance(stderr, bytes):
+                        stderr = stderr.decode("utf-8", "replace")
+                    logger.warning(
+                        "FAIL step=iphone.audio_prepare book=%s error=%r detail=%r",
+                        book.get("id"),
+                        str(exc)[:300],
+                        str(stderr or "")[-600:],
+                    )
             finally:
                 if asset_of(book) in requested:
                     with self.db.connect() as conn:
@@ -1918,7 +2101,7 @@ class IPhoneService:
                     ).fetchone()[0]
             except Exception:  # noqa: BLE001 - no reader cache yet
                 parsed = 0
-            key = f"readalong:{book_id}:{ln_id}:w{parsed}"
+            key = f"readalong:v{read_along.DOCUMENT_VERSION}:{book_id}:{ln_id}:w{parsed}"
             with self.db.connect() as conn:
                 row = conn.execute(
                     "SELECT size,mtime_ns,result FROM iphone_prepared WHERE source=?", (key,)
@@ -2471,6 +2654,16 @@ class IPhoneService:
         self.record_mac_position(asset, session, round(position * 1000))
         return True
 
+    def reclaim_mac_session(self, book_id: int) -> bool:
+        """The Mac player a handoff paused plays again: its session is live again, on top
+        of the current shared place (a phone checkpoint since then wins as a conflict)."""
+        asset = self.asset_for_book(book_id)
+        session = getattr(self.audiobooks, "_playback_sessions", {}).get(book_id)
+        if asset is None or not session or (asset, session) not in self.handed_off_sessions:
+            return False
+        self.begin_mac_session(asset, session)
+        return True
+
     def record_mac_seek(self, book_id: int, position: float) -> bool:
         asset = self.asset_for_book(book_id)
         if asset is None:
@@ -2503,6 +2696,52 @@ class IPhoneService:
                         return float(row["position"])
                 return selected["positionMs"] / 1000
         return fallback
+
+    def reconcile_mac_places(self) -> int:
+        """Listening and Finished set on the Mac before this service was attached (iPhone access
+        off when Pudge started) become the shared place now. Otherwise the phone's next accepted
+        checkpoint wrote its older place and Finished flag back over them."""
+        with self.db.connect() as conn:
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT a.id AS asset,b.position,b.finished,b.updated_at FROM iphone_assets a "
+                    "JOIN audiobooks b ON b.id=a.book_id"
+                )
+            ]
+        moved = 0
+        for row in rows:
+            asset = str(row["asset"])
+            try:
+                state = self.progress(asset)
+                selected = state["selected"]
+                manifest = self.manifest(asset)
+                if not selected or selected.get("editionId") != manifest["editionId"]:
+                    continue
+                # On the Mac clock (receivedAt), as in mac_resume_position.
+                seen = int(selected.get("receivedAt") or selected.get("observedAt") or 0)
+                if float(row["updated_at"] or 0) * 1000 <= seen:
+                    continue
+                position = round(float(row["position"] or 0) * 1000)
+                finished = bool(row["finished"])
+                if finished != bool(state["finished"]):
+                    reason = "finish" if finished else "unfinish"
+                    if finished:
+                        position = int(manifest["durationMs"])
+                elif abs(position - int(selected["positionMs"])) > 2000:
+                    reason = "stop"
+                else:
+                    continue
+                receipt = self._record_mac_action(asset, min(position, int(manifest["durationMs"])), reason)
+                if receipt and receipt.get("status") == "accepted":
+                    moved += 1
+            except Exception as exc:  # noqa: BLE001 - one odd book never blocks the others
+                logger = getattr(self.api, "logger", None)
+                if logger is not None:
+                    logger.warning(
+                        "FAIL step=iphone.reconcile_mac_place asset=%s error=%r", asset, str(exc)[:300]
+                    )
+        return moved
 
     def handoff(self, device: str, request: dict[str, Any]) -> dict[str, Any]:
         operation = identifier(request.get("operationId"))

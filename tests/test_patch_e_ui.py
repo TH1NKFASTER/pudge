@@ -328,14 +328,14 @@ def test_selection_only_offers_translation(page) -> None:
             const sent = () => __apiCalls.filter(c => c.name === 'translate_text').length;
             await __settle(openLightNovel(6)); await __tick(300);
             await selectParagraph(0);
-            const out = {offer: __text('#pudgeTranslationPop'), expected: `${PudgeI18n.t('reading.translate')} T`, sentOnSelect: sent()};
+            const out = {offer: __text('#pudgeTranslationPop .pudge-translation-actions'), expected: `${PudgeI18n.t('reading.translate')} T`, sentOnSelect: sent()};
             await __key('е', {code: 'KeyT'}, 'body'); await __tick(10);
             out.byKey = {sent: sent(), text: __text('#pudgeTranslationPop .pudge-translation-text')};
             // Any other text the window marks as translatable (sidebar, visual novel line) offers the same way.
             const root = document.createElement('div'); root.dataset.pudgeTranslateRoot = ''; root.textContent = '犬が走る。';
             document.body.appendChild(root);
             select(root); await __fire('[data-pudge-translate-root]', 'mouseup', {button: 0}, 'MouseEvent'); await __tick(10);
-            out.other = {offer: __text('#pudgeTranslationPop'), sent: sent()};
+            out.other = {offer: __text('#pudgeTranslationPop .pudge-translation-actions'), sent: sent()};
             await press('[data-pudge-translate-now]'); await __tick(10);
             out.otherSent = __apiCalls.filter(c => c.name === 'translate_text').map(c => c.args[0]);
             return out;

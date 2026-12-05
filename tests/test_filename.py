@@ -37,5 +37,5 @@ def test_search_title_folds_decorative_latin_unicode_without_damaging_japanese()
 def test_parse_bracket_only_episode_used_by_jimaku_bluray_releases():
     parsed = parse_anime_filename("[Nekomoe kissaten] ODDTAXI [02][BDRip].JPSC.ass")
 
-    assert parsed.title == "ODDTAXI JPSC"
+    assert parsed.title == "ODDTAXI"  # ".JPSC" is the subtitle's language tag, not the title
     assert parsed.episode == 2

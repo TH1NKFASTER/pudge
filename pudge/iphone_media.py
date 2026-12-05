@@ -7,12 +7,14 @@ All routes live under ``/api/v2/media/`` and require the paired bearer token.
 
 from __future__ import annotations
 
+import filecmp
 import hashlib
 import io
 import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -23,6 +25,7 @@ from typing import Any, Callable
 
 from .word_states import DEFAULT_WORD_COLORS, WORD_STATES, canonical_state, normalized_word_state, word_color
 from .fsutil import atomic_write_json
+from .jiten_ruby import ruby_reading
 from . import ln_read_marker
 
 # Compact knowledge state shared with the phone (Tokens: [start, end, wordId, readingIndex, state]):
@@ -407,20 +410,6 @@ def _pairs(rows: Any, limit: int) -> list[tuple[int, int]]:
 
 
 _STATS_PERIODS = ("7d", "30d", "year", "all")
-# What the phone's Statistics are built from: rows added (count, last rowid) or changed in
-# place (updated_at, ended sessions, parsed words).
-_STATS_STAMP_QUERIES = (
-    "SELECT COUNT(*),COALESCE(MAX(rowid),0) FROM consumption_events",
-    "SELECT COUNT(*),COALESCE(MAX(rowid),0) FROM consumption_event_media",
-    "SELECT COUNT(*),COALESCE(MAX(rowid),0),COUNT(ended_at_utc),TOTAL(ended_at_utc),"
-    "TOTAL(LENGTH(status)),TOTAL(LENGTH(metadata_json)) FROM consumption_sessions",
-    "SELECT COUNT(*),COALESCE(MAX(rowid),0) FROM consumption_corrections",
-    "SELECT COUNT(*),COALESCE(MAX(updated_at_utc),0),TOTAL(duration_seconds) FROM consumption_manual_entries",
-    "SELECT COUNT(*),COALESCE(MAX(updated_at),0) FROM consumption_media",
-    "SELECT COUNT(*),COALESCE(MAX(updated_at),0) FROM consumption_word_units",
-    "SELECT COALESCE(MAX(reset_epoch),0),COALESCE(MAX(reset_at_utc),0) FROM consumption_history_state",
-    "SELECT COUNT(*),COALESCE(MAX(rowid),0) FROM vn_capture_lines",
-)
 
 
 def _job_state_without_copy(job: dict[str, Any]) -> str:
@@ -580,6 +569,10 @@ class IPhoneMedia:
             return self.study_action(body())
         if head == "study" and rest == ["deck"] and method == "POST":
             return self.study_deck(body())
+        if head == "study" and rest == ["direct"] and method == "POST":
+            return self.study_direct(body())
+        if head == "study" and rest == ["key"] and method == "POST":
+            return self.study_key(body(), device)
         if (
             head == "episodes"
             and len(rest) == 3
@@ -596,6 +589,14 @@ class IPhoneMedia:
             and method == "POST"
         ):
             return self.gate_review(number(rest[0]), body())
+        if (
+            head == "episodes"
+            and len(rest) == 3
+            and rest[1] == "gate"
+            and rest[2] == "undo"
+            and method == "POST"
+        ):
+            return self.gate_undo(number(rest[0]), body())
         if head == "reader" and not rest and method == "GET":
             return self.reader_settings()
         if head == "subtitle-look" and not rest and method == "GET":
@@ -801,11 +802,28 @@ class IPhoneMedia:
         reader = getattr(api, "light_novels", None)
         try:
             settings = reader.settings()
-            if str(getattr(settings, "study_backend", "") or "jiten").casefold() != "jiten":
-                return {}  # the Mac reader asks Jiten only with Jiten as the study provider
-            if not str(getattr(settings, "jiten_api_key", "") or "").strip():
-                return {}
-            account = str(reader.study_provider_capabilities("jiten").get("account_key") or "")
+            if self._study_namespace() == "jpdb":
+                # jpdb IDs (vid, sid): their states from jpdb (they used to be asked of Jiten),
+                # under the same budget: a slow jpdb held every chapter and subtitle up to 30 s.
+                account = "jpdb"
+
+                def fetch(batch: list[tuple[int, int]]) -> list[dict[str, Any]]:
+                    return [
+                        row
+                        for row in reader.jpdb_live_states(batch) or []
+                        if isinstance(row, dict) and row.get("ok")
+                    ]
+
+            else:
+                if str(getattr(settings, "study_backend", "") or "jiten").casefold() != "jiten":
+                    return {}  # the Mac reader asks Jiten only with Jiten as the study provider
+                if not str(getattr(settings, "jiten_api_key", "") or "").strip():
+                    return {}
+                account = str(reader.study_provider_capabilities("jiten").get("account_key") or "")
+
+                def fetch(batch: list[tuple[int, int]]) -> list[dict[str, Any]]:
+                    return reader.jiten_live_states(batch, force=False)
+
         except Exception:  # noqa: BLE001 - no reader service (starting) or no Jiten account
             return {}
         if not account:
@@ -823,8 +841,8 @@ class IPhoneMedia:
                     if time.monotonic() >= deadline:
                         break
                     try:
-                        rows = reader.jiten_live_states(ordered[offset : offset + 500], force=False)
-                    except Exception:  # noqa: BLE001 - Jiten unavailable: these words stay as parsed
+                        rows = fetch(ordered[offset : offset + 500])
+                    except Exception:  # noqa: BLE001 - provider unavailable: these words stay as parsed
                         continue
                     with lock:
                         for row in rows or []:
@@ -840,7 +858,10 @@ class IPhoneMedia:
         with lock:
             result = dict(found)
         try:
-            if str(reader.study_provider_capabilities("jiten").get("account_key") or "") != account:
+            if (
+                account != "jpdb"
+                and str(reader.study_provider_capabilities("jiten").get("account_key") or "") != account
+            ):
                 return {}  # the Jiten account changed meanwhile: these states are the other account's
         except Exception:  # noqa: BLE001
             return {}
@@ -1689,7 +1710,8 @@ class IPhoneMedia:
             "qualities": self._qualities(episode_id, Path(str(row["video_path"])), wait=False)
             if row.get("video_path")
             else [],
-            "subtitleRevision": self._subtitle_revision(row),
+            "subtitleRevision": self._subtitle_revision(row, self._study_namespace())
+            + self._untokenized_suffix(episode_id),
             # Raw subtitles shown as published ("couldn't sync": no trustworthy time map).
             "subtitleNotAligned": str(row["state"]) == "couldnt_sync",
             # mpv's z/x delay for this subtitle (ms; + later), shared with the phone's timing
@@ -1772,8 +1794,10 @@ class IPhoneMedia:
         return {"ok": True, "ms": round(seconds * 1000)}
 
     @staticmethod
-    def _subtitle_revision(row: dict[str, Any]) -> str:
-        """Changes when the Mac's subtitle for the episode changes (the phone re-fetches cues)."""
+    def _subtitle_revision(row: dict[str, Any], namespace: str = "jiten") -> str:
+        """Changes when the Mac's subtitle for the episode changes (the phone re-fetches cues),
+        and when the study provider whose word IDs the cues carry changes (jpdb's IDs are
+        other words in Jiten); Jiten keeps the revision it always had."""
         path = Path(str(row["subtitle_path"])) if row.get("subtitle_path") else None
         try:
             stamp = (
@@ -1783,7 +1807,8 @@ class IPhoneMedia:
             )
         except OSError:
             stamp = str(path)
-        return hashlib.sha256(f"{stamp}:cues-v2".encode()).hexdigest()[:16]
+        provider = "" if namespace == "jiten" else f":{namespace}"
+        return hashlib.sha256(f"{stamp}:cues-v2{provider}".encode()).hexdigest()[:16]
 
     def _episode_row(self, episode_id: int, *, require_file: bool = True) -> dict[str, Any]:
         """The episode's row; ``require_file=False`` for marks about a watch that already
@@ -2323,7 +2348,13 @@ class IPhoneMedia:
         if path is None:
             raise MediaError("This episode has no Japanese subtitles")
         stat = path.stat()
-        key = hashlib.sha256(f"{path}:{stat.st_size}:{stat.st_mtime_ns}:cues-v2".encode()).hexdigest()[:24]
+        # Whose word IDs the cues carry is part of it: after switching the study provider to
+        # jpdb, cues split with Jiten's IDs were asked of jpdb (another word, or none).
+        scope = self._study_namespace()
+        scope = "" if scope == "jiten" else ":" + scope
+        key = hashlib.sha256(f"{path}:{stat.st_size}:{stat.st_mtime_ns}:cues-v2{scope}".encode()).hexdigest()[
+            :24
+        ]
         cache = self.service.root / "video" / f"cues-{key}.json"
         if cache.is_file():
             cached = json.loads(cache.read_text(encoding="utf-8"))
@@ -2337,9 +2368,21 @@ class IPhoneMedia:
         ]
         tokenized = self._tokenize_cues(cues)
         value = {"schema": 1, "tokenized": tokenized, "cues": cues}
+        untokenized = self.__dict__.setdefault("_untokenized_cues", {})
+        if tokenized:
+            untokenized.pop(int(episode_id), None)
+        else:
+            untokenized[int(episode_id)] = time.time()
         cache.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_json(cache, value, ensure_ascii=False, separators=(",", ":"))
         return value
+
+    def _untokenized_suffix(self, episode_id: int) -> str:
+        """Cues sent without words (Jiten down or busy): the revision changes every hour until
+        they are split, so the phone asks again (it kept them wordless for good)."""
+        if int(episode_id) not in self.__dict__.get("_untokenized_cues", {}):
+            return ""
+        return f"-p{int(time.time() // 3600)}"
 
     def _tokenize_cues(self, cues: list[dict[str, Any]]) -> bool:
         """Jiten tokens for each cue."""
@@ -2771,6 +2814,12 @@ class IPhoneMedia:
         ]
         return {
             "backend": backend,
+            # Whose word IDs the phone's texts carry: its own key goes to that provider when
+            # the Mac is away (study/direct).
+            "namespace": self._study_namespace(),
+            # Which keys the Mac has (a fingerprint, never the key): a paired phone copies them
+            # (study/key) and takes a changed one again.
+            "macKeys": self._study_key_prints(),
             "decks": decks,
             "deckId": str(api.study_deck_preference(backend).get("deck_id") or ""),
             "grades": grades,
@@ -2782,11 +2831,25 @@ class IPhoneMedia:
         backend = str(api.light_novels.settings().study_backend or "jiten")
         return api.set_study_deck_preference(backend, str(value.get("deckId") or ""))
 
+    def _study_namespace(self) -> str:
+        """ "jpdb" when the phone's word IDs are jpdb's (vid, sid), else "jiten"."""
+        try:
+            namespace = str(self.api.light_novels.study_token_namespace() or "jiten").casefold()
+        except Exception:  # noqa: BLE001 - no reader service yet: Jiten, as before
+            return "jiten"
+        return namespace if namespace in {"jiten", "jpdb"} else "jiten"
+
     def study_word(self, value: dict[str, Any]) -> dict[str, Any]:
         api = self.api
         word, reading = int(value.get("wordId") or 0), int(value.get("readingIndex") or 0)
         if word <= 0:
             raise MediaError("No dictionary entry for this word")
+        if self._study_namespace() == "jpdb":
+            # A jpdb word (vid, sid): asked as a Jiten word it showed another word's meanings.
+            cards = api.light_novels.jpdb_words([(word, reading)])
+            return self._word_view(
+                word, reading, dict(cards[0]) if cards else {}, {}, str(value.get("surface") or "")
+            )
         detail = dict(api.study_word({"wordId": word, "readingIndex": reading}) or {})
         try:
             live = api.study_state({"word_id": word, "reading_index": reading}) or {}
@@ -2803,7 +2866,16 @@ class IPhoneMedia:
         pairs = _pairs(value.get("pairs"), _WORDS_PER_REQUEST)
         if not pairs:
             return {"items": []}
-        cards = self.api.study_words([{"wordId": word, "readingIndex": reading} for word, reading in pairs])
+        if self._study_namespace() == "jpdb":
+            by_pair = {
+                (int(card.get("wordId") or 0), int(card.get("readingIndex") or 0)): card
+                for card in self.api.light_novels.jpdb_words(pairs)
+            }
+            cards = [by_pair.get(pair) for pair in pairs]
+        else:
+            cards = self.api.study_words(
+                [{"wordId": word, "readingIndex": reading} for word, reading in pairs]
+            )
         items = []
         for (word, reading), card in zip(pairs, cards or []):
             detail = dict(card or {})
@@ -2858,6 +2930,72 @@ class IPhoneMedia:
             "inDeck": bool(decks) if isinstance(decks, list) else None,
             "complete": bool(detail.get("dictionary_complete")),
         }
+
+    def _study_keys(self) -> dict[str, str]:
+        try:
+            settings = self.api.light_novels.settings()
+        except Exception:  # noqa: BLE001 - no reader service yet: no keys
+            return {}
+        return {
+            "jiten": str(getattr(settings, "jiten_api_key", "") or "").strip(),
+            "jpdb": str(getattr(settings, "jpdb_api_token", "") or "").strip(),
+        }
+
+    def _study_key_prints(self) -> dict[str, str]:
+        from .review_providers import credential_account_key
+
+        return {
+            provider: credential_account_key(provider, key) for provider, key in self._study_keys().items()
+        }
+
+    def study_key(self, value: dict[str, Any], device: str = "") -> dict[str, Any]:
+        """The Mac's Jiten or jpdb key for a paired phone (its Keychain), so it can study while the
+        Mac cannot be reached. Only over the paired, pinned connection; the key is never logged."""
+        from .review_providers import credential_account_key
+
+        provider = str(value.get("provider") or "").casefold()
+        if provider not in {"jiten", "jpdb"}:
+            raise MediaError("Unknown study provider")
+        key = self._study_keys().get(provider, "")
+        if not key:
+            raise MediaError(f"The Mac has no {'Jiten' if provider == 'jiten' else 'jpdb'} key")
+        self._log("EVENT iphone_study_key_sent provider=%s device=%s", provider, str(device or "")[:12])
+        return {"provider": provider, "key": key, "fingerprint": credential_account_key(provider, key)}
+
+    def study_direct(self, value: dict[str, Any]) -> dict[str, Any]:
+        """Grades the phone sent itself to Jiten or jpdb while the Mac was away (its own key).
+
+        Nothing is sent again: the Mac forgets its cached state of those words (asked again when
+        shown, so its colours and the phone's next texts are not the state from before) and logs
+        them. Every row is answered at once; a row it cannot read is skipped."""
+        rows = value.get("grades") if isinstance(value.get("grades"), list) else []
+        reader = getattr(self.api, "light_novels", None)
+        accepted = 0
+        for row in rows[:500]:
+            if not isinstance(row, dict):
+                continue
+            provider = str(row.get("provider") or "").casefold()
+            try:
+                word, reading = int(row.get("wordId") or 0), int(row.get("readingIndex") or 0)
+            except (TypeError, ValueError):
+                continue
+            if provider not in {"jiten", "jpdb"} or word <= 0 or reading < 0:
+                continue
+            if provider == "jiten" and reader is not None:
+                try:
+                    reader.invalidate_jiten_live_state(word, reading)
+                except Exception:  # noqa: BLE001 - only a cache: the state comes fresh later anyway
+                    pass
+            accepted += 1
+            self._log(
+                "EVENT iphone_direct_grade provider=%s word=%s reading=%s grade=%s outcome=%s",
+                provider,
+                word,
+                reading,
+                str(row.get("grade") or "")[:16],
+                str(row.get("outcome") or "")[:16],
+            )
+        return {"ok": True, "accepted": accepted}
 
     def study_states(self, value: dict[str, Any]) -> dict[str, Any]:
         """Live Jiten states for words already on screen: rows [wordId, readingIndex, state, flags]."""
@@ -2914,7 +3052,8 @@ class IPhoneMedia:
             "deck_id": str(value.get("deckId") or ""),
             "sentence": str(value.get("sentence") or "")[:1000],
             "attempt_id": attempt,
-            "id_namespace": "jiten",
+            # jpdb IDs with jpdb as the provider: the Mac refused every grade of them as "jiten".
+            "id_namespace": self._study_namespace(),
         }
         if action == "review":
             payload["grade"] = str(value.get("grade") or "")
@@ -2994,12 +3133,7 @@ class IPhoneMedia:
     # ------------------------------------------------------------- review gate
     @staticmethod
     def _kana(text: str) -> str:
-        def replace(match: re.Match) -> str:
-            base, reading = match.group(1), match.group(2)
-            prefix = re.match(r"^[^\u3400-\u9fff々〆ヵヶ]*", base).group(0)
-            return prefix + reading
-
-        return re.sub(r"([^\[\]]+)\[([^\]]+)\]", replace, str(text or ""))
+        return ruby_reading(text)
 
     @classmethod
     def _gate_card(cls, card: dict[str, Any]) -> dict[str, Any]:
@@ -3091,6 +3225,82 @@ class IPhoneMedia:
             time.sleep(wait)
         return self._gate_view(result)
 
+    def import_library_file(self, path: Path) -> dict[str, Any]:
+        """A file added on the phone, imported as a file dropped on the Mac's window is: an
+        EPUB as a light novel, a CBZ as a manga volume (kept in Pudge's manga imports folder,
+        as a volume packed on the Mac is). A light novel whose title is already in the library
+        with other contents is kept beside it (the window asks; the phone cannot)."""
+        api = self.api
+        source = Path(path)
+        moved: Path | None = None
+        if source.suffix.casefold() in {".cbz", ".zip"}:
+            folder = Path(api.manga.imports_dir)
+            folder.mkdir(parents=True, exist_ok=True)
+            target = folder / source.name
+            number = 2
+            while target.exists() and not filecmp.cmp(target, source, shallow=False):
+                target = folder / f"{source.stem} ({number}){source.suffix}"
+                number += 1
+            if target.exists():
+                source.unlink()  # the same volume again: the copy already there
+            else:
+                shutil.move(str(source), str(target))
+                moved = target
+            source = target
+        try:
+            result = api.import_dropped_paths([str(source)])
+        except Exception:
+            if moved is not None:
+                shutil.move(str(moved), str(path))  # back for another try; not left in the imports folder
+            raise
+        if moved is not None and not (result.get("imports") or []):
+            moved.unlink(missing_ok=True)  # not a volume (no pages, encrypted): not kept as one
+        imports = [
+            {
+                "kind": str(item.get("kind") or ""),
+                "title": str(item.get("title") or source.stem),
+                "status": str(item.get("status") or "new"),
+            }
+            for item in result.get("imports") or []
+        ]
+        for conflict in result.get("ln_conflicts") or []:
+            kept = api.light_novel_resolve_import_conflict(str(conflict.get("token") or ""), "keep_both")
+            book = kept.get("book") if isinstance(kept.get("book"), dict) else {}
+            if kept.get("ok") and book:
+                imports.append(
+                    {
+                        "kind": "light_novel",
+                        "title": str(book.get("title") or source.stem),
+                        "status": "kept_both",
+                    }
+                )
+        failed = [
+            {"name": str(item.get("name") or source.name), "error": str(item.get("error") or "")}
+            for item in result.get("failed") or []
+        ]
+        logger = getattr(api, "logger", None)
+        if logger is not None:
+            logger.info(
+                "DONE step=iphone.library_import name=%r imports=%s failed=%s",
+                source.name,
+                [(item["kind"], item["status"]) for item in imports],
+                len(failed),
+            )
+        if not imports and not failed:
+            failed.append({"name": source.name, "error": "Nothing in this file could be added"})
+        return {"imports": imports, "failed": failed}
+
+    def gate_undo(self, episode_id: int, value: dict[str, Any]) -> dict[str, Any]:
+        """The previous card's grade taken back (Undo, as on the Mac): it counts no more and
+        the card is reviewed again."""
+        row = self._episode_row(episode_id)
+        result = self.api.review_gate_undo(
+            str(row["video_path"]),
+            int(value.get("wordId") or 0),
+            int(value.get("readingIndex") or 0),
+        )
+        return self._gate_view(result)
+
     # ---------------------------------------------------------- stats/planning
     def _mac_idle(self) -> bool:
         """Background rebuilds wait for energy saving, heat and the player in front."""
@@ -3103,26 +3313,9 @@ class IPhoneMedia:
 
     def _stats_stamp(self) -> str:
         """Changes when anything the phone's Statistics are built from changes (and each day)."""
-        from .consumption_statistics import (
-            STATISTICS_POLICY_VERSION,
-            VOLUME_POLICY_VERSION,
-            system_local_timezone_label,
-        )
+        from .statistics_cache import statistics_stamp
 
-        parts = [
-            STATISTICS_POLICY_VERSION,
-            VOLUME_POLICY_VERSION,
-            time.strftime("%Y-%m-%d"),
-            system_local_timezone_label(),
-        ]
-        with self.service.db.connect() as conn:
-            for sql in _STATS_STAMP_QUERIES:
-                try:
-                    row = conn.execute(sql).fetchone()
-                    parts.append("/".join(str(value) for value in tuple(row)))
-                except Exception:  # noqa: BLE001 - a table missing in an older database
-                    parts.append("-")
-        return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:32]
+        return statistics_stamp(self.service.db)
 
     def stats(self, period: str) -> dict[str, Any]:
         period = period if period in _STATS_PERIODS else "30d"

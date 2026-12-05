@@ -3205,7 +3205,14 @@ class AnimeManager:
                 continue
             if not self._path_within(resolved, tuple(extra_roots)):
                 continue
+            # A watched or dropped folder can hold the library root (~/Movies around
+            # ~/Movies/Pudge): the library's own files are not that folder's to judge.
+            if self._path_within(resolved, (main_root,)):
+                continue
             if stale.media_id is None or stale.state == "watched" or stale.watched_at:
+                continue
+            # The person chose this file's entry (Identify…): their choice stands.
+            if user_episode_identity(self.db, resolved) is not None:
                 continue
             if float(stale.playback_position or 0.0) > 0.0:
                 continue
@@ -3493,7 +3500,8 @@ class AnimeManager:
                     recursive=self.config.library.recursive,
                     ffprobe=self.config.tools.ffprobe,
                     ffmpeg=self.config.tools.ffmpeg,
-                    excluded_paths=excluded,
+                    # The library root inside a watched folder was scanned as the library.
+                    excluded_paths=(*excluded, main_root),
                     pipeline_cache_config=self.config,
                     anime_resolver=resolve_external,
                     media_episode_resolver=lambda anime, release: self._media_episode_from_release(
@@ -3532,7 +3540,7 @@ class AnimeManager:
                         continue
                     if not self._path_within(resolved, tuple(extra_roots)):
                         continue
-                    if resolved in matched_external_paths:
+                    if resolved in matched_external_paths or self._path_within(resolved, (main_root,)):
                         continue
                     managed_download = (
                         self.db.download_by_hash(stale.torrent_hash) if stale.torrent_hash else None
@@ -4285,13 +4293,40 @@ class AnimeManager:
             # A failed numbering lookup is not repeated by automatic searches for a while.
             with automatic_numbering_lookups(automatic):
                 alternative_episodes, alternative_titles = self._release_episode_context(anime, episode)
-        numbering_context = (
-            resolve_episode_numbering(
+        numbering_context = None
+        if episode is not None and episode >= 1 and is_split_stage(anime):
+            numbering_context = resolve_episode_numbering(
                 anime, int(episode), self.config, self.logger, db=self.db, allow_network=False
             )
-            if episode is not None and episode >= 1 and is_split_stage(anime)
-            else None
-        )
+        elif episode is not None and episode >= 1:
+            # A later part counted on in its TVDB season ("S2 - 13" for Part 2 episode 1)
+            # is matched with that season's marker only.
+            try:
+                numbering = resolve_episode_numbering(
+                    anime, int(episode), self.config, self.logger, db=self.db, allow_network=False
+                )
+            except Exception as exc:  # noqa: BLE001 - only an extra numbering to accept
+                self.logger.warning(
+                    "SKIP step=release.season_alias media_id=%s error=%r", media_id, str(exc)[:200]
+                )
+            else:
+                if numbering.status == "resolved" and any(
+                    int(season) > 1 and int(number) != int(episode)
+                    for _source, season, number in numbering.season_aliases
+                ):
+                    numbering_context = numbering
+        if batch and episode is None:
+            # A later part's pack numbered on from the earlier ones ("S2 (13-24) [Batch]"):
+            # its first episode's numbering tells which range is this whole entry.
+            try:
+                numbering_context = resolve_episode_numbering(
+                    anime, 1, self.config, self.logger, db=self.db, allow_network=False
+                )
+            except Exception as exc:  # noqa: BLE001 - only a bonus for continued packs
+                self.logger.warning(
+                    "SKIP step=release.batch_numbering media_id=%s error=%r", media_id, str(exc)[:200]
+                )
+                numbering_context = None
         seadex = self._seadex_for_search(media_id, automatic=automatic)
         common_kwargs = {
             "alternative_episodes": alternative_episodes,
@@ -4877,9 +4912,12 @@ class AnimeManager:
                 )
                 if existing_any is None:
                     continue
-                existing_any.media_episode = episode
-                existing_any.episode = episode
-                existing_any.release_episode = selected_release_episode
+                if batch or not existing_any.is_batch:
+                    # A pack holding this episode stays a pack: one episode's number on its
+                    # row would stay there for good (upsert_download keeps the first one).
+                    existing_any.media_episode = episode
+                    existing_any.episode = episode
+                    existing_any.release_episode = selected_release_episode
                 existing_any.raw["backend"] = backend_name
                 existing_any.raw["_release_numbering"] = numbering_metadata
                 self.db.upsert_download(existing_any)
@@ -4918,9 +4956,11 @@ class AnimeManager:
                 hash_only=hash_only,
             )
             if existing is not None:
-                existing.media_episode = episode
-                existing.episode = episode
-                existing.release_episode = selected_release_episode
+                own_numbers = batch or not existing.is_batch
+                if own_numbers:
+                    existing.media_episode = episode
+                    existing.episode = episode
+                    existing.release_episode = selected_release_episode
                 existing.raw["_release_numbering"] = numbering_metadata
                 repaired = False
                 repair = getattr(client, "repair_stalled_release", None)
@@ -4954,9 +4994,10 @@ class AnimeManager:
                         )
                         if refreshed is not None:
                             existing = refreshed
-                existing.media_episode = episode
-                existing.episode = episode
-                existing.release_episode = selected_release_episode
+                if own_numbers:
+                    existing.media_episode = episode
+                    existing.episode = episode
+                    existing.release_episode = selected_release_episode
                 self.db.upsert_download(existing)
                 state = str(existing.state or "").casefold()
                 if (
@@ -7424,7 +7465,11 @@ class AnimeManager:
             self._validated_release_identity(self.db.get_anime(media_id), release, episode, batch)
             # Never hijack/delete a torrent that was already present before this race.
             if release.info_hash:
-                existing = client.torrent_status(release.info_hash)
+                # lookup_torrent raises when qBittorrent could not be asked: torrent_status
+                # took a timed-out lookup for "not there", and add_release then adopted
+                # (and a lost race deleted) the user's own torrent.
+                lookup = getattr(client, "lookup_torrent", None) or client.torrent_status
+                existing = lookup(release.info_hash)
                 if existing is not None:
                     self.logger.info(
                         "SKIP step=torrent.race_add reason=already_present hash=%s title=%r",
@@ -7654,7 +7699,11 @@ class AnimeManager:
             )
             if existing_request is not None:
                 snapshot = client.torrent_status(existing_request.torrent_hash)
-                if self._torrent_race_is_alive(snapshot):
+                # A pack that may hold this one episode is the pack's request, not a stalled
+                # copy of this one: it is never deleted to get the episode (add_release keeps
+                # it as the episode's download too), alive or not.
+                covering_pack = bool(existing_request.is_batch) and not batch
+                if covering_pack or self._torrent_race_is_alive(snapshot):
                     matched = next(
                         (
                             release
@@ -7671,10 +7720,15 @@ class AnimeManager:
                             title=existing_request.name or pool[0].title,
                         )
                     self.logger.info(
-                        "DONE step=torrent.race_existing_live hash=%s title=%r",
+                        "DONE step=torrent.race_existing_%s hash=%s title=%r",
+                        "pack" if covering_pack else "live",
                         existing_request.torrent_hash,
                         existing_request.name,
                     )
+                    if covering_pack:
+                        self._record_duplicate_block(
+                            media_id, episode, batch, existing_request, "qbittorrent"
+                        )
                     self.download_intents.update(
                         media_id,
                         episode,
@@ -8445,6 +8499,9 @@ class AnimeManager:
     def prioritize_nearest_episodes(self) -> int:
         """Several episodes of one anime downloading: the one nearest to the next to watch goes
         first in the torrent client's queue (and takes a slot from a farther one in aria2)."""
+        if not self.downloads_enabled():
+            # Torrents Off: reordering starts aria2 (and resumes its session) for nothing.
+            return 0
         groups: dict[int, list[DownloadItem]] = {}
         for item in self.db.downloads():
             if (
@@ -8670,7 +8727,11 @@ class AnimeManager:
         raw = str(item.published or "").strip()
         if raw:
             try:
-                published = email.utils.parsedate_to_datetime(raw).timestamp()
+                # Nyaa writes "-0000" (UTC, no zone named): a naive time, not local time.
+                parsed = email.utils.parsedate_to_datetime(raw)
+                published = (
+                    parsed if parsed.tzinfo else parsed.replace(tzinfo=datetime.timezone.utc)
+                ).timestamp()
             except (TypeError, ValueError, IndexError):
                 try:
                     stamp = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
@@ -9230,6 +9291,10 @@ class AnimeManager:
                 episode = int(current.episode or 0)
                 if episode <= 0 or self.db.has_pending_upgrade(anime.media_id, episode):
                     continue
+                if int(current.last_episode or episode) > episode:
+                    # A double episode ("01-02"): a single-episode upgrade would retire the
+                    # only copy of the second one.
+                    continue
                 download = self.db.download_by_hash(current.torrent_hash)
                 if download is None or download.is_batch:
                     continue
@@ -9447,7 +9512,10 @@ class AnimeManager:
         Kusuriya no Hitorigoto S3 #3: neither copy had Japanese subtitles yet (Jimaku had
         none), so the old one was "kept until the upgrade has subtitles" and both stayed on
         disk. A current copy without subtitles loses nothing to a complete better release.
+        Never one holding an episode the replacement does not (a double "01-02" for "01").
         """
+        if not self._holds_no_more_episodes(old_episode, new_episode):
+            return False
         if self._upgrade_replacement_ready(new_episode):
             return True
         if new_episode is None or not new_episode.video_path.is_file():
@@ -9460,6 +9528,14 @@ class AnimeManager:
         if download is None or not download_complete(download):
             return False
         return old_episode is None or old_episode.state not in {"ready", "watched"}
+
+    @staticmethod
+    def _holds_no_more_episodes(old: LibraryEpisode | None, new: LibraryEpisode | None) -> bool:
+        """``old`` holds no episode past ``new``'s last one (both known), so it may go for it."""
+        if old is None or new is None:
+            return True
+        old_last, new_last = old.last_episode, new.last_episode
+        return old_last is None or new_last is None or int(old_last) <= int(new_last)
 
     def finalize_ready_upgrades(self) -> int:
         """Replace old managed files only after the new episode is fully ready."""
@@ -9609,6 +9685,8 @@ class AnimeManager:
             for loser in losers:
                 if self.db.episode_count_for_torrent(loser.torrent_hash) != 1:
                     continue
+                if not self._holds_no_more_episodes(loser, winner):
+                    continue  # the only copy of an episode the winner does not hold
                 download = self.db.download_by_hash(loser.torrent_hash)
                 if download is not None and download.is_batch:
                     continue
@@ -14927,8 +15005,14 @@ class AnimeManager:
     @staticmethod
     def _delete_confirmed_torrent(client: Any, torrent_hash: str, *, delete_files: bool) -> None:
         client.delete(torrent_hash, delete_files=delete_files)
-        status = getattr(client, "torrent_status", None)
-        if not callable(status) or status(torrent_hash) is not None:
+        # lookup_torrent raises when qBittorrent could not be asked: torrent_status took a
+        # failed lookup for "removed".
+        status = getattr(client, "lookup_torrent", None) or getattr(client, "torrent_status", None)
+        try:
+            still_there = not callable(status) or status(torrent_hash) is not None
+        except Exception as exc:  # no answer: the removal is not confirmed
+            raise ManagerError(err("manager.torrentRemovalUnconfirmed", hash=torrent_hash)) from exc
+        if still_there:
             raise ManagerError(err("manager.torrentRemovalUnconfirmed", hash=torrent_hash))
 
     # Returned when a torrent's own file list could not be read: every caller keeps it.
@@ -15115,13 +15199,17 @@ class AnimeManager:
         doomed = {str(video) for video in videos}
         clients = self.torrent_clients()
         try:
-            for _name, client in clients:
+            for name, client in clients:
+                if name == "aria2" and self._aria2_idle_stopped(client):
+                    continue  # the sidecar stopped itself: it fetches nothing again
                 try:
-                    snapshot = self._torrent_snapshot(client, torrent_hash)
-                except Exception:  # noqa: BLE001
-                    snapshot = None
-                if snapshot is None:
-                    continue  # not in this client (or it is stopped): nothing to fetch again
+                    snapshot = self._strict_torrent_status(client, torrent_hash)
+                except Exception as exc:  # noqa: BLE001 - "could not ask" is never "not there"
+                    # A closed or unanswering qBittorrent still holds the pack: its files go
+                    # once it took the deselection, never while it may fetch them again.
+                    raise ManagerError(f"{name}: {exc}") from exc
+                if not isinstance(snapshot, dict):
+                    continue  # not in this client: nothing to fetch again
                 self._deselect_deleted_files(client, torrent_hash, doomed, download, snapshot)
         finally:
             for _name, client in clients:
@@ -15146,24 +15234,45 @@ class AnimeManager:
         deselected (the caller deletes the file). Raises when the client failed.
         """
         doomed = {str(video)} if video is not None else set()
-        holders = [client for client in clients if self._torrent_snapshot(client, torrent_hash) is not None]
         removed = True
-        for client in holders or clients[:1]:
-            snapshot = self._torrent_snapshot(client, torrent_hash)
-            kept = (
-                self._torrent_files_kept_on_disk(client, torrent_hash, download, doomed, snapshot)
-                if holders
-                else []
-            )
-            if kept == [self._TORRENT_FILES_UNKNOWN]:
-                # File list unreadable: never "with files"; the caller deletes ``video``.
-                client.delete(torrent_hash, delete_files=False)
-                continue
-            if kept:
-                self._deselect_deleted_files(client, torrent_hash, doomed, download, snapshot)
-                removed = False
-                continue
-            client.delete(torrent_hash, delete_files=True)
+        started: list[Any] = []
+        try:
+            holders: list[tuple[Any, dict[str, Any] | None]] = []
+            for client in clients:
+                if self._aria2_idle_stopped(client):
+                    # aria2 stopped itself after idle minutes (seeding off): asking it failed
+                    # every pass and both copies stayed. Started for the removal when its
+                    # records hold this torrent, as _delete_owned_torrent does.
+                    known = getattr(client, "known_offline", None)
+                    if not (callable(known) and known(torrent_hash)):
+                        continue
+                    self._torrent_network_start(client, "ensure_running")
+                    started.append(client)
+                # Raises when the client could not be asked: never "with files" on a guess.
+                snapshot = self._strict_torrent_status(client, torrent_hash)
+                if snapshot is not None:
+                    holders.append((client, snapshot if isinstance(snapshot, dict) else None))
+            for client, snapshot in holders:
+                kept = self._torrent_files_kept_on_disk(client, torrent_hash, download, doomed, snapshot)
+                if kept == [self._TORRENT_FILES_UNKNOWN]:
+                    # File list unreadable: never "with files"; the caller deletes ``video``.
+                    client.delete(torrent_hash, delete_files=False)
+                    continue
+                if kept:
+                    self._deselect_deleted_files(client, torrent_hash, doomed, download, snapshot)
+                    removed = False
+                    continue
+                client.delete(torrent_hash, delete_files=True)
+        except ManagerError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the caller keeps both copies for the next pass
+            raise ManagerError(str(exc)) from exc
+        finally:
+            for client in started:
+                try:
+                    client.stop_when_idle()
+                except Exception as exc:  # noqa: BLE001 - the regular idle stop retries
+                    self.logger.warning("SKIP step=upgrade.aria2_idle_stop error=%r", str(exc))
         return removed
 
     def _delete_owned_torrent(
@@ -15934,6 +16043,11 @@ class AnimeManager:
                         score += 35
                 except (OSError, RuntimeError):
                     pass
+                if not score:
+                    # Not where the torrent put its files: another copy of the episode (the
+                    # person's own, outside the library). Its hash would make that file
+                    # Pudge's to delete.
+                    continue
                 if media_id is not None and item.media_id == media_id:
                     score += 30
                 if episode is not None and item.episode == episode:
@@ -16679,6 +16793,12 @@ class AnimeManager:
         """Prepare again unwatched episodes timed to an English (or other non-Japanese) track
         on clocks a few seconds apart, before the small-cut step (once)."""
         return subtitle_migrations.run_rule(self, "small_cuts")
+
+    @_reusing_db_connection
+    def _requeue_after_final_steps_update(self) -> int:
+        """Prepare again Ready episodes prepared by other versions of the steps after the
+        alignment (each time those versions change; manual selections are left alone)."""
+        return subtitle_migrations.run_rule(self, "final_steps")
 
     @_reusing_db_connection
     def _requeue_staircase_speech(self) -> int:

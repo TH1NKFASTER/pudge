@@ -1377,8 +1377,11 @@ def _jimaku_episode_aliases(
         return ()
     if has_external_rules(anime, config):
         # Exact piecewise rules first; the single graph offset below would
-        # apply episode 1's offset to every episode.
-        return episode_aliases_for_hint(anime, int(requested_episode), config, logger, allow_network=False)
+        # apply episode 1's offset to every episode. A season-local number the
+        # rules keep as it is ("Black Clover 2nd Season" is TVDB season 2) asks
+        # the relation chain for its absolute form, also online: Jimaku numbers
+        # that season on from the first one's 170 episodes (episode 8 is 178).
+        return episode_aliases_for_hint(anime, int(requested_episode), config, logger, allow_network=True)
     graph_offset = _cached_relation_graph_episode_offset(anime, config)
     if graph_offset is not None:
         aliases = aliases_from_offset(anime, int(requested_episode), graph_offset)
@@ -1561,15 +1564,29 @@ def _find_online_subtitles(
 
         def episode_files(entry: JimakuEntry) -> list:
             if entry.id not in files_by_entry:
-                files_by_entry[entry.id] = (
-                    jimaku.files_for_episode(
-                        entry.id,
-                        requested_episode,
-                        alternative_episodes=episode_aliases,
+                try:
+                    files_by_entry[entry.id] = (
+                        jimaku.files_for_episode(
+                            entry.id,
+                            requested_episode,
+                            alternative_episodes=episode_aliases,
+                        )
+                        if episode_aliases
+                        else jimaku.files_for_episode(entry.id, requested_episode)
                     )
-                    if episode_aliases
-                    else jimaku.files_for_episode(entry.id, requested_episode)
-                )
+                except (JimakuKeyRejected, JimakuRateLimited):
+                    raise
+                except JimakuError as exc:
+                    # One entry's file list failing (an entry deleted or merged on Jimaku
+                    # while the search is still cached: 404) no longer ends the lookup:
+                    # the other entries are still tried.
+                    logger.warning(
+                        "SKIP step=jimaku.entry_files video=%s entry_id=%s error=%r",
+                        video.name,
+                        entry.id,
+                        str(exc)[:300],
+                    )
+                    files_by_entry[entry.id] = []
             return files_by_entry[entry.id]
 
         entries_by_name = []
@@ -1713,6 +1730,13 @@ def _find_online_subtitles(
                 prefer_srt=config.matching.prefer_srt,
                 expected_airing_at=expected_airing_at,
                 alternative_episodes=episode_aliases,
+                own_titles=(
+                    tuple(anime.titles or ())
+                    if anime is not None
+                    and entry.anilist_id is not None
+                    and int(entry.anilist_id) == int(anime.id)
+                    else ()
+                ),
             )
             if verbose:
                 for item in files[:20]:
@@ -3328,7 +3352,9 @@ def process_video(
                 and resolved_end[1] == tracking_episode + 1
             ):
                 tracking_episode_end = resolved_end[1]
-                boundary_value = getattr(args, "part_boundary", None)
+                # The boundary worked out in this run when none was passed (a run without
+                # --fast-play counted episode 1 at half the file).
+                boundary_value = getattr(args, "part_boundary", None) or double_boundary
                 tracking_boundary = float(boundary_value) if boundary_value and boundary_value > 0 else None
         tracking_file = create_tracking_file(
             config.paths.cache_dir,

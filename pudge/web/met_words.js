@@ -17,7 +17,7 @@
   const wordKey = word => `${Number(word.word_id)}:${Number(word.reading_index)}`;
 
   function listHtml() {
-    return g.PudgeWordLists.rowsHtml(state.words, {checked: false});
+    return g.PudgeWordLists.rowsHtml(state.words, {checked: false, backend: String(state.data?.backend || 'jiten')});
   }
   function renderList() {
     const list = host()?.querySelector('[data-met-words-list]');
@@ -52,22 +52,20 @@
       return;
     }
     const toggle = `<label class="stats-met-toggle"><input type="checkbox" id="statsMetHideNames"${state.hideNames ? ' checked' : ''}> ${esc(tr('stats.met.hideNames'))}</label>`;
-    const refresh = `<button type="button" data-met-words-refresh${state.loading || state.checking ? ' disabled' : ''}>${esc(tr('stats.met.refresh'))}</button>`;
     const more = data.has_more ? `<button type="button" data-met-words-more${state.loading ? ' disabled' : ''}>${esc(tr('stats.met.showMore'))}</button>` : '';
     const summary = `<div class="stats-muted">${esc(tr('stats.met.summary', {shown: state.words.length, total: g.PudgeI18n.number(Number(data.candidates || 0))}))}</div>`;
     const body = state.words.length
       ? `<div class="stats-met-list" data-met-words-list>${listHtml()}</div>
-         <div class="stats-met-actions">${more}</div>
-         ${g.PudgeWordLists.addControlsHtml(state.decks?.decks || [], state.decks?.preferred || '')}`
+         ${g.PudgeWordLists.addControlsHtml(state.decks?.decks || [], state.decks?.preferred || '', {backend: String(data.backend || 'jiten'), before: more})}`
       : `<div class="stats-muted" data-met-words-empty>${esc(tr('stats.met.none'))}</div>`;
-    root.innerHTML = `${head}<div class="stats-met-controls">${toggle}${refresh}</div>${summary}${notesHtml(data)}${body}`;
+    // The check with Jiten runs by itself when the list is loaded (no button to press again).
+    root.innerHTML = `${head}<div class="stats-met-controls">${toggle}</div>${summary}${notesHtml(data)}${body}`;
     root.querySelector('#statsMetHideNames')?.addEventListener('change', event => {
       state.hideNames = !!event.target.checked;
       try { g.localStorage?.setItem(HIDE_KEY, state.hideNames ? '1' : '0'); } catch (_) { /* a preference only */ }
       load(false);
     });
     root.querySelector('[data-met-words-more]')?.addEventListener('click', () => { state.limit += PAGE; load(false); });
-    root.querySelector('[data-met-words-refresh]')?.addEventListener('click', () => { state.checks = 0; load(true); });
     g.PudgeWordLists.bindAdd(root, () => state.words, String(data.backend || 'jiten'), done => {
       state.words = state.words.filter(word => !done.includes(word));
       state.data = {...state.data, candidates: Math.max(0, Number(state.data.candidates || 0) - done.length)};

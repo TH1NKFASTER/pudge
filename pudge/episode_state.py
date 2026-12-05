@@ -112,7 +112,8 @@ def transition_episode_state(
             EpisodeState.WAITING_SUBTITLES,
         }:
             return old
-    if trigger in {"subtitle_ready", "bitmap_detected"} and old in {
+    # A restore after a subtitle upgrade (a list of states read earlier) never undoes a watch.
+    if trigger in {"subtitle_ready", "bitmap_detected", "subtitle_upgrade_restore"} and old in {
         EpisodeState.WATCHED,
         EpisodeState.DROPPED,
     }:

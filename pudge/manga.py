@@ -77,8 +77,9 @@ _LOGGER = logging.getLogger(__name__)
 # Two requests at once never make two alignment stores (two workers) for one service.
 _ALIGN_STORE_LOCK = threading.Lock()
 
-# Compression methods zipfile can read; Deflate64 (9) and others raise NotImplementedError.
-_READABLE_ZIP_METHODS = {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED, zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA}
+# Compression methods read with a bounded size (archive_limits): Deflate64 (9) and others
+# raise NotImplementedError, and nothing bounds what an LZMA or BZIP2 read unpacks to.
+_READABLE_ZIP_METHODS = {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}
 
 
 def read_page_member(archive: Any, name: str, *, budget: ArchiveBudget | None = None) -> bytes:
@@ -226,6 +227,21 @@ def _folder_source(path: Path) -> bool:
     except OSError:
         pass
     return path.suffix.casefold() not in _ARCHIVE_SUFFIXES
+
+
+def _webp_size(head: bytes) -> tuple[int, int] | None:
+    """A WebP's size from its first chunk header (VP8, VP8L or VP8X), None for other images."""
+    if len(head) < 30 or head[:4] != b"RIFF" or head[8:12] != b"WEBP":
+        return None
+    kind = head[12:16]
+    if kind == b"VP8X":
+        return 1 + int.from_bytes(head[24:27], "little"), 1 + int.from_bytes(head[27:30], "little")
+    if kind == b"VP8 ":
+        return int.from_bytes(head[26:28], "little") & 0x3FFF, int.from_bytes(head[28:30], "little") & 0x3FFF
+    if kind == b"VP8L" and head[20] == 0x2F:
+        b0, b1, b2, b3 = head[21:25]
+        return 1 + (((b1 & 0x3F) << 8) | b0), 1 + (((b3 & 0x0F) << 10) | (b2 << 2) | ((b1 & 0xC0) >> 6))
+    return None
 
 
 class _FolderPages:
@@ -675,9 +691,24 @@ class MangaService:
     def series_key(value: str) -> str:
         return _manga_series_key(value)
 
+    def _row_series_key(self, row: Any) -> str:
+        """The series a volume is shown in, hand-made corrections included: removing or linking
+        a series by the title's own key took a volume moved to another series along."""
+        return str(
+            self.shelf_metadata(int(row["id"]), str(row["title"] or ""), str(row["path"] or ""))["series_key"]
+        )
+
+    def series_member_ids(self, book_id: int) -> list[int]:
+        """The volumes shown in the same series as ``book_id`` (itself included)."""
+        selected = self._book(int(book_id))
+        key = self._row_series_key(selected)
+        with self.db.connect() as conn:
+            rows = conn.execute("SELECT id,title,path FROM manga_books").fetchall()
+        return [int(row["id"]) for row in rows if self._row_series_key(row) == key] or [int(book_id)]
+
     def _inherit_series_anilist(self, book_id: int) -> bool:
         row = self._book(int(book_id))
-        key = _manga_series_key(str(row["title"] or Path(str(row["path"] or "")).stem))
+        key = self._row_series_key(row)
         if not key or row["anilist_id"] is not None:
             return False
         with self.db.connect() as conn:
@@ -686,11 +717,7 @@ class MangaService:
                 (int(book_id),),
             ).fetchall()
             match = next(
-                (
-                    item
-                    for item in rows
-                    if _manga_series_key(str(item["title"] or Path(str(item["path"] or "")).stem)) == key
-                ),
+                (item for item in rows if self._row_series_key(item) == key),
                 None,
             )
             if match is None:
@@ -712,16 +739,14 @@ class MangaService:
 
     def _propagate_series_anilist(self, book_id: int) -> int:
         row = self._book(int(book_id))
-        key = _manga_series_key(str(row["title"] or Path(str(row["path"] or "")).stem))
+        key = self._row_series_key(row)
         if not key or row["anilist_id"] is None:
             return 0
         changed = 0
         with self.db.connect() as conn:
             siblings = conn.execute("SELECT * FROM manga_books WHERE id<>?", (int(book_id),)).fetchall()
             for sibling in siblings:
-                sibling_key = _manga_series_key(
-                    str(sibling["title"] or Path(str(sibling["path"] or "")).stem)
-                )
+                sibling_key = self._row_series_key(sibling)
                 if sibling_key != key:
                     continue
                 conn.execute(
@@ -747,7 +772,7 @@ class MangaService:
             rows = conn.execute("SELECT * FROM manga_books ORDER BY updated_at DESC,id DESC").fetchall()
             groups: dict[str, list[Any]] = {}
             for row in rows:
-                key = _manga_series_key(str(row["title"] or Path(str(row["path"] or "")).stem))
+                key = self._row_series_key(row)
                 if key:
                     groups.setdefault(key, []).append(row)
 
@@ -1524,16 +1549,7 @@ class MangaService:
         return len(existing_ids)
 
     def remove_series(self, book_id: int) -> int:
-        selected = self._book(int(book_id))
-        selected_key = _manga_series_key(str(selected["title"] or Path(str(selected["path"] or "")).stem))
-        with self.db.connect() as conn:
-            rows = conn.execute("SELECT id,title,path FROM manga_books").fetchall()
-            ids = [
-                int(row["id"])
-                for row in rows
-                if _manga_series_key(str(row["title"] or Path(str(row["path"] or "")).stem)) == selected_key
-            ]
-        return self.remove_books(ids or [int(book_id)])
+        return self.remove_books(self.series_member_ids(int(book_id)))
 
     def _cover_source(self, row: Any) -> tuple[Path, str, str]:
         path = Path(str(row["path"]))
@@ -1573,7 +1589,16 @@ class MangaService:
                 finally:
                     temporary.unlink(missing_ok=True)
             return target
-        except (*_PAGE_IMAGE_ERRORS, KeyError, zipfile.BadZipFile, RuntimeError, NotImplementedError):
+        except (
+            *_PAGE_IMAGE_ERRORS,
+            KeyError,
+            zipfile.BadZipFile,
+            RuntimeError,
+            NotImplementedError,
+            zlib.error,
+            EOFError,
+        ):
+            # A damaged first page (deflate stream cut) left the whole Manga tab failing.
             return None
 
     def _local_cover_data_uri(self, row: Any) -> str:
@@ -1792,14 +1817,10 @@ class MangaService:
         """Remove AniList metadata from every local volume in this series."""
 
         row = self._book(int(book_id))
-        key = _manga_series_key(str(row["title"] or Path(str(row["path"] or "")).stem))
+        key = self._row_series_key(row)
         with self.db.connect() as conn:
             siblings = conn.execute("SELECT * FROM manga_books").fetchall()
-            ids = [
-                int(sibling["id"])
-                for sibling in siblings
-                if _manga_series_key(str(sibling["title"] or Path(str(sibling["path"] or "")).stem)) == key
-            ]
+            ids = [int(sibling["id"]) for sibling in siblings if self._row_series_key(sibling) == key]
             if not ids:
                 ids = [int(book_id)]
             now = time.time()
@@ -2021,10 +2042,24 @@ class MangaService:
 
     @staticmethod
     def _image_size(archive: Any, page_name: str, data: bytes | None = None) -> tuple[int, int] | None:
-        """A page's pixel size from its image header (None: unreadable)."""
+        """A page's pixel size from its image header (None: unreadable). Only the first MiB is
+        read: Pillow reads a whole WebP for its size, and a tiny archive could unpack one page
+        to gigabytes."""
         try:
-            source = io.BytesIO(data) if data is not None else archive.open(page_name)
-            with source, Image.open(source) as source_image:
+            if data is None:
+                getinfo = getattr(archive, "getinfo", None)
+                if callable(getinfo):
+                    info = getinfo(page_name)
+                    if int(getattr(info, "file_size", 0) or 0) > IMAGE_MEMBER_LIMIT:
+                        return None
+                with archive.open(page_name) as handle:
+                    head = handle.read(1 << 20)
+            else:
+                head = bytes(data[: 1 << 20])
+            webp = _webp_size(head)
+            if webp is not None:
+                return webp
+            with Image.open(io.BytesIO(head)) as source_image:
                 width, height = source_image.size
             return int(width), int(height)
         except (
@@ -2236,8 +2271,10 @@ class MangaService:
         if target <= current:
             return self._payload(row)
         with self.db.connect() as conn:
+            # MAX in SQL: a mark from another thread (the iPhone's sync) between the read
+            # above and this write never goes back.
             conn.execute(
-                "UPDATE manga_books SET read_pages=?,updated_at=? WHERE id=?",
+                "UPDATE manga_books SET read_pages=MAX(COALESCE(read_pages,0),?),updated_at=? WHERE id=?",
                 (target, time.time(), int(book_id)),
             )
         return self._payload(self._book(int(book_id)))

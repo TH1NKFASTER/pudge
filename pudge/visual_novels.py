@@ -1252,7 +1252,10 @@ class VisualNovelService:
                         ):
                             self._commit_candidate(generation, candidate_text, candidate_normalized)
                             committed_candidate = candidate_normalized
-                        interval = 3.0 if now - last_change >= 30 else 0.5
+                        # Just after the text changed (a game adding sentence after sentence)
+                        # the next change is looked for sooner: it showed up to half a second late.
+                        quiet = now - last_change
+                        interval = 3.0 if quiet >= 30 else (0.5 if quiet >= 10 else 0.25)
                         image.close()
                         stop_event.wait(interval)
                         continue

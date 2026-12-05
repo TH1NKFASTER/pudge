@@ -321,6 +321,7 @@ def test_spawn_racing_close_is_registered_before_shutdown_snapshot(tmp_path, mon
         Database(tmp_path / "db.sqlite3"), ffprobe="ffprobe", mpv="mpv", cache_dir=tmp_path / "cache"
     )
     service.book = lambda book: {"id": book, "position": 0, "duration": 10}
+    (tmp_path / "audio.wav").write_bytes(b"audio")  # play() refuses files that are not there
     service._file_rows = lambda book: [
         {"file_index": 0, "path": str(tmp_path / "audio.wav"), "start": 0, "end": 10}
     ]

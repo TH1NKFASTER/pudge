@@ -212,7 +212,9 @@ def test_parsers_flag_only_real_packs():
 def test_shana_feed_keeps_a_numbered_sequel_episode():
     title = "[SubsPlease] Kono Subarashii Sekai ni Shukufuku wo! 3 - 05 (1080p) [6A1B2C3D].mkv"
     release = nyaa.parse_rss(rss([(title, GiB_TEXT, 300, True)]))[0]
-    assert release.is_batch  # "3 - 05" is an ascending pair: only the entry tells it apart
+    # A bare title number before a padded episode is no pair (51k nyaa names, 2026-11): the
+    # entry no longer has to tell it apart.
+    assert not release.is_batch
 
     class _Shana:
         def releases(self):

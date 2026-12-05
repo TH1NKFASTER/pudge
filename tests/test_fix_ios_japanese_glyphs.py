@@ -100,7 +100,7 @@ def test_subtitles_keep_the_themes_font_family_with_a_japanese_fallback():
 def test_word_card_and_review_card_use_japanese_fonts():
     study = source(STUDY)
     card = _between(study, "struct WordDetailView: View {", "\n    private func load(")
-    assert ".font(JapaneseType.font(.largeTitle, bold: true))" in card
+    assert ".font(JapaneseType.font(verticalSize == .compact ? .title : .largeTitle, bold: true))" in card
     assert "Text(reading).font(JapaneseType.font(.title3))" in card
     assert ".japaneseTypesetting()" in card
     lookup = _between(study, "struct TextLookupSheet: View {", "private func explainAction")
@@ -108,7 +108,7 @@ def test_word_card_and_review_card_use_japanese_fonts():
     panel = _between(study, "struct BottomPanel<Content: View>: View {", "private var header: some View")
     assert ".japaneseTypesetting()" in panel
     watch = source(WATCH)
-    assert "Text(card.word).font(JapaneseType.font(size: 46, bold: true))" in watch
+    assert "Text(card.word).font(JapaneseType.font(size: wide ? 38 : 46, bold: true))" in watch
     assert "Text(cue.text).font(JapaneseType.font(size: subtitleFontSize, bold: true))" in watch
     assert "Text(card.word).font(.system(" not in watch and "Text(cue.text).font(.system(" not in watch
 
