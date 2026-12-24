@@ -149,11 +149,14 @@ def test_furigana_takes_its_words_colour_and_dimmed_words_keep_a_solid_outline()
     text = _flat(TEXT)
     assert "let ownColor = owner.flatMap { paragraph.tokens[safe: $0] }.flatMap { wordColor($0) }" in text
     assert (
-        "let rubyColor = outline ? UIColor.clear.cgColor : ownColor ?? style.text.withAlphaComponent(0.85).cgColor"
+        "let rubyColor = pass != .fill ? UIColor.clear.cgColor : ownColor ?? style.text.withAlphaComponent(0.85).cgColor"
         in text
     )
     colour = _flat(TEXT, "private func wordColor(_ token: StudyToken) -> CGColor? {", "private func clamp(")
-    assert "if let look = style.subtitleLook { return style.subtitleFill(look.style(token)) }" in colour
+    assert (
+        "if let look = style.subtitleLook { return style.subtitleFill(look.style(token, marks: style.wordMarks)) }"
+        in colour
+    )
     assert "return style.marks == .color ? style.color(for: token).cgColor : nil" in colour
     assert (
         "result.addAttribute(strokeColorKey, value: Self.color(word.outline, opacity: nil), range: range)"
@@ -166,8 +169,8 @@ def test_furigana_takes_its_words_colour_and_dimmed_words_keep_a_solid_outline()
         in fill
     )
     assert (
-        "func stateColor(_ token: StudyToken) -> UIColor { look.color(for: token).flatMap { UIColor(hex: $0) } ?? text }"
-        in text
+        "func stateColor(_ token: StudyToken) -> UIColor { (wordMarks.color(for: token) "
+        "?? look.color(for: token)).flatMap { UIColor(hex: $0) } ?? text }" in text
     )
     assert "WordContrast" not in text
 

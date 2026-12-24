@@ -145,8 +145,43 @@ def test_the_marker_requests_are_optional_for_older_macs() -> None:
     assert "let paragraphOffset: Int; let kind: String" in marker and "var observedAt: Double?" in marker
     saved = _swift(MEDIA, "func saveNovelPosition(", "// MARK: Manga")
     assert 'let route = "/api/v2/media/ln/\\(book)/marker"' in saved
-    assert "as: ReadMarkerResponse.self) else { return nil }" in saved
+    assert "as: ReadMarkerResponse.self)" in saved
     assert "struct ReadMarkerResponse: Decodable { let ok: Bool?; let marker: ReadMarker? }" in media
+
+
+def test_a_volume_finished_or_read_without_the_mac_waits_for_it() -> None:
+    """Finish volume away from the Mac was lost without a word, and so was the place of a volume
+    read from the Mac when it went away (PudgeCore ReadingPlacesTests has the rules)."""
+    finish = _swift(MEDIA, "func finishNovel(", "private func sendNovelFinishes(")
+    # Kept before anything is sent, and shown at once.
+    assert finish.index("novelFinishes.wait(") < finish.index("novels = withFinishes(novels)")
+    assert finish.index("novels = withFinishes(novels)") < finish.index("await sendNovelFinishes(client)")
+    send = _swift(MEDIA, "private func sendNovelFinishes(", "private var readingWaits: Bool")
+    # Told to the Mac or refused by it: gone. Anything else keeps it.
+    assert send.index("where refusal.status < 500") < send.index("if unreachable(error) { return }")
+    assert send.index("continue") < send.index("novelFinishes.settled(item)")
+    assert "await sendNovelFinishes(client)" in _swift(MEDIA, "func sendReadingPositions(", "// MARK: Study")
+    back = _swift(MEDIA, "func reconnected(", "func prefetchHeavyScreens(")
+    assert "|| readingWaits { await refreshReading() }" in back
+    place = _swift(MEDIA, "func saveNovelPosition(", "func saveReadMarker(")
+    assert 'keepUnsentPlace("ln", book, after: error)' in place
+    turned = _swift(MEDIA, "func saveMangaPosition(", "// MARK: Reading on iPhone")
+    assert 'keepUnsentPlace("manga", book, after: error)' in turned
+    reader = _swift(READ, "private func finishVolume()", "private func attachAudio()")
+    assert reader.index("media.saveNovelPosition(") < reader.index("media.finishNovel(")
+    # Both offers of a finished audiobook's light novel work without the Mac too.
+    library = source("ios/Pudge/UI/LibraryScreen.swift")
+    for start in ('Label("Mark light novel read"', 'accessibilityIdentifier("mark-novel-read")'):
+        near = library[library.index(start) - 200 : library.index(start) + 200]
+        assert "macAvailable" not in near, start
+
+
+def test_the_cards_of_downloaded_volumes_show_the_place_read_here() -> None:
+    """Without the Mac they went back to the percentage of the day they were downloaded."""
+    rows = _swift(MEDIA, "func savedNovelItems(", "private func localReadingImage(")
+    assert "listed[record.id] ?? package.item" in rows
+    assert "item.read(chapter: chapter, offset: record.offset ?? 0" in rows
+    assert "item.read(page: page, through: record.readThrough" in rows
 
 
 def test_markers_set_without_the_mac_wait_in_a_queue_with_stable_ids() -> None:

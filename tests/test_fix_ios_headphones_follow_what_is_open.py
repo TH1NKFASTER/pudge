@@ -87,11 +87,13 @@ def test_an_open_episode_forgets_the_book_and_takes_the_headphones() -> None:
     assert "media.app.player.pause()" not in appear
     assert (
         appear.index("video.begin(episodeId: episode.id")
-        < appear.index("video.takeRemoteCommands(title: episode.title, number: episode.number)")
+        < appear.index("video.takeRemoteCommands(title: episode.title, episode: episode.label)")
         < appear.index("video.player.play()")
     )
     take = _between(
-        watch, "    func takeRemoteCommands(title: String, number: Int) {", "    private func remote("
+        watch,
+        "    func takeRemoteCommands(title: String, episode label: String) {",
+        "    private func remote(",
     )
     assert take.index("releaseRemoteTargets()") < take.index("NowPlayingCommands.setEnabled(false)")
     for command in (

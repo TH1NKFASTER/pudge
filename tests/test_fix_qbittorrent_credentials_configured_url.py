@@ -134,3 +134,43 @@ def test_the_message_is_in_both_languages() -> None:
             "error.qbt.webUiElsewhere", url="http://127.0.0.1:8090", configured="http://x:1", app="Pudge"
         )
         assert "http://127.0.0.1:8090" in text and "http://x:1" in text and "{" not in text
+
+
+def test_a_refused_login_is_not_sent_again_by_every_poll(monkeypatch) -> None:
+    """qBittorrent bans the address for an hour after five of them."""
+    logins: list[bytes] = []
+    accepts = b"right"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v2/auth/login":
+            body = request.read()
+            logins.append(body)
+            return httpx.Response(200, text="Ok." if accepts in body else "Fails.")
+        return httpx.Response(200, text="v5.0.4")
+
+    monkeypatch.setattr(QBittorrentClient, "_refused_logins", {})
+    clock = [1000.0]
+    monkeypatch.setattr(qbt_module.time, "monotonic", lambda: clock[0])
+
+    def poll(password: str = "wrong", *, test: bool = False) -> bool:
+        client = _client(monkeypatch, handler, username="me", password=password)
+        client.tries_refused_login = test
+        try:
+            client.login()
+            return True
+        except QBittorrentError:
+            return False
+        finally:
+            client.close()
+
+    for _minute in range(10):
+        assert poll() is False
+        clock[0] += 59
+    assert len(logins) == 1
+    clock[0] += 20
+    assert poll() is False and len(logins) == 2  # ten minutes later, then after half an hour
+    clock[0] += 1700
+    assert poll() is False and len(logins) == 2
+    assert poll(test=True) is False and len(logins) == 3  # the Test button asks at once
+    assert poll("right") is True  # and so does another password
+    assert poll("right") is True and len(logins) == 5

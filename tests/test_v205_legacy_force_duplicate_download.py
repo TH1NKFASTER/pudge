@@ -78,7 +78,7 @@ def test_pre_v204_missing_ready_history_is_upgraded_to_force_rebuild(
 
     monkeypatch.setattr(manager.work_scheduler, "background_allowed", lambda **_kwargs: True)
     monkeypatch.setattr(manager, "_notify_ready_episode", lambda *_a, **_k: None)
-    monkeypatch.setattr("pudge.manager.subprocess.Popen", FakeProcess)
+    monkeypatch.setattr("pudge.prepare_worker.subprocess.Popen", FakeProcess)
 
     assert manager.process_subtitle_jobs(limit=1) == 1
     assert commands

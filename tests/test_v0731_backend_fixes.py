@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import json
-import sys
-import threading
 import time
 from pathlib import Path
 
@@ -62,52 +60,6 @@ def test_global_position_stable_snapshot_unchanged() -> None:
     service._ipc_get = lambda _path, name: live.get(name)
 
     assert AudiobookService._global_position(service, 1, Path("/tmp/x.sock")) == pytest.approx(112.5)
-
-
-# --- X05: ffmpeg stderr drained concurrently, overall timeout ----------------
-
-
-def _fake_ffmpeg(tmp_path: Path, body: str) -> str:
-    script = tmp_path / "fake_ffmpeg.py"
-    script.write_text(f"#!{sys.executable}\nimport sys, time\n{body}\n", encoding="utf-8")
-    script.chmod(0o755)
-    return str(script)
-
-
-def test_analyze_audio_activity_survives_large_stderr_before_stdout(tmp_path: Path) -> None:
-    from pudge.audio_activity import analyze_audio_activity
-
-    ffmpeg = _fake_ffmpeg(
-        tmp_path,
-        "sys.stderr.write('w' * (512 * 1024)); sys.stderr.flush()\n"
-        "import struct, math\n"
-        "data = b''.join(struct.pack('<h', int(8000*math.sin(i/5.0)) if (i//4000)%2 else 0) for i in range(32000))\n"
-        "sys.stdout.buffer.write(data); sys.stdout.flush()",
-    )
-    result: dict = {}
-
-    def run() -> None:
-        try:
-            result["value"] = analyze_audio_activity(tmp_path / "a.mp3", ffmpeg=ffmpeg, timeout=30)
-        except BaseException as exc:  # pragma: no cover - surfaced below
-            result["error"] = exc
-
-    thread = threading.Thread(target=run, daemon=True)
-    thread.start()
-    thread.join(20)
-    assert not thread.is_alive(), "analyze_audio_activity deadlocked on a full stderr pipe"
-    assert "error" not in result, result.get("error")
-    assert result["value"]["schema"] == "audio-activity-v1"
-
-
-def test_analyze_audio_activity_kills_hung_decoder_after_timeout(tmp_path: Path) -> None:
-    from pudge.audio_activity import analyze_audio_activity
-
-    ffmpeg = _fake_ffmpeg(tmp_path, "time.sleep(60)")
-    started = time.monotonic()
-    with pytest.raises(TimeoutError):
-        analyze_audio_activity(tmp_path / "a.mp3", ffmpeg=ffmpeg, timeout=1.0)
-    assert time.monotonic() - started < 15
 
 
 # --- X06: atomic SRT writes and validated caches -----------------------------

@@ -14,6 +14,7 @@ from __future__ import annotations
 import http.client
 import json
 import threading
+import time
 from pathlib import Path
 
 from pudge.iphone_http import IPhoneHTTPServer
@@ -310,6 +311,13 @@ def test_finished_downloads_whose_files_are_gone_leave_metadata_json(tmp_path, m
             "save_path": str(gone_dir),
         }
         current["gidlive"] = {**record, "info_hash": HASH_LIVE_GONE, "save_path": str(live_dir)}
+        # Records of before the finish was recorded: 230 of the 277 kept for four months.
+        unknown = {**record, "completed_on": 0, "added_on": time.time() - 40 * 86400}
+        old = str(tmp_path / "bench" / "removed" / "downloads")  # its parent is gone with it
+        current["gidold"] = {**unknown, "info_hash": "8" * 40, "save_path": old}
+        current["gidoldaway"] = {**unknown, "info_hash": "9" * 40, "save_path": str(away)}
+        recent = {**unknown, "added_on": time.time() - 86400}
+        current["gidrecent"] = {**recent, "info_hash": "a" * 40, "save_path": old}
     calls: list[tuple[str, list]] = []
     live = {
         "gid": "gidlive",
@@ -337,14 +345,15 @@ def test_finished_downloads_whose_files_are_gone_leave_metadata_json(tmp_path, m
     left = client._load_metadata()
     # Finished and gone: the record (and its magnet parent of the same hash) goes, the live
     # finished task's aria2 row too. Its file there, its drive away, or not finished: kept.
-    assert set(left) == {"gidkept", "gidaway", "gidrunning"}
+    kept = {"gidkept", "gidaway", "gidrunning", "gidoldaway", "gidrecent"}
+    assert set(left) == kept
     assert ("aria2.removeDownloadResult", ["gidlive"]) in calls
     assert not any(method == "aria2.forceRemove" for method, _ in calls)  # stopped already
     assert [item.torrent_hash for item in items] == [HASH_KEPT]
     # A second listing changes nothing more.
     calls.clear()
     client.torrents()
-    assert set(client._load_metadata()) == {"gidkept", "gidaway", "gidrunning"}
+    assert set(client._load_metadata()) == kept
     assert not any(method == "aria2.removeDownloadResult" for method, _ in calls)
     client.close()
 

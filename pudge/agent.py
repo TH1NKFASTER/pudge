@@ -8,7 +8,7 @@ import time
 from .config import DEFAULT_CONFIG_PATH, load_config
 from .app_session import app_session_active, app_session_window_active
 from .branding import APP_AGENT_CLI, APP_NAME
-from .logging_utils import configure_logging, timed_step
+from .logging_utils import configure_logging, log_ignored, timed_step
 
 # The manager (and everything it imports) loads only when there is work; tests
 # may replace this name.
@@ -51,6 +51,7 @@ def _stored_anilist_token() -> str:
     try:
         return _SECRET_STORE.get("anilist-access-token")
     except Exception:  # noqa: BLE001 - treat an unreadable Keychain as "maybe"
+        log_ignored()
         return "unknown"
 
 
@@ -157,6 +158,7 @@ def _player_paused(config) -> bool:
         reason = _paused_scheduler(config).background_wait_reason(foreground_paused_ok=True)
         return reason in {None, "paused_recently"}
     except Exception:  # noqa: BLE001 - an optional step
+        log_ignored()
         return False
 
 

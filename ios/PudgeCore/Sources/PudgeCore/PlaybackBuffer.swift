@@ -88,8 +88,17 @@ public final class PartialFileShare: @unchecked Sendable {
     private struct Entry { var url: URL; var valid: Int64 }
     private let lock = NSLock()
     private var entries: [String: Entry] = [:]
+    private var players: [String: Int] = [:]
 
     public init() {}
+
+    /// A player of this copy opened / closed.
+    func opened(_ key: String) { locked { players[key, default: 0] += 1 } }
+    func closed(_ key: String) {
+        locked { players[key] = (players[key] ?? 0) > 1 ? players[key]! - 1 : nil }
+    }
+    /// Someone watches this copy now.
+    public func watched(_ key: String) -> Bool { locked { players[key] != nil } }
 
     /// The download of `key` writes `url`; its first `bytes` are written (a resumed download's
     /// bytes already here, then each write).

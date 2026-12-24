@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import MediaPlayer
+import MediaToolbox
 import Combine
 import UIKit
 import PudgeCore
@@ -9,8 +10,12 @@ import PudgeCore
 final class AudioPlayerService: ObservableObject {
     @Published var book: AudioManifest?
     @Published var positionMs: Int64 = 0
-    @Published var playing = false
+    @Published var playing = false { didSet { if oldValue, !playing { heardAt = Date().timeIntervalSince1970 } } }
+    /// When the audio last stopped playing (the reader: heard after or before the volume was read?).
+    private(set) var heardAt: Double?
     @Published var rate: Float = 1
+    /// The book's own volume, 0–200 % (AudioGain): kept per book on this phone.
+    @Published private(set) var volumePercent = AudioGain.normal
     @Published var message: String? { didSet { if let message { AppLog.write("player", message) } } }
     @Published var sleepRemaining: Int?
     /// Screens with their own audio controls (the reader); the mini player hides meanwhile.
@@ -36,7 +41,8 @@ final class AudioPlayerService: ObservableObject {
     private var needsSeek = false
     private var lastSaved = 0.0
     private var sleepDeadline: Double?
-    private var sleepChapterEnd: Int64?
+    /// Where the sleep timer's "End of chapter" stops playback; nil without one.
+    @Published private(set) var sleepChapterEnd: Int64?
     private var resumeAfterInterruption = false
     private var handedOff = false
     private var confirmedPositionMs: Int64 = 0
@@ -47,6 +53,9 @@ final class AudioPlayerService: ObservableObject {
     private var artworkLoading: String?
     private var lastNowPlaying = 0.0
     private var lastChapterTitle: String?
+    /// The current item's gain above 100 % (its audio tap reads it); nil until one is needed.
+    private var gainBox: AudioGainBox?
+    private var lastGainLevels = 0.0
     init(store: LocalStore, deviceId: String) {
         self.store = store; self.deviceId = deviceId
         configureSystem()
@@ -60,23 +69,31 @@ final class AudioPlayerService: ObservableObject {
             if !playing { resume() }
             return
         }
-        let start = try position ?? store.localPosition(assetId: book.assetId, editionId: book.editionId)
+        let saved = try position ?? store.localPosition(assetId: book.assetId, editionId: book.editionId)
+        let over = position == nil && AudiobookFinish.startsOver(positionMs: saved, durationMs: book.durationMs)
+        let start = over ? 0 : saved
         stop(releaseSession: false)
         self.book = book; sessionId = UUID().uuidString.lowercased(); sequence = 0
+        volumePercent = AudioGain.stored(assetId: book.assetId)
         handedOff = false; confirmedPositionMs = min(book.durationMs, max(0, start))
         baseRevision = try store.revision(assetId: book.assetId)
         var protected: [String] = []
+        let session = sessionId
         do {
             for part in book.parts {
                 try store.setProtection(resourceId: part.resourceId, active: true)
                 protected.append(part.resourceId)
             }
-            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio)
-            try AVAudioSession.sharedInstance().setActive(true)
+            // Off the main thread (Xcode: "AVAudioSession Hang Risk"): the media server can block.
+            try await PlayerAudioSession.activateSpokenAudio()
+            // Stopped, or another book started, while the session was being activated.
+            guard sessionId == session, self.book?.assetId == book.assetId else { return }
             AppLog.write("player", "play \(book.title) at \(start) ms")
             playing = true
-            try await seek(min(book.durationMs, max(0, start)), reason: "seek")
+            try await seek(min(book.durationMs, max(0, start)), reason: over ? "reset" : "seek")
         } catch {
+            // Another book started meanwhile: this one's failure is not its end.
+            guard sessionId == session else { throw error }
             generation += 1
             removeObservers()
             player?.pause(); player = nil; playing = false
@@ -86,7 +103,8 @@ final class AudioPlayerService: ObservableObject {
             throw error
         }
     }
-    func seek(_ target: Int64, reason: String = "seek") async throws {
+    /// `nextFile`: playback going on into the book's next file, not a jump.
+    func seek(_ target: Int64, reason: String = "seek", nextFile: Bool = false) async throws {
         guard let book else { return }
         reclaimSession()
         let location = try AudioTimeline(book).locate(min(book.durationMs, max(0, target)))
@@ -94,11 +112,15 @@ final class AudioPlayerService: ObservableObject {
         seeking = true; needsSeek = false
         defer { if ticket == generation { seeking = false } }
         positionMs = min(book.durationMs, max(0, target))
+        if !nextFile, let waited = sleepChapterEnd {
+            sleepChapterEnd = NowPlayingChapters.sleepEnd(waited, positionMs: positionMs, chapters: book.chapters)
+        }
         if player == nil || partIndex != location.index {
             removeObservers()
             guard let copy = try store.resource(book.parts[location.index].resourceId), copy.state.verified else { throw PudgeError.invalid("Local file unavailable") }
             let item = AVPlayerItem(url: copy.url)
             player = AVPlayer(playerItem: item); partIndex = location.index
+            gainBox = nil; applyVolume(volumePercent, to: item)
             statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
                 Task { @MainActor in
                     guard let self, self.player?.currentItem === item, item.status == .failed else { return }
@@ -140,6 +162,13 @@ final class AudioPlayerService: ObservableObject {
         player?.pause(); playing = false; capturePosition(); nowPlaying(); message = text
     }
     func jump(_ seconds: Int64) { Task { try? await seek(positionMs + seconds * 1000) } }
+    /// ±15 s (the player's, the reader's and the lock screen's buttons): stops at a chapter's start.
+    func skip(_ seconds: Int64) {
+        guard let book else { return }
+        let target = NowPlayingChapters.skipTarget(positionMs: positionMs, deltaMs: seconds * 1000,
+                                                   chapters: book.chapters, durationMs: book.durationMs)
+        Task { try? await seek(target) }
+    }
     /// Next chapter (lock screen, headphones, Watch): the next chapter's start; nothing on the last one.
     func nextChapter() {
         guard let book, let target = NowPlayingChapters.nextStart(positionMs: positionMs, chapters: book.chapters) else { return }
@@ -173,11 +202,13 @@ final class AudioPlayerService: ObservableObject {
             sleepDeadline = ProcessInfo.processInfo.systemUptime + Double(remaining)
         }
         reclaimSession(); playing = true
-        if needsSeek {
-            // The jump was cut short by a pause: finish it (it starts playback when it lands).
-            let target = positionMs
+        let over = book.map { AudiobookFinish.startsOver(positionMs: positionMs, durationMs: $0.durationMs) } ?? false
+        if needsSeek || over {
+            // The jump was cut short by a pause: finish it (it starts playback when it lands). At
+            // the book's very end: from the beginning.
+            let target = over ? 0 : positionMs
             Task { [weak self] in
-                do { try await self?.seek(target, reason: "seek") } catch { self?.message = error.localizedDescription }
+                do { try await self?.seek(target, reason: over ? "reset" : "seek") } catch { self?.message = error.localizedDescription }
             }
             nowPlaying(); return
         }
@@ -205,6 +236,41 @@ final class AudioPlayerService: ObservableObject {
     func setRate(_ rate: Float) {
         self.rate = min(3, max(0.5, rate)); if playing { player?.rate = self.rate }; nowPlaying()
     }
+    /// The volume slider let go (or still for a moment): kept for this book.
+    func setVolume(_ percent: Int) {
+        volumePercent = AudioGain.clamped(percent)
+        if let book { AudioGain.store(volumePercent, assetId: book.assetId) }
+        applyVolume(volumePercent)
+        AppLog.write("player", "volume \(volumePercent) %")
+    }
+    /// While the volume slider moves: heard at once, nothing published. Publishing every step
+    /// redrew the whole player (its chapter list too) many times a second: the slider lagged.
+    func previewVolume(_ percent: Int) { applyVolume(AudioGain.clamped(percent)) }
+    /// The volume on the current item: AVPlayer's own volume up to 100 %, above it the audio
+    /// tap's gain (made once per item, when first needed; the slider then only changes its gain).
+    private func applyVolume(_ percent: Int, to item: AVPlayerItem? = nil) {
+        player?.volume = AudioGain.playerVolume(percent)
+        let gain = AudioGain.sampleGain(percent)
+        if let gainBox { gainBox.gain = gain; return }
+        guard gain > 1, let item = item ?? player?.currentItem else { return }
+        let box = AudioGainBox(gain: gain)
+        gainBox = box
+        lastGainLevels = ProcessInfo.processInfo.systemUptime
+        Task { [weak self] in
+            let mix = await AudioGainTap.mix(for: item, box: box)
+            guard let self, self.gainBox === box, self.player?.currentItem === item else { return }
+            // Without a tap (no audio track found, say) the book plays at 100 % at most.
+            if let mix { item.audioMix = mix; AppLog.write("player", "volume tap attached") }
+            else { AppLog.write("player", "volume above 100 % unavailable for this file") }
+        }
+    }
+    /// Every 30 s while a book plays above 100 %: what went through the tap (Settings → Share
+    /// diagnostics report): "no audio through the tap" would say the boost is not heard.
+    private func logGainLevels(_ now: TimeInterval) {
+        guard playing, volumePercent > AudioGain.normal, let gainBox, now - lastGainLevels >= 30 else { return }
+        lastGainLevels = now
+        AppLog.write("player", "volume \(volumePercent) %: " + AudioGain.takeLevels(gainBox.state))
+    }
     func setSleep(minutes: Int?, chapterEnd: Bool = false) {
         // Set while paused: it starts counting when playback does.
         sleepDeadline = playing ? minutes.map { ProcessInfo.processInfo.systemUptime + Double($0 * 60) } : nil
@@ -213,7 +279,7 @@ final class AudioPlayerService: ObservableObject {
     }
     func stop(releaseSession: Bool = true) {
         if book != nil { pause(reason: "stop") }
-        generation += 1; removeObservers(); player = nil; needsSeek = false
+        generation += 1; removeObservers(); player = nil; needsSeek = false; gainBox = nil
         if let book { for part in book.parts { try? store.setProtection(resourceId: part.resourceId, active: false) } }
         sleepDeadline = nil; sleepChapterEnd = nil; sleepRemaining = nil
         book = nil; playing = false
@@ -222,8 +288,9 @@ final class AudioPlayerService: ObservableObject {
         // Forgotten: the headphones, the lock screen and Control Center no longer reach it (a
         // press on the AirPods started the book while an episode or another app's video played).
         NowPlayingCommands.setEnabled(false)
-        // Release the audio session so the Dynamic Island / lock screen player disappears.
-        if releaseSession { try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
+        // Release the audio session so the Dynamic Island / lock screen player disappears (off
+        // the main thread, after any activation still queued).
+        if releaseSession { PlayerAudioSession.deactivate() }
     }
     /// The player sheet went away (Done, or swiped down): a paused book is forgotten (its place
     /// is saved; Continue resumes it), a playing one goes on with the mini player.
@@ -263,6 +330,7 @@ final class AudioPlayerService: ObservableObject {
         // or every 5 s to correct drift instead of rebuilding it twice a second.
         let chapter = book?.chapters.last(where: { $0.startMs <= positionMs })?.title
         if chapter != lastChapterTitle || now - lastNowPlaying >= 5 { nowPlaying() }
+        logGainLevels(now)
     }
     func snapshot(_ reason: String) { if !seeking { capturePosition() }; save(reason) }
     func save(_ reason: String) {
@@ -278,8 +346,13 @@ final class AudioPlayerService: ObservableObject {
     private func nextPart() async {
         guard let book, playing, !handedOff else { return }
         if partIndex + 1 < book.parts.count {
-            do { try await seek(book.parts[partIndex + 1].offsetMs, reason: "chapter") } catch { message = error.localizedDescription; pause() }
-        } else { positionMs = book.durationMs; player?.pause(); playing = false; save("finish"); nowPlaying() }
+            do { try await seek(book.parts[partIndex + 1].offsetMs, reason: "chapter", nextFile: true) } catch { message = error.localizedDescription; pause() }
+        } else {
+            positionMs = book.durationMs; player?.pause(); playing = false
+            // The book ended before its sleep timer: a timer left running paused the next Play at once.
+            sleepDeadline = nil; sleepChapterEnd = nil; sleepRemaining = nil
+            save("finish"); nowPlaying()
+        }
     }
     private func nowPlaying() {
         guard let book else { return }
@@ -371,8 +444,8 @@ final class AudioPlayerService: ObservableObject {
         commands.bookmarkCommand.addTarget { [weak self] _ in
             Task { @MainActor in guard let self, self.book != nil else { return }; self.onBookmark?() }; return .success
         }
-        commands.skipForwardCommand.addTarget { [weak self] _ in Task { @MainActor in self?.jump(skip) }; return .success }
-        commands.skipBackwardCommand.addTarget { [weak self] _ in Task { @MainActor in self?.jump(-skip) }; return .success }
+        commands.skipForwardCommand.addTarget { [weak self] _ in Task { @MainActor in self?.skip(skip) }; return .success }
+        commands.skipBackwardCommand.addTarget { [weak self] _ in Task { @MainActor in self?.skip(-skip) }; return .success }
         commands.changePlaybackPositionCommand.addTarget { [weak self] event in
             guard let event = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
             let seconds = event.positionTime
@@ -394,7 +467,11 @@ final class AudioPlayerService: ObservableObject {
                 if type == .began { let wasPlaying = self.playing; self.pause(reason: "interruption"); self.resumeAfterInterruption = wasPlaying }
                 else {
                     let options = AVAudioSession.InterruptionOptions(rawValue: note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0)
-                    if self.resumeAfterInterruption && options.contains(.shouldResume) { try? AVAudioSession.sharedInstance().setActive(true); self.resume() }
+                    if self.resumeAfterInterruption && options.contains(.shouldResume) {
+                        try? await PlayerAudioSession.activateSpokenAudio()
+                        // Paused (or interrupted again) meanwhile: it stays paused.
+                        if self.resumeAfterInterruption { self.resume() }
+                    }
                     self.resumeAfterInterruption = false
                 }
             }
@@ -416,6 +493,78 @@ enum NowPlayingCommands {
                         commands.changePlaybackRateCommand, commands.bookmarkCommand,
                         commands.nextTrackCommand, commands.previousTrackCommand] {
             command.isEnabled = enabled
+        }
+    }
+}
+
+/// The state one audio tap keeps (AudioGain.State: the gain, the limiter, the levels for the
+/// log), at a fixed address: the main thread writes the gain, the audio thread the rest.
+final class AudioGainBox {
+    let state = UnsafeMutablePointer<AudioGain.State>.allocate(capacity: 1)
+    init(gain: Float) { state.initialize(to: AudioGain.State(gain: gain)) }
+    deinit { state.deinitialize(count: 1); state.deallocate() }
+    var gain: Float {
+        get { state.pointee.gain }
+        set { state.pointee.gain = newValue }
+    }
+}
+
+/// Volume above 100 % (AVPlayer's own volume stops there): an audio processing tap on the item's
+/// audio track multiplies the samples by the box's gain, with a limiter just below full scale
+/// (AudioGain.process). The tap holds the box until it is finalized.
+enum AudioGainTap {
+    static func mix(for item: AVPlayerItem, box: AudioGainBox) async -> AVAudioMix? {
+        guard let track = try? await item.asset.loadTracks(withMediaType: .audio).first else { return nil }
+        var callbacks = MTAudioProcessingTapCallbacks(
+            version: Int32(kMTAudioProcessingTapCallbacksVersion_0),
+            clientInfo: Unmanaged.passRetained(box).toOpaque(),
+            init: tapInit, finalize: tapFinalize, prepare: tapPrepare, unprepare: nil, process: tapProcess)
+        var tap: MTAudioProcessingTap?
+        let flags = MTAudioProcessingTapCreationFlags(kMTAudioProcessingTapCreationFlag_PostEffects)
+        guard MTAudioProcessingTapCreate(kCFAllocatorDefault, &callbacks, flags, &tap) == noErr, let tap else { return nil }
+        let parameters = AVMutableAudioMixInputParameters(track: track)
+        parameters.audioTapProcessor = tap
+        let mix = AVMutableAudioMix()
+        mix.inputParameters = [parameters]
+        return mix
+    }
+    private static func box(_ tap: MTAudioProcessingTap) -> AudioGainBox {
+        Unmanaged<AudioGainBox>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).takeUnretainedValue()
+    }
+    private static let tapInit: MTAudioProcessingTapInitCallback = { _, clientInfo, storage in
+        storage.pointee = clientInfo
+    }
+    private static let tapFinalize: MTAudioProcessingTapFinalizeCallback = { tap in
+        Unmanaged<AudioGainBox>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).release()
+    }
+    private static let tapPrepare: MTAudioProcessingTapPrepareCallback = { tap, _, format in
+        let description = format.pointee
+        let float32 = description.mFormatFlags & kAudioFormatFlagIsFloat != 0 && description.mBitsPerChannel == 32
+        AudioGainTap.box(tap).state.pointee.prepare(sampleRate: description.mSampleRate, floatSamples: float32)
+        AppLog.write("player", "volume tap ready: \(description.mChannelsPerFrame) ch, \(Int(description.mSampleRate)) Hz"
+                     + (float32 ? "" : ", not Float32 (left as it is)"))
+    }
+    private static let tapProcess: MTAudioProcessingTapProcessCallback = { tap, frames, _, buffers, framesOut, flagsOut in
+        guard MTAudioProcessingTapGetSourceAudio(tap, frames, buffers, flagsOut, nil, framesOut) == noErr else { return }
+        let state = AudioGainTap.box(tap).state
+        guard state.pointee.floatSamples, state.pointee.gain != 1 else { return }
+        let list = UnsafeMutableAudioBufferListPointer(buffers)
+        guard list.count > 0 else { return }
+        // One buffer per channel, or one buffer with the channels interleaved.
+        let interleaved = list.count == 1 && list[0].mNumberChannels > 1
+        let channels = interleaved ? Int(list[0].mNumberChannels) : list.count
+        var count = Int(framesOut.pointee)
+        for buffer in list {
+            count = min(count, Int(buffer.mDataByteSize) / MemoryLayout<Float>.size / (interleaved ? channels : 1))
+        }
+        guard count > 0 else { return }
+        withUnsafeTemporaryAllocation(of: UnsafeMutablePointer<Float>.self, capacity: channels) { pointers in
+            for channel in 0..<channels {
+                guard let data = (interleaved ? list[0] : list[channel]).mData else { return }
+                pointers[channel] = data.assumingMemoryBound(to: Float.self) + (interleaved ? channel : 0)
+            }
+            AudioGain.process(state, channels: UnsafePointer(pointers.baseAddress!), count: channels,
+                              stride: interleaved ? channels : 1, frames: count)
         }
     }
 }

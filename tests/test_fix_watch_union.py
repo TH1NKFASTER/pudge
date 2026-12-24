@@ -267,3 +267,47 @@ def test_cli_playback_save_records_the_part_too(mac):
         SimpleNamespace(**base, playback_position=115.0, playback_active_seconds=15.0), mac.cfg
     )
     assert watch_coverage.load(mac.db, str(mac.video))["intervals"] == [(100.0, 115.0)]
+
+
+def test_the_first_half_of_a_two_episode_file_counts_when_the_second_begins(mac):
+    length = 2 * DURATION
+    with mac.db.connect() as conn:
+        conn.execute(
+            "UPDATE episodes SET media_episode=2,media_episode_end=3,part_boundary=? WHERE id=?",
+            (DURATION, mac.episode),
+        )
+    media = mac.service.media
+
+    def at(seconds: float, *parts: list[float]) -> dict:
+        value = {"seconds": seconds, "duration": length, "ranges": [list(part) for part in parts]}
+        return media.episode_position(mac.episode, value)
+
+    at(1400.0, [0.0, 1400.0])
+    assert (_AniList.calls, mac.db.get_anime(5).progress) == ([], 1)
+    # The second episode began: the first one is watched, the file stays.
+    at(1500.0, [1400.0, 1500.0])
+    assert (_AniList.calls, mac.db.get_anime(5).progress) == ([(5, 2)], 2)
+    at(1515.0, [1500.0, 1515.0])
+    assert len(_AniList.calls) == 1
+    assert mac.db.episode_by_path(mac.video).state == "ready"
+    # A jump to the end is not the second episode, most of it is.
+    assert not at(length, [length - 60.0, length]).get("counted")
+    assert at(length, [1515.0, length]).get("counted")
+    assert _AniList.calls[-1] == (5, 3) and mac.db.get_anime(5).progress == 3
+    assert mac.db.get_state(f"double_episode_part_one:{mac.video}", "") == ""
+
+
+def test_resuming_in_the_second_half_does_not_count_the_first(mac):
+    with mac.db.connect() as conn:
+        conn.execute("UPDATE episodes SET media_episode=2,media_episode_end=3 WHERE id=?", (mac.episode,))
+    value = {"seconds": 2000.0, "duration": 2 * DURATION, "ranges": [[1500.0, 2000.0]]}
+    mac.service.media.episode_position(mac.episode, value)
+    assert (_AniList.calls, mac.db.get_anime(5).progress) == ([], 1)
+
+
+def test_the_phones_list_names_the_titles_whose_progress_was_reset(mac):
+    assert "resets" not in mac.service.media.anime()
+    before = time.time()
+    mac.db.reset_anime_progress(5)
+    resets = mac.service.media.anime()["resets"]
+    assert list(resets) == ["5"] and before <= resets["5"] <= time.time()

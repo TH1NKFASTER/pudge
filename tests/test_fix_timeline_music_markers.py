@@ -56,7 +56,7 @@ def test_a_music_marker_chain_over_the_rezero_opening_keeps_both_clocks(tmp_path
     result, starts = align_cues(source + REZERO_OPENING_MARKERS, reference, tmp_path)
     assert result["accepted"] is True, result.get("reason")
     assert [(s["offset_seconds"], s["source_end"]) for s in result["timeline_segments"]] == [
-        (-31.5, 253.935),
+        (-31.88, 253.935),
         (-41.75, None),
     ]
     assert not result["timeline_early_edit_audio_verification"]["required"]

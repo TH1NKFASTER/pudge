@@ -12,6 +12,7 @@ from typing import Any, Callable, Iterable
 
 from .branding import APP_NAME, APP_SLUG, DEFAULT_ENERGY_LOG_PATH
 from .private_files import create_private_file
+from .logging_utils import log_ignored
 
 ENERGY_LOG_PATH = DEFAULT_ENERGY_LOG_PATH
 
@@ -81,6 +82,7 @@ class EnergyDiagnosticsMonitor:
             try:
                 active = self._window_active()
             except Exception:  # noqa: BLE001 - unknown window state keeps the configured pace
+                log_ignored()
                 active = None
             if active is False:
                 interval = max(interval, self.INACTIVE_INTERVAL_SECONDS)
@@ -89,6 +91,7 @@ class EnergyDiagnosticsMonitor:
             try:
                 on_battery = self._on_battery()
             except Exception:  # noqa: BLE001 - an unknown power source keeps the configured pace
+                log_ignored()
                 on_battery = None
         if on_battery is True:
             return max(interval, self.BATTERY_INTERVAL_SECONDS)

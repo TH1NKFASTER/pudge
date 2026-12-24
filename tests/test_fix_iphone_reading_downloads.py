@@ -233,6 +233,78 @@ def test_manga_volume_is_packed_with_pages_text_boxes_and_their_words(service, t
     assert "cover.jpg" in files
 
 
+def test_a_volume_whose_words_did_not_come_is_given_and_asked_for_again(service, tmp_path):
+    """Jiten down while a volume with finished OCR was packed: the package was there under a
+    revision nobody looked for, the phone heard "idle" and asked again every 1.5 seconds for ever,
+    and the Mac read the whole volume again each time."""
+    archive = tmp_path / "vol.cbz"
+    with zipfile.ZipFile(archive, "w") as handle:
+        handle.writestr("001.jpg", _image("JPEG"))
+    with service.db.connect() as conn:
+        conn.execute(
+            "INSERT INTO manga_books(id,path,title,page_count,created_at,updated_at) VALUES(4,?,'よつばと 1',1,0,0)",
+            (str(archive),),
+        )
+    settings = SimpleNamespace(study_backend="jiten", review_mode="binary", jiten_api_key="key")
+    jiten = {"up": False}
+
+    def parse(text):
+        if not jiten["up"]:
+            raise RuntimeError("Jiten did not answer")
+        return {"tokens": [[{"start": 0, "end": 1, "wordId": 9, "readingIndex": 0}]], "vocabulary": []}
+
+    service.api = SimpleNamespace(
+        light_novels=SimpleNamespace(settings=lambda: settings, parse_study_text=parse),
+        manga=SimpleNamespace(
+            _book=lambda book: {"path": str(archive)},
+            _pages=lambda path: ["001.jpg"],
+            text_regions=lambda book, page, cached_only: {
+                "page_index": page,
+                "status": "ready",
+                "regions": [{"x": 0.1, "y": 0.7, "width": 0.2, "height": 0.2, "text": "何だ"}],
+            },
+            ocr_cache_status=lambda book: {"complete": True, "total_pages": 1, "completed_pages": 1},
+        ),
+        logger=None,
+    )
+
+    service.media.reading.prepare("manga", 4)
+    state = _wait(service, "manga", 4)
+    assert state["state"] == "ready", state
+    files = _download(service, state)
+    description = json.loads(files["package.json"])
+    assert json.loads(files["text-0.json"])["regions"][0]["text"] == "何だ"
+    assert json.loads(files["parsed.json"]) == {"items": []}
+    # The phone's update check compares the OCR revisions: another one than the volume's, so the
+    # small OCR package is fetched once Jiten answers.
+    [checked] = service.media.reading.check({"items": [{"kind": "manga", "id": 4}]})["items"]
+    assert checked["pagesRevision"] == description["pagesRevision"]
+    assert checked["ocrRevision"] and checked["ocrRevision"] != description["ocrRevision"]
+
+    def ocr_package():
+        service.media.reading.prepare("manga-ocr", 4)
+        deadline = time.monotonic() + 10
+        while (state := service.media.reading.state("manga-ocr", 4))["state"] == "preparing":
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        assert state["state"] == "ready", state
+        return state["revision"], json.loads(_download(service, state)["parsed.json"])["items"]
+
+    assert ocr_package() == (f"{checked['ocrRevision']}-nowords", [])
+    jiten["up"] = True
+    revision, items = ocr_package()
+    assert revision == checked["ocrRevision"] and [item["text"] for item in items] == ["何だ"]
+    # Without a key no words will come: the same package is not fetched every few hours, and the
+    # key set up later gives another revision.
+    jiten["up"], settings.jiten_api_key = False, ""
+    revision, items = ocr_package()
+    [checked] = service.media.reading.check({"items": [{"kind": "manga", "id": 4}]})["items"]
+    assert (revision, items) == (checked["ocrRevision"], [])
+    settings.jiten_api_key = "key"
+    [again] = service.media.reading.check({"items": [{"kind": "manga", "id": 4}]})["items"]
+    assert again["ocrRevision"] != revision
+
+
 def test_unknown_or_missing_volumes_are_refused(service):
     from pudge.iphone_media import MediaError
 

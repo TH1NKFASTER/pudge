@@ -36,6 +36,34 @@ public enum NowPlayingChapters {
         return index > 0 ? list[index - 1].startMs : 0
     }
 
+    /// Within this much of a chapter's start, Back 15 s goes on into the previous chapter (the
+    /// second press, after the first one stopped at the start).
+    public static let skipStopMs: Int64 = 2000
+
+    /// Where ±15 s goes (the player's, the reader's and the lock screen's buttons): never across
+    /// a chapter's start. Forward past the next chapter's start stops at it; back past the current
+    /// chapter's start stops at it, unless it is right there (then it goes back 15 s).
+    public static func skipTarget(positionMs: Int64, deltaMs: Int64, chapters: [AudioChapter], durationMs: Int64) -> Int64 {
+        let plain = min(max(0, durationMs), max(0, positionMs + deltaMs))
+        let list = ordered(chapters)
+        if deltaMs > 0 {
+            if let next = list.first(where: { $0.startMs > positionMs })?.startMs, plain > next { return next }
+            return plain
+        }
+        guard deltaMs < 0, let index = currentIndex(positionMs, list) else { return plain }
+        let start = list[index].startMs
+        if plain < start && positionMs - start > skipStopMs { return start }
+        return plain
+    }
+
+    /// The sleep timer's "End of chapter" after a jump by hand to `positionMs`: past the end it
+    /// waited for, it waits for the end of the chapter reached, as on the Mac (playback stopped
+    /// at once); nil when no chapter ends after it.
+    public static func sleepEnd(_ waited: Int64?, positionMs: Int64, chapters: [AudioChapter]) -> Int64? {
+        guard let waited, positionMs >= waited - 250 else { return waited }
+        return ordered(chapters).first { $0.endMs > positionMs + 250 }?.endMs
+    }
+
     /// The chapter's progress in Now Playing: elapsed and length of the chapter at `positionMs`
     /// (the whole book without chapters or between them), its number (1-based) and the count.
     public struct Progress: Equatable, Sendable {

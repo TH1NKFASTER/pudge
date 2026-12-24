@@ -59,9 +59,7 @@ def test_the_phones_cards_take_two_lines_and_name_the_macs_preparation() -> None
     assert media.count("VideoJob(phase: JobPhase.preparing") == 5
     watch = source(WATCH)
     assert (
-        watch.count(
-            'Text("Ep \\(item.number): " + MacCardText.job(phase: job.phase, fraction: job.fraction))'
-        )
+        watch.count('Text("Ep \\(item.label): " + MacCardText.job(phase: job.phase, fraction: job.fraction))')
         == 2
     )
     assert ".frame(width: width, height: 88)" in source(GRID)

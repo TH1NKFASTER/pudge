@@ -145,7 +145,7 @@ def test_unchanged_candidates_keep_existing_valid_prepared_selection(
                 "",
             )
 
-    monkeypatch.setattr("pudge.manager.subprocess.Popen", FakeProcess)
+    monkeypatch.setattr("pudge.prepare_worker.subprocess.Popen", FakeProcess)
     assert manager.process_subtitle_jobs(limit=1) == 1
     row = manager.db.episode_by_path(video)
     assert row is not None

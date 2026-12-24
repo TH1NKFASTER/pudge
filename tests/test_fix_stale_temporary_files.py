@@ -41,7 +41,9 @@ def test_stale_temporaries_go_and_fresh_ones_and_other_files_stay(tmp_path: Path
 
 
 def test_reading_packages_cut_off_by_a_crash_are_removed(tmp_path: Path) -> None:
-    packages = ReadingPackages(SimpleNamespace(service=SimpleNamespace(root=tmp_path)))
+    packages = ReadingPackages(
+        SimpleNamespace(service=SimpleNamespace(root=tmp_path), last_sent=lambda _path: 0.0)
+    )
     folder = packages.folder
     package = _file(folder / "manga-7-r1.pudgepkg", age=2 * HOUR)
     cut = _file(folder / ".manga-7-r2.pudgepkg.0a1b2c.tmp", age=2 * HOUR, data=b"x" * 4096)
@@ -51,6 +53,19 @@ def test_reading_packages_cut_off_by_a_crash_are_removed(tmp_path: Path) -> None
     packages._prune()
     assert not cut.exists() and not collected.exists()
     assert package.exists() and writing.exists() and being_collected.exists()
+
+
+def test_a_package_a_phone_still_downloads_is_not_an_old_one(tmp_path: Path) -> None:
+    sent: dict[str, float] = {}
+    packages = ReadingPackages(
+        SimpleNamespace(
+            service=SimpleNamespace(root=tmp_path), last_sent=lambda path: sent.get(path.name, 0.0)
+        )
+    )
+    rows = [_file(packages.folder / f"ln-{n}-r1.pudgepkg", age=(12 - n) * HOUR) for n in range(9)]
+    sent["ln-0-r1.pudgepkg"] = time.time() - 60  # the oldest one: its download was cut a minute ago
+    packages._prune()
+    assert [path.exists() for path in rows] == [True, False, False, False, True, True, True, True, True]
 
 
 def test_segment_audio_cleanup_removes_a_stale_extraction(tmp_path: Path) -> None:

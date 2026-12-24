@@ -52,9 +52,9 @@ struct PlayerScreen: View {
                             HStack { Text(PudgeTheme.time(shown)); Spacer(); Text("−" + PudgeTheme.time(book.durationMs - player.positionMs)) }.font(.caption.monospacedDigit())
                         }
                         HStack(spacing: 28) {
-                            Button { player.jump(-15) } label: { Image(systemName: "gobackward.15").font(.largeTitle).frame(minWidth: 48, minHeight: 48) }.accessibilityLabel("Back 15 seconds")
+                            Button { player.skip(-15) } label: { Image(systemName: "gobackward.15").font(.largeTitle).frame(minWidth: 48, minHeight: 48) }.accessibilityLabel("Back 15 seconds")
                             Button { if player.playing { player.pause() } else { player.resume() } } label: { Image(systemName: player.playing ? "pause.circle.fill" : "play.circle.fill").font(.system(size: 70)) }.accessibilityLabel(player.playing ? "Pause" : "Play")
-                            Button { player.jump(15) } label: { Image(systemName: "goforward.15").font(.largeTitle).frame(minWidth: 48, minHeight: 48) }.accessibilityLabel("Forward 15 seconds")
+                            Button { player.skip(15) } label: { Image(systemName: "goforward.15").font(.largeTitle).frame(minWidth: 48, minHeight: 48) }.accessibilityLabel("Forward 15 seconds")
                         }
                         HStack {
                             Menu {
@@ -63,12 +63,17 @@ struct PlayerScreen: View {
                             Spacer()
                             Button { bookmarkPrompt = true } label: { Label("Bookmark", systemImage: "bookmark").frame(minHeight: 44) }
                         }
+                        AudiobookVolumeRow(percent: player.volumePercent, preview: { player.previewVolume($0) }, change: { player.setVolume($0) })
                         HStack {
                             Menu {
                                 ForEach([5, 15, 30, 45, 60], id: \.self) { minutes in Button("\(minutes) min") { player.setSleep(minutes: minutes) } }
-                                Button("End of chapter") { player.setSleep(minutes: nil, chapterEnd: true) }
+                                Button("End of chapter") { player.setSleep(minutes: nil, chapterEnd: true) }.disabled(book.chapters.isEmpty)
                                 Button("Turn off timer") { player.setSleep(minutes: nil) }
-                            } label: { Label(player.sleepRemaining.map { "Timer: \($0 / 60):\(String(format: "%02d", $0 % 60))" } ?? "Sleep timer", systemImage: "moon").frame(minHeight: 44) }
+                            } label: {
+                                // "End of chapter" shows too: nothing on the screen said it was on.
+                                Label(player.sleepRemaining.map { "Timer: \($0 / 60):\(String(format: "%02d", $0 % 60))" }
+                                      ?? (player.sleepChapterEnd == nil ? "Sleep timer" : "Timer: end of chapter"), systemImage: "moon").frame(minHeight: 44)
+                            }
                             Spacer()
                             // Finished without listening to the end (as the Mac's Finished); in view
                             // without scrolling. Mark unfinished is on the book's screen and card.
@@ -232,11 +237,11 @@ struct ReadAlongScreen: View {
             }
             .safeAreaInset(edge: .bottom) {
                 HStack(spacing: 32) {
-                    Button { player.jump(-15) } label: { Image(systemName: "gobackward.15").font(.title2) }.accessibilityLabel("Back 15 seconds")
+                    Button { player.skip(-15) } label: { Image(systemName: "gobackward.15").font(.title2) }.accessibilityLabel("Back 15 seconds")
                     Button { if player.playing { player.pause() } else { player.resume() } } label: {
                         Image(systemName: player.playing ? "pause.circle.fill" : "play.circle.fill").font(.system(size: 44))
                     }.accessibilityLabel(player.playing ? "Pause" : "Play")
-                    Button { player.jump(15) } label: { Image(systemName: "goforward.15").font(.title2) }.accessibilityLabel("Forward 15 seconds")
+                    Button { player.skip(15) } label: { Image(systemName: "goforward.15").font(.title2) }.accessibilityLabel("Forward 15 seconds")
                     if !follow { Button("Follow") { follow = true }.font(.callout) }
                 }.frame(maxWidth: .infinity).padding(.vertical, 10).background(PudgeTheme.panel)
             }
@@ -252,7 +257,7 @@ struct ReadAlongScreen: View {
             if index == current, !sentence.words.isEmpty {
                 // The word being spoken is highlighted; links take the accent tint.
                 let spoken = sentence.word(atOffset: chapter.offset(atMs: player.positionMs))
-                piece = studyText(sentence.text, tokens: sentence.words.map(\.token), group: index, highlight: spoken, base: color, marks: false)
+                piece = studyText(sentence.text, tokens: sentence.words.map(\.token), group: index, highlight: spoken, base: color)
             } else {
                 piece = AttributedString(sentence.text)
                 piece[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = color
@@ -263,6 +268,54 @@ struct ReadAlongScreen: View {
             result += piece
         }
         return Text(result).font(.system(size: fontSize)).lineSpacing(6).tint(PudgeTheme.accent)
+    }
+}
+
+/// The book's own volume, 0–200 % (some books are recorded very quietly), kept per book on
+/// this phone; the percentage puts it back to 100 %. While the slider moves only this row is
+/// redrawn and the volume is heard at once (`preview`); it is kept (`change`, which redraws the
+/// player) when the slider is let go or still for a moment: every step redrew the whole player.
+struct AudiobookVolumeRow: View {
+    let percent: Int
+    let preview: (Int) -> Void
+    let change: (Int) -> Void
+    @State private var draft: Int?
+    @State private var keeping: Task<Void, Never>?
+    var body: some View {
+        let shown = draft ?? percent
+        HStack(spacing: 12) {
+            Image(systemName: shown == 0 ? "speaker.slash" : shown > AudioGain.normal ? "speaker.wave.3" : "speaker.wave.1")
+                .frame(width: 28)
+                .foregroundStyle(shown > AudioGain.normal ? PudgeTheme.accent : .secondary)
+            Slider(value: Binding(get: { Double(shown) }, set: { move(to: AudioGain.clamped($0)) }),
+                   in: Double(AudioGain.range.lowerBound)...Double(AudioGain.range.upperBound),
+                   step: Double(AudioGain.step),
+                   onEditingChanged: { editing in if !editing { keep() } })
+                .accessibilityLabel("Volume")
+                .accessibilityValue(AudioGain.text(shown))
+                .accessibilityIdentifier("player-volume")
+            Button(AudioGain.text(shown)) { keeping?.cancel(); draft = nil; change(AudioGain.normal) }
+                .font(.callout.monospacedDigit())
+                .frame(minWidth: 64, minHeight: 44, alignment: .trailing)
+                .accessibilityHint("Back to 100 %")
+        }
+    }
+    private func move(to value: Int) {
+        guard value != shownValue else { return }
+        draft = value
+        preview(value)
+        keeping?.cancel()
+        keeping = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            if !Task.isCancelled { keep() }
+        }
+    }
+    private var shownValue: Int { draft ?? percent }
+    private func keep() {
+        keeping?.cancel(); keeping = nil
+        guard let value = draft else { return }
+        draft = nil
+        change(value)
     }
 }
 

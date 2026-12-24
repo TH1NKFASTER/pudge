@@ -141,7 +141,7 @@ def test_a_download_watched_on_the_mac_drops_its_continue_state() -> None:
     assert refresh.index("macHome = list.home") < refresh.index("adoptMacWatches()")
     adopt = _flat(MEDIA, "private func adoptMacWatches() {", "/// The Mac's subtitle timing")
     assert (
-        "MacWatchedEpisodes.adopts(number: local.number, listed: listed.contains(local.id), progress: progress,"
+        "MacWatchedEpisodes.adopts(number: local.lastNumber, listed: listed.contains(local.id), progress: progress,"
         in adopt
     )
     assert "watchedHere: local.watchedSent != nil, positionUnsent: local.positionDirty," in adopt
@@ -149,5 +149,5 @@ def test_a_download_watched_on_the_mac_drops_its_continue_state() -> None:
     assert "local.watchedSent = true" in adopt and "local.positionMs = 0" in adopt
     assert "try? JSONEncoder().encode(local).write(to: metaURL(local.id), options: .atomic)" in adopt
     # The cards' next episode skips a copy whose watch is known (here or on the Mac).
-    assert "if local.watchedSent != nil { return true }" in _flat(WATCH)
+    assert "return local.watchedSent != nil || EpisodeEnd.reached(" in _flat(WATCH)
     assert "func adoptMacWatches" in media

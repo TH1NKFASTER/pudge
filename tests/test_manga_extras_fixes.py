@@ -390,11 +390,13 @@ def test_manga_add_keeps_its_sentence_without_image_and_jiten_plus_is_said_once(
     service.study_action(
         "jiten", "add", 5, 0, deck_id="12", sentence=long_sentence, media_source="manga", surface="猫"
     )
-    # The card's custom sentence: the word marked, cut around it to Jiten's 150 characters.
-    assert calls == [("add", "い" * 150), ("sentence", "い" * 72 + "**猫**" + "い" * 73)]
+    # Both are cut around the word to Jiten's 150 characters; the card's custom one marks it.
+    cut = "い" * 72 + "猫" + "い" * 73
+    assert calls == [("add", cut), ("sentence", "い" * 72 + "**猫**" + "い" * 73)]
     calls.clear()
-    service.study_action("jiten", "add", 5, 0, deck_id="12", sentence=long_sentence)
-    assert calls == [("add", long_sentence)]  # light novel adds unchanged
+    # A light novel's long sentence too (Jiten refused the whole add for it), and no custom one.
+    service.study_action("jiten", "add", 5, 0, deck_id="12", sentence=long_sentence, surface="猫")
+    assert calls == [("add", cut)]
 
     service.settings = lambda: SimpleNamespace(jiten_api_key="key")
     posts: list[str] = []

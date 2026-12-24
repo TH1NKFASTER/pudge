@@ -47,20 +47,15 @@ def test_failed_player_start_releases_the_files_it_protected() -> None:
     assert "throw error" in failure
 
 
-def test_manual_download_pause_keeps_resume_data() -> None:
-    # Pause cancels the download with resume data and saves it; Resume continues from there
-    # instead of downloading the part again.
-    pause = _swift(TRANSFERS, "func pause(", "func urlSession(")
-    assert "task.cancel { resumeData in" in pause
-    assert (
-        'record.status = "paused" if let resumeData { record.resumeData = resumeData } try? self.store.saveTransfer(record)'
-        in pause
-    )
+def test_a_stopped_audiobook_download_goes_on_from_its_resume_data() -> None:
+    # Instead of downloading the part again (PudgeCore's AudiobookDownloadTests run the choice).
     resume = _swift(TRANSFERS)
+    assert "record.canResume(identity: client.taskIdentity) ? record.resumeBytes" in resume
     assert (
-        "if record.canResume(identity: client.taskIdentity), let resumeData = record.resumeData { task = transfers.downloadTask(withResumeData: resumeData)"
-        in resume
-    )
+        "switch AudioContinuation.choose(partial: partialBytes(record), resumable: resumable, "
+        "restSupported: restSupported) { case .resumeData: "
+        "task = transfers.downloadTask(withResumeData: record.resumeData"
+    ) in resume
 
 
 def test_damaged_existing_download_is_replaced_by_the_new_file() -> None:
@@ -70,7 +65,7 @@ def test_damaged_existing_download_is_replaced_by_the_new_file() -> None:
     assert (
         "if FileManager.default.fileExists(atPath: final.path) { do { try FileIntegrity.verify(final, "
         "sha256: record.part.sha256, sizeBytes: record.part.sizeBytes) } catch { "
-        "try FileManager.default.removeItem(at: final) try FileManager.default.moveItem(at: temporary, to: final) }"
+        "try FileManager.default.removeItem(at: final) try FileManager.default.moveItem(at: whole, to: final) }"
     ) in finished
 
 
@@ -96,9 +91,10 @@ WATCH = "ios/Pudge/UI/WatchScreen.swift"
 
 def test_without_the_mac_the_word_card_shows_saved_data_marked_outdated_and_no_grades() -> None:
     # Away from the Mac a tapped word shows the meanings saved at the last update (no wait for
-    # the network), with a "may be outdated" symbol; grades and decks are not offered. With the
-    # user's own Jiten / jpdb key in Settings (test_fix_iphone_direct_study) the word is asked of
-    # the provider and graded from the phone instead; decks still wait for the Mac.
+    # the network), with a "may be outdated" symbol; grades are not offered. With the user's own
+    # Jiten / jpdb key in Settings (test_fix_iphone_direct_study) the word is asked of the provider
+    # and graded from the phone instead. A word is added to a deck in every case: it waits for a
+    # connection when there is none (test_fix_iphone_deck_adds).
     card = _swift(STUDY, "struct WordDetailView", "struct WordSheet")
     load = card[card.index("private func load(") :]
     assert "if media.app.macOffline && !direct { showSaved(); return }" in load
@@ -110,9 +106,10 @@ def test_without_the_mac_the_word_card_shows_saved_data_marked_outdated_and_no_g
     study = card[
         card.index("} else if !online || outdated {") : card.index("} else if let options = media.options {")
     ]
-    assert "Grades and decks need the Mac" in study
+    assert "Grades need the Mac" in study and "if waiting == nil { addRow }" in study
+    assert "ForEach(options.grades)" not in study
     assert (
-        'guard !working, (online && !outdated) || (!online && direct && action == "review") else { return }'
+        'guard !working, action == "add" || (online && !outdated) || (!online && direct) else { return }'
         in card
     )
     # Back online: fresh entry and grades again.
@@ -229,7 +226,9 @@ def test_get_ocr_asks_the_mac_and_takes_only_complete_ocr() -> None:
         in ocr
     )
     assert "while !status.complete {" in ocr
-    assert 'if isDownloaded("manga", id) { try await downloadOCR(id, client: client) }' in ocr
+    # One run at a time: cancelled and asked again, the earlier one ends and touches nothing.
+    assert "guard ocrRuns.isCurrent(id, run) else { return }" in ocr
+    assert 'if isDownloaded("manga", id) { try await downloadOCR(id, run: run, client: client) }' in ocr
     assert 'for name in names where name.hasPrefix("text-") || name == "parsed.json" {' in ocr
     assert "record.ocr = true; record.ocrRevision = state.revision" in ocr
     read = _swift(READ)
@@ -267,10 +266,13 @@ def test_word_card_grade_buttons_sit_under_the_word_above_the_meanings() -> None
     word = body.index("Text(detail?.spelling.isEmpty == false")
     offline = body.index("if !online || outdated {")
     grades = body.index("ForEach(options.grades)")
-    deck = body.index('Picker("Deck"')
+    # The deck row is under the grades; a word in no deck yet is also added next to its state.
+    deck = body.index("if waiting == nil { addRow }", grades)
+    first = body.index("if inDeck == false, waiting == nil { quickAdd }")
     meanings = body.index('Section("Meanings")')
     sentence = body.index('Section("Sentence")')
-    assert word < offline < grades < deck < meanings < sentence
+    assert word < first < offline < grades < deck < meanings < sentence
+    assert first < body.index("detail?.readings.filter") and 'Picker("Deck"' in card
     assert body.index('header: { Text("Study") }') < meanings
 
 
@@ -468,7 +470,7 @@ def test_pairing_another_mac_offers_switching_instead_of_refusing() -> None:
         in pair
     )
     switch = _swift(MODEL, "func switchMac(", "private func pairWithMac(")
-    flush = switch.index("if connection != nil, await reachMac() { await sync()")
+    flush = switch.index("if connection != nil, await reachMac() { await syncAfterRunning()")
     assert (
         flush
         < switch.index("let mac = try await pairWithMac(payload)")
@@ -530,7 +532,7 @@ def test_start_over_asks_first_and_mark_unfinished_is_separate() -> None:
     book = _swift(LIBRARY, "struct BookScreen", ".navigationTitle(")
     start = book[book.index('Button("Start over") {') :]
     assert start.startswith('Button("Start over") { startOverConfirmation = true }')
-    dialog = start[start.index(".confirmationDialog(") : start.index("} else if let active")]
+    dialog = start[start.index(".confirmationDialog(") : start.index('Section("Choose where to continue")')]
     assert "isPresented: $startOverConfirmation" in dialog
     assert 'model.player.save("reset")' in dialog
     assert book.count('save("reset")') == 1  # only behind the confirmation

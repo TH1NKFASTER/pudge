@@ -49,9 +49,12 @@ extension ChapterText {
 public enum WordStateLabel {
     /// The Mac's label (Jiten's names), except that a due word is always "Due", as its colour
     /// is (an older Mac labelled a mature-but-due word "Mature" in a Due-coloured badge).
-    /// `fallback` names the state code when the Mac sent no label.
-    public static func text(state: Int, macLabel: String, fallback: (Int) -> String) -> String {
+    /// `fallback` names the state code when the Mac sent no label. A new word also says whether
+    /// it is in one of the user's decks (`inDeck`, nil: not known).
+    public static func text(state: Int, macLabel: String, inDeck: Bool? = nil, fallback: (Int) -> String) -> String {
         if state == 2 { return "Due" }
-        return macLabel.isEmpty ? fallback(state) : macLabel
+        let label = macLabel.isEmpty ? fallback(state) : macLabel
+        guard state == 0, let inDeck, ["new", "not in deck", ""].contains(label.lowercased()) else { return label }
+        return inDeck ? "New · in a deck" : "Not in a deck"
     }
 }

@@ -16,6 +16,7 @@ struct SettingsScreen: View {
     /// The share sheet is anchored to the button (an iPad presents it as a popover from there).
     @State private var diagnosticsAnchor = ShareAnchor()
     @AppStorage("pudge.cellularDownloads") private var cellularDownloads = false
+    @AppStorage("pudge.directWay") private var directWay = true
     @AppStorage(StreamCacheSetting.defaultsKey) private var streamCacheMB = StreamCacheSetting.defaultMB
     @AppStorage(VideoQuality.downloadKey) private var downloadQuality = VideoQuality.original.rawValue
     @AppStorage(VideoQuality.streamKey) private var streamQuality = VideoQuality.original.rawValue
@@ -132,6 +133,11 @@ struct SettingsScreen: View {
                          ? "Downloads from a Mac reached over a VPN or the internet may use mobile data."
                          : "Downloads wait for Wi‑Fi. This matters only for a Mac reached over a VPN or the internet.")
                         .font(.caption).foregroundStyle(.secondary)
+                    if model.macSupports("direct-link") {
+                        Toggle("Direct Wi‑Fi from the Mac", isOn: $directWay)
+                        Text("When the router is slow and the Mac is near, episodes and volumes come straight from the Mac's Wi‑Fi to this \(PudgeTheme.device), as with AirDrop.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     Picker("Delete watched episodes", selection: $deleteWatched) {
                         Text(macCleanupTitle).tag(WatchedCleanupChoice.mac.rawValue)
                         Text("Immediately").tag(WatchedCleanupChoice.immediately.rawValue)
@@ -168,10 +174,15 @@ struct SettingsScreen: View {
                     .disabled(streamCacheBytes == 0)
                 }
                 Section {
+                    WordMarkRows(media: model.media)
+                } header: { Text("Word colours") } footer: {
+                    Text("Colours of their own for new words; the others keep the New colour, also those whose decks \(model.media.studyProvider.title) has not told. A sentence's only new word glows, as in the Jiten apps; words rarer than its limit are passed over. The frequency rank is the one on a word's card (1: the most frequent word).")
+                }
+                Section {
                     DirectKeyRow(media: model.media, provider: .jiten)
                     DirectKeyRow(media: model.media, provider: .jpdb)
                 } header: { Text("Study without the Mac") } footer: {
-                    Text("With the Mac, words and grades go through it. When it cannot be reached, a tapped word's meanings and your grade go from this \(PudgeTheme.device) straight to \(model.media.studyProvider.title) (your Mac's words are \(model.media.studyProvider.title)'s) with your key; the Mac hears of the grades later. The Mac's keys are copied here by themselves (over the paired connection, kept in this \(PudgeTheme.device)'s Keychain); a key typed or removed here stays so. Jiten: jiten.moe → Settings → API key. jpdb: jpdb.io → Settings → API key.")
+                    Text("With the Mac, words and grades go through it. When it cannot be reached, a tapped word's meanings, your grade and a word you add to a deck go from this \(PudgeTheme.device) straight to \(model.media.studyProvider.title) (your Mac's words are \(model.media.studyProvider.title)'s) with your key; the Mac hears of it later. Without any connection an added word waits and goes by itself. The Mac's keys are copied here by themselves (over the paired connection, kept in this \(PudgeTheme.device)'s Keychain); a key typed or removed here stays so. Jiten: jiten.moe → Settings → API key. jpdb: jpdb.io → Settings → API key.")
                 }
                 Section("Diagnostics") {
                     // One tap: the report is written and the share sheet opens (anchored to the
@@ -269,46 +280,48 @@ struct RejectedStatisticsScreen: View {
     }
 }
 
-struct TransfersScreen: View {
-    @ObservedObject var model: PudgeModel
+/// The words picked out besides their states, in subtitles, light novels and manga (WordMarks).
+struct WordMarkRows: View {
+    @ObservedObject var media: MediaModel
+    @AppStorage(DeckWordColor.enabledKey) private var inDeck = true
+    @AppStorage(DeckWordColor.colorKey) private var inDeckColor = DeckWordColor.standard
+    @AppStorage(WordMarks.popularEnabledKey) private var popular = true
+    @AppStorage(WordMarks.popularColorKey) private var popularColor = WordMarks.standardPopular
+    @AppStorage(WordMarks.popularRankKey) private var popularRank = WordMarks.standardPopularRank
+    @AppStorage(WordMarks.singleEnabledKey) private var single = true
+    @AppStorage(WordMarks.singleColorKey) private var singleColor = WordMarks.standardSingle
+    @AppStorage(WordMarks.singleRankKey) private var singleRank = WordMarks.standardSingleRank
+
     var body: some View {
-        NavigationStack {
-            List {
-                if model.transfers.isEmpty { ContentUnavailableView("No downloads", systemImage: "arrow.down.circle", description: Text("Open an audiobook and tap “Download to \(PudgeTheme.device)”.")) }
-                ForEach(model.transfers.sorted { $0.id < $1.id }) { record in
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text(model.books.first(where: { $0.assetId == record.assetId })?.title ?? record.part.fileName).font(.headline)
-                        Text(record.part.fileName + " · " + PudgeTheme.size(record.part.sizeBytes)).font(.caption).foregroundStyle(.secondary)
-                        Label(status(record.status), systemImage: record.status == "complete" ? "checkmark.circle.fill" : "arrow.down.circle")
-                            .foregroundStyle(record.status == "complete" ? PudgeTheme.good : .secondary)
-                        if record.status == "running" {
-                            ProgressView(value: Double(record.receivedBytes ?? 0), total: Double(record.part.sizeBytes))
-                            Text(PudgeTheme.size(record.receivedBytes ?? 0) + " / " + PudgeTheme.size(record.part.sizeBytes)).font(.caption.monospacedDigit())
-                        } else if record.status == "verifying" { ProgressView() }
-                        if let message = record.message { Text(message).font(.caption).foregroundStyle(.secondary) }
-                        if record.status == "running" { Button("Pause") { model.pauseDownload(record) }.buttonStyle(.borderless) }
-                        else if record.status != "complete" { Button("Retry download") { model.retry(record) }.buttonStyle(.borderless).disabled(model.paired == nil) }
-                    }.padding(.vertical, 5)
-                }
-            }.scrollContentBackground(.hidden).background(PudgeTheme.background).navigationTitle("Downloads")
-                .refreshable { model.reloadLocal(); await model.sync() }
-                .toolbar {
-                    if model.transfers.contains(where: { $0.status == "running" || $0.status == "queued" }) {
-                        Button("Pause all") { model.pauseAllDownloads() }
-                    } else if model.transfers.contains(where: { $0.status == "paused" || $0.status == "failed" }) {
-                        Button("Resume all") { model.resumeAllDownloads() }.disabled(model.paired == nil)
-                    }
-                }
+        Group {
+            Toggle("New words in a deck", isOn: $inDeck)
+            if inDeck { color($inDeckColor, DeckWordColor.standard) }
+            Toggle("Popular new words in no deck", isOn: $popular)
+            if popular {
+                color($popularColor, WordMarks.standardPopular)
+                rank($popularRank)
+            }
+            Toggle("N+1: the only new word of a sentence", isOn: $single)
+            if single {
+                color($singleColor, WordMarks.standardSingle)
+                rank($singleRank)
+            }
+        }
+        .onChange(of: "\(inDeck)\(inDeckColor)\(popular)\(popularColor)\(popularRank)\(single)\(singleColor)\(singleRank)") { _, _ in
+            media.wordMarksChanged()
         }
     }
-    private func status(_ value: String) -> String {
-        switch value {
-        case "queued": "Queued"
-        case "running": "Downloading"
-        case "verifying": "Verifying"
-        case "complete": "File verified"
-        case "paused": "Paused"
-        default: "Retry needed"
+
+    private func color(_ hex: Binding<String>, _ standard: String) -> some View {
+        ColorPicker("Colour", selection: Binding(
+            get: { Color(uiColor: UIColor(hex: DeckWordColor.valid(hex.wrappedValue, standard: standard)) ?? .systemPurple) },
+            set: { hex.wrappedValue = UIColor($0).hexString }
+        ), supportsOpacity: false)
+    }
+
+    private func rank(_ value: Binding<Int>) -> some View {
+        Picker("Up to frequency rank", selection: value) {
+            ForEach(Set(WordMarks.ranks + [value.wrappedValue]).sorted(), id: \.self) { Text($0.formatted()).tag($0) }
         }
     }
 }
@@ -380,7 +393,7 @@ struct DownloadedEpisodesScreen: View {
                         Spacer()
                         Text(PudgeTheme.size(item.sizeBytes)).font(.caption).foregroundStyle(.secondary)
                     }
-                    Text("Episode \(item.number)" + (item.watchedSent != nil ? " · watched" : "")).font(.caption).foregroundStyle(.secondary)
+                    Text("Episode \(item.label)" + (item.watchedSent != nil ? " · watched" : "")).font(.caption).foregroundStyle(.secondary)
                     PendingDeletionLine(media: media, id: item.id)
                 }
                 .swipeActions {

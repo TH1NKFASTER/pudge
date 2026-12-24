@@ -30,6 +30,10 @@
     return STATE_ALIASES[name] || name;
   };
 
+  // New words in no deck up to this frequency rank have a colour of their own: worth adding
+  // (Reader appearance in a novel; 0: they have not).
+  let popularWordRank = 0;
+
   const registry = new Map();
   let tokenSequence = 0;
   let activeToken = null;
@@ -221,6 +225,16 @@
     return Array.isArray(card.studyDeckIds) && card.studyDeckIds.length === 0 && [...states].every(x => x === 'new') ? 'not_in_deck' : 'new';
   }
 
+  function isPopularNewWord(card = {}) {
+    const rank = Number(card.frequencyRank ?? card.frequency_rank ?? 0);
+    return rank > 0 && rank <= popularWordRank && normalizeState(card) === 'not_in_deck';
+  }
+
+  // The classes a word's colour comes from.
+  function stateClasses(card = {}) {
+    return `state-${normalizeState(card)}${isPopularNewWord(card) ? ' pudge-popular-word' : ''}`;
+  }
+
   // CSS value of a state's colour; a missing or empty one (older saves) is the default.
   function studyColorValue(settings = {}, state) {
     const value = String(settings?.[`word_color_${state}`] ?? '').trim();
@@ -235,6 +249,8 @@
     for (const state of Object.keys(STUDY_COLORS)) {
       target.style.setProperty(`--pudge-study-${state}`, studyColorValue(settings, state));
     }
+    popularWordRank = Math.max(0, Number(settings.popular_word_rank ?? popularWordRank) || 0);
+    if (settings.word_color_popular) target.style.setProperty('--pudge-study-popular', String(settings.word_color_popular));
     target.style.setProperty(
       '--pudge-pitch-color',
       String(settings.pitch_accent_color || '#9ec5ff')
@@ -673,6 +689,11 @@
     return null;
   }
 
+  function showStudyState(node, card) {
+    for (const name of [...node.classList]) if (name.startsWith('state-') || name === 'pudge-popular-word') node.classList.remove(name);
+    node.classList.add(...stateClasses(card).split(' '));
+  }
+
   function applyStudyStateToCard(card, target, payload) {
     if (!card || !payload?.ok) return false;
     const states = Array.isArray(payload.states) ? payload.states.map(value => String(value || '').toLowerCase()) : [];
@@ -698,10 +719,8 @@
     if (Array.isArray(payload.studyDeckIds)) {
       card.studyDeckIds = payload.studyDeckIds.map(value => Number(value)).filter(Number.isInteger);
     }
-    const state = normalizeState(card);
     if (target?.classList) {
-      for (const name of [...target.classList]) if (name.startsWith('state-')) target.classList.remove(name);
-      target.classList.add(`state-${state}`);
+      showStudyState(target, card);
       if (nPlusOneCompanionKnown(card)) target.classList.remove('pudge-optimal-word');
     }
     return true;
@@ -711,11 +730,9 @@
     if (!current || !payload?.ok || activeToken !== current || activeToken?.generation !== current.generation) return false;
     const card = current.token.card || (current.token.card = {});
     applyStudyStateToCard(card, target, payload);
-    const state = normalizeState(card);
     const badge = document.querySelector('#pudgeStudyCard .pudge-study-state');
     if (badge) {
-      for (const name of [...badge.classList]) if (name.startsWith('state-')) badge.classList.remove(name);
-      badge.classList.add(`state-${state}`);
+      showStudyState(badge, card);
       badge.textContent = stateLabel(card);
       const providerName = String(payload.provider || current.backend || '').toLowerCase() === 'jpdb' ? 'jpdb' : 'Jiten';
       badge.title = payload.stale ? (PudgeI18n.t('reading.lastKnownState',{providerName:providerName})) : '';
@@ -865,21 +882,27 @@
       if (words.length >= 500) break;
     }
     if (!words.length) return [];
-    const epoch = studyStateEpoch;
-    const result = await apiStudyStates({backend:'jiten', words, force:Boolean(force)});
-    // The server snapshots the account identity before its network call. Compare
-    // against the current account after the call, so slow old-account responses
-    // cannot color the new account's book.
-    let accountScope = String(result?.account_scope || '');
-    const caps = API()?.study_provider_capabilities
-      ? await API().study_provider_capabilities('jiten') : null;
-    // Compatibility with older WebAppApi builds: the capability endpoint is
-    // authoritative for account identity, so a missing top-level scope must not
-    // discard an otherwise valid state batch. G16 also adds account_scope to the
-    // backend response so mixed-version windows converge after restart.
-    if (!accountScope) accountScope = String(caps?.account_key || '');
-    if (epoch !== studyStateEpoch || !result?.ok || !accountScope ||
-        !caps || accountScope !== String(caps.account_key || '')) return [];
+    let result = null, accountScope = '';
+    for (let attempt = 0; ; attempt += 1) {
+      const epoch = studyStateEpoch;
+      result = await apiStudyStates({backend:'jiten', words, force:Boolean(force)});
+      // The server snapshots the account identity before its network call. Compare
+      // against the current account after the call, so slow old-account responses
+      // cannot color the new account's book.
+      accountScope = String(result?.account_scope || '');
+      const caps = API()?.study_provider_capabilities
+        ? await API().study_provider_capabilities('jiten') : null;
+      // Compatibility with older WebAppApi builds: the capability endpoint is
+      // authoritative for account identity, so a missing top-level scope must not
+      // discard an otherwise valid state batch. G16 also adds account_scope to the
+      // backend response so mixed-version windows converge after restart.
+      if (!accountScope) accountScope = String(caps?.account_key || '');
+      if (!result?.ok || !accountScope || !caps || accountScope !== String(caps.account_key || '')) return [];
+      if (epoch === studyStateEpoch) break;
+      // A word was graded or added meanwhile, so this answer may be older than that. It was
+      // dropped, and up to 500 other words of the page kept the colours of their last parse.
+      if (attempt >= 2) return [];
+    }
     if (studyStateScope && studyStateScope !== accountScope) {
       for (const node of document.querySelectorAll('[data-pudge-study-verified="1"]')) {
         delete node.dataset.pudgeStudyVerified;
@@ -1101,9 +1124,8 @@
     const rows = [...liveStateHydrationPairs.entries()].filter(([, value]) => value.backend === batchBackend).slice(0, 500);
     for (const [key] of rows) liveStateHydrationPairs.delete(key);
     try {
-      const epoch = studyStateEpoch;
+      // Nothing in it when the words changed meanwhile (lookupLiveStates asks again itself).
       const states = await lookupLiveStates(rows.map(([, value]) => value.pair), {backend:batchBackend});
-      if (epoch !== studyStateEpoch) return;
       const byPair = new Map(states.map(row => [`${Number(row?.wordId || 0)}:${Number(row?.readingIndex ?? -1)}`, row]));
       for (const node of document.querySelectorAll('[data-pudge-study-token]')) {
         const token = registry.get(String(node.dataset.pudgeStudyToken || ''));
@@ -1185,7 +1207,6 @@
     activeToken.renderCard = card;
     const meaningsRaw = card.meanings || card.meaningsChunks || [];
     const meanings = Array.isArray(meaningsRaw) ? meaningsRaw.flat?.() || meaningsRaw : [];
-    const state = normalizeState(card);
     const status = stateLabel(card);
     const fallbackOnly = Boolean(token.fallback);
     const wordId = Number(token.wordId ?? token.word_id ?? card.wordId ?? card.word_id ?? 0);
@@ -1204,7 +1225,7 @@
         <button class="pudge-study-close" data-pudge-study-close aria-label="${PudgeI18n.t('action.close')}">×</button>
       </div>
       ${fallbackOnly ? '' : `
-      <div class="pudge-study-subtle"><span class="pudge-study-state state-${esc(state)}">${esc(status)}</span>${card.frequencyRank ? ` <span aria-hidden="true">•</span> ${esc(PudgeI18n.t('reading.frequencyRank', {rank: Number(card.frequencyRank)}))}` : ''}</div>
+      <div class="pudge-study-subtle"><span class="pudge-study-state ${esc(stateClasses(card))}">${esc(status)}</span>${card.frequencyRank ? ` <span aria-hidden="true">•</span> ${esc(PudgeI18n.t('reading.frequencyRank', {rank: Number(card.frequencyRank)}))}` : ''}</div>
       <div class="pudge-study-alt-readings">${esc(window.PudgeJitenWords?.readingsLine(card) || "")}</div>
       ${renderPitchAccent(card)}
       <ol class="pudge-study-meanings">
@@ -1716,12 +1737,11 @@
       const surface = text.slice(start, end);
       if (!surface) continue;
       const card = token.card || vocab.get(`${token.wordId}:${token.readingIndex}`) || {};
-      const state = normalizeState(card);
       const sentence = String(contextText || text);
       const offset = contextText ? Number(contextOffset || 0) : 0;
       const allowOptimalHighlights = highlightOptimalWords !== false && String(mediaContext?.kind || '') !== 'manga';
       const id = registerToken({...token, card, surface, sentence, contextStart:start + offset, contextEnd:end + offset, backend, mediaContext, highlightOptimalWords:allowOptimalHighlights});
-      out += `<span class="pudge-study-word state-${esc(state)}" data-pudge-study-token="${id}">${furigana ? surfaceWithRuby(surface, token, start) : esc(surface)}</span>`;
+      out += `<span class="pudge-study-word ${esc(stateClasses(card))}" data-pudge-study-token="${id}">${furigana ? surfaceWithRuby(surface, token, start) : esc(surface)}</span>`;
       pos = end;
     }
     out += esc(text.slice(pos));
@@ -2226,6 +2246,7 @@
       inflectedPitchCard,
       applyAppearance: applyStudyAppearance,
       normalizeState,
+      isPopularNewWord,
       wordStates: () => [...WORD_STATES],
       defaultColors: () => ({...STUDY_COLORS}),
     },

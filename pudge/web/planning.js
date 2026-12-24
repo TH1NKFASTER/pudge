@@ -20,13 +20,11 @@ function relationNode(item,current=false){
   const coverHtml=`<button type="button" class="relation-cover-action" data-action="url" data-url="${escapeHtml(url)}" aria-label="AniList">${coverBody}</button>`;
   return `<div class="relation-node ${current?'current':''} ${watched?'watched':''}" data-relation-node="1" data-media-id="${item.media_id}" data-title="${escapeHtml(item.title||'')}" data-site-url="${escapeHtml(url)}" data-list-status="${escapeHtml(listStatus)}" data-watched="${watched?'1':'0'}" data-media-status="${escapeHtml(item.media_status||'')}" data-cover-url="${escapeHtml(coverUrl)}" data-year="${escapeHtml(item.season_year??'')}" data-episodes="${escapeHtml(item.episodes??'')}" data-studio="${escapeHtml(item.studio||'')}">${coverHtml}<span class="relation-node-copy"><span class="relation-node-title">${escapeHtml(item.title)}</span>${meta?`<span class="relation-node-meta">${meta}</span>`:''}</span></div>`;
 }
-function relationDiagram(a,full=false){
+function planningRelationDiagram(a){
   const relations=a.relations||{};
-  const prequelSource=full?(relations.full_prequel_levels||relations.prequel_levels||[]):(relations.prequel_levels||[]);
-  const sequelSource=full?(relations.full_sequel_levels||relations.sequel_levels||[]):(relations.sequel_levels||[]);
   const visibleLevel=level=>(Array.isArray(level)?level:[]).filter(item=>String(item?.format||'').toUpperCase()!=='MUSIC');
-  const prequelLevels=prequelSource.map(visibleLevel).filter(level=>level.length).map(level=>full?level:level.slice(0,2));
-  const sequelLevels=sequelSource.map(visibleLevel).filter(level=>level.length).map(level=>full?level:level.slice(0,2));
+  const levels=source=>(source||[]).map(visibleLevel).filter(level=>level.length).map(level=>level.slice(0,2));
+  const prequelLevels=levels(relations.prequel_levels),sequelLevels=levels(relations.sequel_levels);
   if(!prequelLevels.length&&!sequelLevels.length)return '';
   const current=relations.current||{media_id:a.media_id,title:a.title,site_url:a.site_url,format:a.format,season_year:a.season_year,episodes:a.episodes,cover_url:a.cover,list_status:a.list_status,media_status:a.media_status};
   const stages=[];
@@ -211,7 +209,6 @@ function fullRelationGraphDiagram(graph){
   return `${notes.length?`<div class="full-relation-note">${notes.join(' ')}</div>`:''}<div class="full-relation-viewport" data-graph-width="${width}" data-graph-height="${height}"><div class="full-relation-canvas" style="width:${width}px;height:${height}px"><svg class="full-relation-svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" aria-hidden="true"><defs><marker id="fullRelationArrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#7898c7"></path></marker></defs>${edgePaths.join('')}${edgeLabels.join('')}</svg>${nodeHtml}${alternativeHtml}</div></div>`;
 }
 
-function planningRelationDiagram(a){return relationDiagram(a,false);}
 function hydrateCompactRelationsFromGraph(a,graph){
   if(!a||!graph)return false;
   const nodes=(graph.nodes||[]).filter(item=>item&&item.media_id!=null);
@@ -234,8 +231,6 @@ function hydrateCompactRelationsFromGraph(a,graph){
     current,
     prequel_levels:[secondPre.slice(-2),pre.slice(-2)].filter(level=>level.length),
     sequel_levels:[seq.slice(0,2),secondSeq.slice(0,2)].filter(level=>level.length),
-    full_prequel_levels:[secondPre,pre].filter(level=>level.length),
-    full_sequel_levels:[seq,secondSeq].filter(level=>level.length),
     order_mode:'anilist'
   };
   return true;

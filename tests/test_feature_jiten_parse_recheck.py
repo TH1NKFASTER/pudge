@@ -28,7 +28,7 @@ DAY = 86400.0
 def _wait() -> None:
     for thread in list(threading.enumerate()):
         if thread.name.startswith("ln-jiten") and thread is not threading.current_thread():
-            thread.join(10)
+            thread.join(60)  # ten seconds were too few once, on a Mac that stood still for a minute
 
 
 @pytest.fixture

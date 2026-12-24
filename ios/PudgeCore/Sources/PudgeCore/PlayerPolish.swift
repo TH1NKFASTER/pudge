@@ -105,6 +105,16 @@ public enum EpisodeDownloadOrder {
         }
     }
 
+    /// The download queue: the first of it stays there while it downloads (`running`), then the
+    /// episodes tapped one by one in the order of the taps, then the others ("Download all") as
+    /// `arrange` puts them.
+    public static func queue<Item>(_ items: [Item], running: Bool, tapped: [Int], id: (Item) -> Int,
+                                   arrange: ([Item]) -> [Item]) -> [Item] {
+        let first = Array(items.prefix(running ? 1 : 0)), waiting = items.dropFirst(first.count)
+        let chosen = tapped.compactMap { wanted in waiting.first { id($0) == wanted } }
+        return first + chosen + arrange(waiting.filter { !tapped.contains(id($0)) })
+    }
+
     private static func rank(_ value: Int, target: Int) -> (Int, Int) {
         (value < target ? 1 : 0, value)
     }

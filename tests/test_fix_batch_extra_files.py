@@ -25,7 +25,7 @@ def _no_prepare(monkeypatch) -> None:
     def refuse(*args, **_kwargs):
         raise AssertionError(f"subtitle preparation started for {args[0]!r}")
 
-    monkeypatch.setattr("pudge.manager.subprocess.Popen", refuse)
+    monkeypatch.setattr("pudge.prepare_worker.subprocess.Popen", refuse)
 
 
 def _series(db, *, progress: int = 0) -> None:

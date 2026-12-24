@@ -26,6 +26,7 @@ import statistics
 from collections.abc import Sequence
 
 from .clock_blocks import _in_order
+from .line_clocks import binomial_tail
 
 VERSION = "small-cuts-1"
 GRID_SECONDS = 0.05
@@ -64,27 +65,6 @@ def _nearest(values: Sequence[float], target: float) -> float:
 def _lead(starts: Sequence[float], onsets: Sequence[float]) -> float | None:
     near = [d for d in (_nearest(onsets, start) for start in starts) if abs(d) <= LEAD_WINDOW_SECONDS]
     return float(statistics.median(near)) if len(near) >= MIN_LEAD_LINES else None
-
-
-def _binomial_tail(size: int, hits: int, rate: float) -> float:
-    rate = min(0.95, max(1e-6, rate))
-    try:
-        return sum(math.comb(size, k) * rate**k * (1.0 - rate) ** (size - k) for k in range(hits, size + 1))
-    except OverflowError:
-        # A stretch of more than ~1000 lines (a film on one clock a second off): math.comb()
-        # no longer fits a float, and the error cost the file its clock-block, stretch and
-        # cold-open corrections too. The same sum in logarithms.
-        log_rate, log_rest, log_size = math.log(rate), math.log1p(-rate), math.lgamma(size + 1)
-        return sum(
-            math.exp(
-                log_size
-                - math.lgamma(k + 1)
-                - math.lgamma(size - k + 1)
-                + k * log_rate
-                + (size - k) * log_rest
-            )
-            for k in range(hits, size + 1)
-        )
 
 
 def correct_small_cuts(
@@ -216,7 +196,7 @@ def correct_small_cuts(
         control = statistics.median(
             sum(hit(line, clock + delta) for line in members) for delta in CONTROL_OFFSETS
         )
-        tail = _binomial_tail(size, hits, max(chance, control / size))
+        tail = binomial_tail(size, hits, max(chance, control / size))
         applied = bool(
             size >= MIN_LINES
             and hits >= MIN_HIT_SHARE * size

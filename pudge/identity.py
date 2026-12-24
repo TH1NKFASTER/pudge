@@ -48,7 +48,33 @@ class IdentityResolver:
     def record(self, identity: MediaIdentity) -> dict[str, Any]:
         now = time.time()
         canonical_id = identity.canonical_id
+        path_value = str(identity.video_path or "")
         with self.database.connect() as conn:
+            if path_value and canonical_id.startswith("anime:"):
+                # The file was recorded before its episode was known (a provisional "local:"
+                # identity of its path). Its path is unique in the ledger, so the identity with
+                # the episode could never be written: every later record failed (Black Clover
+                # 2nd Season E9, on every poll). The provisional row becomes this identity.
+                provisional = conn.execute(
+                    "SELECT canonical_id FROM media_identity_ledger "
+                    "WHERE video_path=? AND canonical_id!=? AND canonical_id LIKE 'local:%' AND locked=0",
+                    (path_value, canonical_id),
+                ).fetchone()
+                if provisional is not None:
+                    taken = conn.execute(
+                        "SELECT locked FROM media_identity_ledger WHERE canonical_id=?", (canonical_id,)
+                    ).fetchone()
+                    if taken is None:
+                        conn.execute(
+                            "UPDATE media_identity_ledger SET canonical_id=? WHERE canonical_id=?",
+                            (canonical_id, provisional[0]),
+                        )
+                    elif not taken[0]:
+                        # The episode's row takes this path (below): the provisional one goes.
+                        # A locked episode row keeps its own file, and this one its row.
+                        conn.execute(
+                            "DELETE FROM media_identity_ledger WHERE canonical_id=?", (provisional[0],)
+                        )
             conn.execute(
                 """
                 INSERT INTO media_identity_ledger(
@@ -72,7 +98,7 @@ class IdentityResolver:
                     identity.media_id,
                     identity.media_episode,
                     identity.release_episode,
-                    str(identity.video_path or ""),
+                    path_value,
                     identity.fingerprint,
                     str(identity.torrent_hash or "").casefold(),
                     str(identity.source or ""),

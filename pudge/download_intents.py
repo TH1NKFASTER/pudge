@@ -6,6 +6,7 @@ import time
 from typing import Any
 from .database import STATE_PREFIX_SQL, state_prefix_bounds
 from .i18n import err
+from .logging_utils import log_ignored
 
 KEY_PREFIX = "download_intent:"
 
@@ -381,6 +382,7 @@ class DownloadIntentStore:
                     f"SELECT value FROM state WHERE {STATE_PREFIX_SQL}", state_prefix_bounds(KEY_PREFIX)
                 ).fetchall()
         except Exception:
+            log_ignored()
             return 0
         count = 0
         for row in rows:

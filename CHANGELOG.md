@@ -2,6 +2,75 @@
 
 ## Unreleased
 
+## v0.8.3 — iPhone downloads that go on in the background and straight from the Mac, read-along by the narrator's pauses, better subtitle clocks, and a full code review
+
+Range: [v0.8.2 → v0.8.3](https://github.com/TH1NKFASTER/pudge/compare/v0.8.2...v0.8.3).
+
+These notes are derived from the changes since v0.8.2. The database schema stays at v13. Rebuild the iPhone / iPad app from `ios/` in Xcode for its changes; the Mac release works without it.
+
+### Before you update
+- Every Ready episode is looked at once more by the new timing steps, a few at a time in the background; its subtitles stay playable meanwhile, and subtitles you chose yourself are left alone.
+- Every light novel paired with an audiobook is aligned again in the background (some 10–20 seconds a book); the old alignment stays in use until then, and alignments of earlier versions are removed.
+- Copies of episodes prepared for the iPhone no longer stay on the Mac once the phone has them.
+
+### iPhone and iPad downloads
+- Downloads go on when you leave Pudge or lock the screen. On iOS 26 and later iOS keeps Pudge running for them and shows the progress, also on the lock screen; on older iOS and on the iPad, iOS itself takes over from the bytes that are already here, also when it has closed Pudge meanwhile.
+- Straight from the Mac: when the router is slow and the Mac is near, episodes, audiobooks, light novels and manga come over a direct Wi-Fi connection between the Mac and the device, as with AirDrop, many times faster. Lost or no faster, the download goes on over the router. Settings → Downloads → Direct Wi‑Fi from the Mac turns it off.
+- Episodes tapped one by one come one after another, in the order of the taps and ahead of "Download all"; a waiting episode has Play (from the Mac).
+- An episode that has to be re-encoded for the phone is ready sooner and is smaller, and the Mac prepares the likeliest next ones ahead: by how close they are to the last one you began and how lately you played the title. Never while a video plays, while the Mac saves energy, or into the last free space. A film that does not fit on the Mac's disk is refused with the sizes.
+- An audiobook has one button, Download: the Mac prepares the book by itself and the download begins when it is ready, also when Pudge was left meanwhile. It needs its own size and 500 MB free, no longer twice its size and 5 GB.
+
+### iPhone and iPad
+- The player turns as in YouTube: a full-screen button at the timeline and a swipe up or down on the video, also with the rotation lock on.
+- Word colours (Settings): new words that are already in one of your decks, popular new words in none of them (up to rank 30 000 by default; on the Mac in Settings → Light novels → Reader), and the only new word of a sentence (N+1).
+- Words are added to a deck without the Mac: straight to Jiten or jpdb, and without a connection as soon as there is one. A word added from the video player gets the frame and the line's audio on its Jiten card. The word card says "Not in a deck" and has Add at the top.
+- Review cards name the words written alike with another reading, as on the Mac.
+- The anime list offers what the Mac has, also movies, titles watched without Japanese subtitles and finished titles to watch again, and opens several times faster.
+- Audiobook player: a volume slider from 0 to 200 %, kept per book; ±15 s stops at a chapter's start; "End of chapter" waits for the end of the chapter jumped to.
+- Finish volume, Mark light novel read, Finished and the place in a volume read from the Mac are kept without the Mac and sent later. A progress reset on the Mac is a reset on the phone too, and an audiobook whose files changed goes on at the Mac's place instead of the beginning.
+- Settings say when Pudge on the Mac has a new certificate and the device has to be connected again.
+
+### Light novels with audiobooks
+- The text follows the narrator's own pauses, measured in the audio for the whole book at once. On 20 books, 99.7 % of 4679 checked sentence beginnings are within 0.3 s of the voice (83 % before), and chapters that began at the wrong place went from 15 % to under 3 %.
+- Audiobook files numbered with kanji are heard in their order (they could play as chapter 1, 3, 2); the place and the bookmarks move with them.
+- Music between the first lines of a chapter no longer counts as reading.
+
+### Subtitles
+- An episode whose clock changes on the way (a longer pause, an opening cut in another way) changes from one clock to the next between the right two lines; up to 24 lines beside the change came some 5 s off.
+- One way of aligning for a single candidate file and for several: a single file gets every check too, and one that turns out to be of another episode or another cut is refused instead of being offered as it came.
+- Cold opens made mostly of gasps and cries, after a music mark, or in files timed for this very release get their own clock.
+- The check for better subtitles compares where the lines are, on the video's own track, not only the scores, and never takes a worse file. The last episode of a season is looked for as often as any new one.
+- A timing set on the phone is no longer erased by mpv or moved to another subtitle, and a re-timed or replaced subtitle no longer keeps the old delay.
+
+### Release search and downloads
+- Split cours: Part 2 is no longer offered or downloaded from the episodes of Part 1, and Planning looks for episode 1 from the premiere on.
+- Release names read at the same time no longer mix their titles, groups and episodes. "Show 13 - 24" is a pack, NCOPa / NCOPb are extras, and a name that ends in a dash no longer stops a scan.
+- A qBittorrent download is never deleted because its status did not come, and a refused login waits instead of running into qBittorrent's ban.
+- A finished download can be removed while Pudge's torrent client is stopped, a title dropped while Torrents are off stops downloading at the next On, and records of files that went away long ago are forgotten.
+
+### Anime and AniList
+- A file with two episodes counts for both of them; movies and one-part specials are episode 1 whatever their file is called.
+- A watch outlives its file: an episode replaced by a better release, or deleted, keeps its place and its watch.
+- Changes made while AniList is away are sent in the order they were made, a newer status or score is never lost to an older one, and a progress reset takes back what was still waiting to be sent.
+- A completed movie watched again is Completed again after it.
+
+### Review gate and study
+- A card reviewed elsewhere since it was offered is not graded twice, and Undo does not take back a newer review.
+
+### Reading
+- The audiobook and light-novel lists stand still while a book is analysed.
+- Light novels: a title that is a number ("86") is found on Jiten, Find goes through its hits in the order of the text, and pairing an audiobook from the shelf no longer starts the novel on AniList.
+- Manga: the AniList window of a volume offers Unlink again, and a CBZ replaced by one with other pages is read anew.
+
+### A lighter Pudge
+- On a large library the window gets 0.6 MB a refresh instead of 2.8, the same subtitle files are not aligned again every day, and backups leave deleted rows out.
+- The window and the server for the iPhone start at once also where DNS does not answer (they waited half a minute for it).
+- Started in the background by an installer, Pudge does its scheduled work without a window. While an iPhone or iPad uses it, macOS no longer slows it down (App Nap).
+
+### Reliability
+- The whole code was reviewed again, against real libraries and logs. Preparing an episode and playing a video run in steps of their own instead of functions of more than a thousand lines, checked to do the same as before.
+- Errors that left no trace get a line in the log, with the place and the error and without passwords, tokens or keys: some 280 of them, and every failed or refused call of the window.
+
 ## v0.8.2 — Study on the iPhone without the Mac, steadier subtitle timing and release names, word lists, and five review rounds
 
 Range: [v0.8.1 → v0.8.2](https://github.com/TH1NKFASTER/pudge/compare/v0.8.1...v0.8.2).

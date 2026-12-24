@@ -435,6 +435,7 @@ def test_a_failed_aria2_download_is_added_again(tmp_path: Path) -> None:
     calls: list[tuple] = []
     info_hash = "a" * 40
     client._run_hook = lambda: None
+    client.state_dir = tmp_path
     client.ensure_running = lambda: None
     client._load_metadata = lambda: {"gid1": {"info_hash": info_hash}}
 

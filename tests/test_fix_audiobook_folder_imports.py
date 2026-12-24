@@ -196,6 +196,9 @@ def _watched_api(root: Path) -> WebAppApi:
         library=types.SimpleNamespace(recursive=True),
     )
     api.audiobooks = _WatchedRecorder()
+    service = object.__new__(AudiobookService)  # which folders are one book is its own rule
+    api.audiobooks.is_disc_folder = service.is_disc_folder  # type: ignore[attr-defined]
+    api.audiobooks.folder_import_targets = service.folder_import_targets  # type: ignore[attr-defined]
     api.manga = _WatchedRecorder()
     api.light_novels = _WatchedRecorder()
     api.manager = types.SimpleNamespace(db=_WatchedRecorder())
@@ -235,3 +238,34 @@ def test_watched_folder_audiobooks_are_not_transcribed_and_junk_is_skipped(tmp_p
         ("import_file", "Single.m4b", {"prepare_transcription": False}),
         ("import_folder", "Some Audiobook", {"prepare_transcription": False}),
     ]
+
+
+def test_watched_folder_keeps_the_discs_of_one_book_together(tmp_path: Path) -> None:
+    """CD1/ and CD2/ became two audiobooks named "CD1" and "CD2"; dropped on the window the same
+    folder was one."""
+    root = tmp_path / "Downloads"
+    for folder in ("Book/CD1", "Book/CD2", "Shelf/Volume 1", "Shelf/Volume 2", "Single/Disc 1"):
+        (root / folder).mkdir(parents=True)
+        for track in range(1, 2 if folder.startswith("Single") else 3):
+            (root / folder / f"{track:02d}.mp3").write_bytes(b"x")
+    api = _watched_api(root)
+    WebAppApi.scan_watched_media_folders(api)
+    assert sorted((kind, name) for kind, name, _options in api.audiobooks.calls) == [
+        ("import_folder", "Book"),
+        ("import_folder", "Single"),
+        ("import_folder", "Volume 1"),
+        ("import_folder", "Volume 2"),
+    ]
+
+
+def test_discs_an_earlier_scan_made_books_of_stay_books(tmp_path: Path) -> None:
+    root = tmp_path / "Downloads"
+    for disc in (1, 2):
+        (root / "Book" / f"CD{disc}").mkdir(parents=True)
+        for track in (1, 2):
+            (root / "Book" / f"CD{disc}" / f"{track:02d}.mp3").write_bytes(b"x")
+    api = _watched_api(root)
+    known = {WebAppApi._watched_import_key("audiobooks", root / "Book" / f"CD{disc}") for disc in (1, 2)}
+    api.manager.db.get_state = lambda key, default="": "earlier" if key in known else default
+    WebAppApi.scan_watched_media_folders(api)
+    assert sorted(name for _kind, name, _options in api.audiobooks.calls) == ["CD1", "CD2"]

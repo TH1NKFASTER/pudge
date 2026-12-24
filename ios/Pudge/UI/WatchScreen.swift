@@ -86,32 +86,6 @@ final class EpisodeLauncher: ObservableObject {
         }
     }
 
-    /// Download and play now: the download starts (from the episode's start, in order) and the
-    /// player opens once the Mac has the copy ready, playing the part already here and the rest
-    /// from the Mac while the download goes on (play while downloading).
-    func downloadAndWatch(_ item: EpisodeItem, media: MediaModel, quality: VideoQuality? = nil) {
-        guard !busy(media) else { return }
-        if media.videoJobs[item.id] == nil, !media.videoQueue.contains(where: { $0.id == item.id }) {
-            Task { await media.download(item, quality: quality) }
-        }
-        checking = item.id
-        Task {
-            // The Mac prepares the copy (a smaller one is made first): its progress shows in the row.
-            // The download task may not have started yet: a few seconds' grace before "not running".
-            let began = Date()
-            while media.downloadingCopies[item.id] == nil && media.localEpisodes[item.id] == nil {
-                let running = media.videoJobs[item.id] != nil || media.videoQueue.contains(where: { $0.id == item.id })
-                if !running && Date().timeIntervalSince(began) > 3 { break }
-                try? await Task.sleep(nanoseconds: 500_000_000)
-                guard checking == item.id else { return }
-            }
-            checking = nil
-            if let local = media.localEpisodes[item.id] { start(local, media: media) }
-            else if media.downloadingCopies[item.id] != nil { watch(item, media: media) }
-            // Cancelled or failed: the download said why.
-        }
-    }
-
     private func streamNow(_ item: EpisodeItem, media: MediaModel) async {
         guard let playback = await media.prepareStream(item) else { return }
         // Another player opened meanwhile: this one does not pop up later over it.
@@ -153,7 +127,7 @@ struct WatchScreen: View {
         for local in media.localEpisodes.values.sorted(by: { $0.number < $1.number }) where !known.contains(local.id) {
             let item = EpisodeItem(id: local.id, mediaId: local.mediaId ?? 0, number: local.number, title: local.title, episodeTitle: "",
                                    watched: false, position: Double(local.positionMs) / 1000, duration: Double(local.durationMs) / 1000,
-                                   prepared: true, preparing: false)
+                                   prepared: true, preparing: false, numberEnd: local.numberEnd)
             if let index = result.firstIndex(where: { ($0.mediaId > 0 && $0.mediaId == item.mediaId) || $0.title == item.title }) {
                 result[index].episodes.append(item)
                 result[index].episodes.sort { $0.number < $1.number }
@@ -335,8 +309,7 @@ extension MediaModel {
     /// Watched to the end on this iPhone (the Mac may not know yet).
     func finishedHere(_ item: EpisodeItem) -> Bool {
         guard let local = localEpisodes[item.id], local.durationMs > 0 else { return false }
-        if local.watchedSent != nil { return true }
-        return local.positionMs >= local.durationMs - 120_000
+        return local.watchedSent != nil || EpisodeEnd.reached(positionMs: local.positionMs, durationMs: local.durationMs)
     }
     /// Where the episode is: the place on this device, else where watching from the Mac starts (ms).
     func placeMs(_ item: EpisodeItem) -> Int64 {
@@ -439,7 +412,7 @@ struct AnimeGridCard: View {
         return CardStatusText.anime(nextNumber: next?.number, positionMs: next.map { media.placeMs($0) } ?? 0,
                                     durationMs: local?.durationMs ?? next.map { Int64($0.duration * 1000) } ?? 0,
                                     download: next.map { media.cardDownload($0) } ?? .none,
-                                    ready: group.episodes.filter { !$0.watched && !media.finishedHere($0) }.map(\.number),
+                                    ready: group.episodes.filter { !$0.watched && !media.finishedHere($0) }.flatMap { Array($0.number...$0.lastNumber) },
                                     total: group.total, movie: group.movie == true,
                                     unlockEpisode: group.schedule?.nextEpisode, unlockAt: group.schedule?.nextUnlockAt, now: now)
     }
@@ -457,17 +430,17 @@ struct AnimeGridCard: View {
         switch action {
         case .playHere:
             guard let local = media.localEpisodes[item.id] else { return nil }
-            let title = (local.positionMs > 5000 ? "Continue " : "Play ") + "ep \(item.number)"
+            let title = (local.positionMs > 5000 ? "Continue " : "Play ") + "ep \(item.label)"
             return AnyView(CardPlayButton(label: title, busy: busy, dimmed: dimmed) { launcher.start(local, media: media) })
         case .watchFromMac:
             // Downloading with the copy ready on the Mac: plays now from the part already here.
             if media.downloadingCopies[item.id] != nil {
-                let title = (media.streamPositionMs(item) > 5000 ? "Continue " : "Play ") + "ep \(item.number)"
+                let title = (media.streamPositionMs(item) > 5000 ? "Continue " : "Play ") + "ep \(item.label)"
                 return AnyView(CardPlayButton(label: title, hint: "Plays now from the part downloaded and the Mac", busy: busy, dimmed: dimmed) {
                     launcher.watch(item, media: media)
                 })
             }
-            let title = (media.streamPositionMs(item) > 5000 ? "Continue " : "Watch ") + "ep \(item.number)"
+            let title = (media.streamPositionMs(item) > 5000 ? "Continue " : "Watch ") + "ep \(item.label)"
             return AnyView(CardPlayButton(label: title, hint: "Plays from the Mac without downloading", busy: busy, dimmed: dimmed) {
                 launcher.watch(item, media: media)
             })
@@ -478,37 +451,37 @@ struct AnimeGridCard: View {
     @ViewBuilder private func actions(_ item: EpisodeItem) -> some View {
         if let local = media.localEpisodes[item.id] {
             Button { launcher.start(local, media: media) } label: {
-                Label((local.positionMs > 5000 ? "Continue " : "Play ") + "ep \(item.number)", systemImage: "play.fill")
+                Label((local.positionMs > 5000 ? "Continue " : "Play ") + "ep \(item.label)", systemImage: "play.fill")
             }.disabled(launcher.busy(media))
             Button(role: .destructive) { deletePrompt = item } label: {
-                Label("Delete ep \(item.number) from \(PudgeTheme.device)", systemImage: "trash")
+                Label("Delete ep \(item.label) from \(PudgeTheme.device)", systemImage: "trash")
             }
         } else if media.videoJobs[item.id] != nil || media.videoQueue.contains(where: { $0.id == item.id }) {
             if media.downloadingCopies[item.id] != nil {
                 Button { launcher.watch(item, media: media) } label: {
-                    Label((media.streamPositionMs(item) > 5000 ? "Continue " : "Play ") + "ep \(item.number) while it downloads", systemImage: "play.fill")
+                    Label((media.streamPositionMs(item) > 5000 ? "Continue " : "Play ") + "ep \(item.label) while it downloads", systemImage: "play.fill")
                 }.disabled(media.app.macConnection == nil || media.app.macOffline || launcher.busy(media))
             }
             Button(role: .destructive) { media.cancelDownload(item.id) } label: {
-                Label("Cancel download of ep \(item.number)", systemImage: "xmark.circle")
+                Label("Cancel download of ep \(item.label)", systemImage: "xmark.circle")
             }
         } else if media.streamJobs[item.id] != nil {
             Button(role: .destructive) { media.cancelStream(item.id) } label: {
-                Label("Cancel watching ep \(item.number)", systemImage: "xmark.circle")
+                Label("Cancel watching ep \(item.label)", systemImage: "xmark.circle")
             }
         } else {
             let unavailable = media.app.macConnection == nil || media.app.macOffline
             Button { launcher.watch(item, media: media) } label: {
-                Label((media.streamPositionMs(item) > 5000 ? "Continue " : "Watch ") + "ep \(item.number) from the Mac", systemImage: "play.fill")
+                Label((media.streamPositionMs(item) > 5000 ? "Continue " : "Watch ") + "ep \(item.label) from the Mac", systemImage: "play.fill")
             }.disabled(unavailable || launcher.busy(media))
-            Button { Task { await media.download(item) } } label: {
-                Label("Download ep \(item.number)", systemImage: "arrow.down.circle")
+            Button { media.downloadNext(item) } label: {
+                Label("Download ep \(item.label)", systemImage: "arrow.down.circle")
             }.disabled(unavailable)
             if media.app.macSupports("video-quality") {
                 Menu {
                     DownloadQualityChoices(media: media, item: item)
                 } label: {
-                    Label("Download ep \(item.number) as…", systemImage: "arrow.down.circle.dotted")
+                    Label("Download ep \(item.label) as…", systemImage: "arrow.down.circle.dotted")
                 }.disabled(unavailable)
             }
         }
@@ -547,10 +520,19 @@ struct EpisodeAction: View {
         case .plain: return PudgeTheme.accent.opacity(0.6)
         }
     }
+    /// Play while it downloads or waits for its turn: what is here from this device, the rest from the Mac.
+    private var playNow: some View {
+        Button { launcher.watch(item, media: media) } label: {
+            Label("Play", systemImage: "play.fill").font(.caption.bold())
+        }
+        .buttonStyle(.borderless)
+        .disabled(media.app.macConnection == nil || media.app.macOffline || launcher.busy(media))
+        .accessibilityLabel("Play ep \(item.label) while it downloads")
+    }
     var body: some View {
         if let local = media.localEpisodes[item.id] {
             HStack(spacing: 10) {
-                PillButton(title: (local.positionMs > 5000 ? "Continue " : "Play ") + "ep \(item.number)",
+                PillButton(title: (local.positionMs > 5000 ? "Continue " : "Play ") + "ep \(item.label)",
                            systemImage: "play.fill", tint: pillTint, compact: style == .watched) { launcher.start(local, media: media) }
                     .disabled(launcher.busy(media))
                 if launcher.checking == item.id { ProgressView() }
@@ -560,41 +542,39 @@ struct EpisodeAction: View {
                 // Cancel on the left, with the episode's other actions.
                 HStack {
                     Button("Cancel") { media.cancelDownload(item.id) }.buttonStyle(.borderless).font(.caption)
-                    Text("Ep \(item.number): " + MacCardText.job(phase: job.phase, fraction: job.fraction)).font(.caption)
+                    Text("Ep \(item.label): " + MacCardText.job(phase: job.phase, fraction: job.fraction)).font(.caption)
                     Spacer()
                     // The copy is coming: Play starts now from the part here, the rest from the Mac.
-                    if media.downloadingCopies[item.id] != nil {
-                        Button { launcher.watch(item, media: media) } label: {
-                            Label("Play", systemImage: "play.fill").font(.caption.bold())
-                        }
-                        .buttonStyle(.borderless)
-                        .disabled(media.app.macConnection == nil || media.app.macOffline || launcher.busy(media))
-                        .accessibilityLabel("Play ep \(item.number) while it downloads")
-                    }
+                    if media.downloadingCopies[item.id] != nil { playNow }
                     if launcher.checking == item.id { ProgressView() }
+                }
+                ProgressView(value: job.fraction)
+                if job.phase == JobPhase.downloading, let note = media.downloadWay.note {
+                    Text(note).font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+        } else if let job = media.streamJobs[item.id] {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Button("Cancel") { media.cancelStream(item.id) }.buttonStyle(.borderless).font(.caption)
+                    Text("Ep \(item.label): " + MacCardText.job(phase: job.phase, fraction: job.fraction)).font(.caption)
+                    Spacer()
                 }
                 ProgressView(value: job.fraction)
             }
         } else if media.videoQueue.contains(where: { $0.id == item.id }) {
             HStack {
                 Button("Cancel") { media.cancelDownload(item.id) }.buttonStyle(.borderless).font(.caption)
-                Label("Ep \(item.number) queued", systemImage: "clock").font(.caption).foregroundStyle(.secondary)
+                Label("Ep \(item.label) queued", systemImage: "clock").font(.caption).foregroundStyle(.secondary)
                 Spacer()
-            }
-        } else if let job = media.streamJobs[item.id] {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Button("Cancel") { media.cancelStream(item.id) }.buttonStyle(.borderless).font(.caption)
-                    Text("Ep \(item.number): " + MacCardText.job(phase: job.phase, fraction: job.fraction)).font(.caption)
-                    Spacer()
-                }
-                ProgressView(value: job.fraction)
+                playNow
+                if launcher.checking == item.id { ProgressView() }
             }
         } else {
             let unavailable = media.app.macConnection == nil || media.app.macOffline
             HStack(spacing: 10) {
                 // Streams from the Mac over the local network; nothing stays on this device.
-                PillButton(title: (media.streamPositionMs(item) > 5000 ? "Continue " : "Watch ") + "ep \(item.number)",
+                PillButton(title: (media.streamPositionMs(item) > 5000 ? "Continue " : "Watch ") + "ep \(item.label)",
                            systemImage: "play.fill", tint: pillTint, compact: style == .watched) { launcher.watch(item, media: media) }
                     .disabled(unavailable || launcher.busy(media))
                     .accessibilityHint("Plays from the Mac without downloading")
@@ -604,11 +584,11 @@ struct EpisodeAction: View {
                 } label: {
                     Label("Download", systemImage: "arrow.down.circle").font(style == .watched ? Font.caption.bold() : Font.subheadline.bold())
                 } primaryAction: {
-                    Task { await media.download(item) }
+                    media.downloadNext(item)
                 }
                 .buttonStyle(.borderless)
                 .disabled(unavailable)
-                .accessibilityLabel("Download ep \(item.number) to watch without the Mac")
+                .accessibilityLabel("Download ep \(item.label) to watch without the Mac")
                 if launcher.checking == item.id { ProgressView() }
             }
         }
@@ -623,7 +603,7 @@ struct DownloadQualityChoices: View {
     var body: some View {
         let chosen = VideoQuality.stored(VideoQuality.downloadKey)
         ForEach(VideoQuality.allCases, id: \.self) { quality in
-            Button { Task { await media.download(item, quality: quality) } } label: {
+            Button { media.downloadNext(item, quality: quality) } label: {
                 Label(Self.title(quality, item: item), systemImage: quality == chosen ? "checkmark" : "arrow.down.circle")
             }
         }
@@ -699,7 +679,7 @@ struct AnimeDetailScreen: View {
                 Button {
                     switch pickAction {
                     case .download(let id):
-                        if let item = value.episodes.first(where: { $0.id == id }) { Task { await media.download(item) } }
+                        if let item = value.episodes.first(where: { $0.id == id }) { media.downloadNext(item) }
                     case .choose: picking = true
                     case .unavailable: break
                     }
@@ -742,6 +722,7 @@ struct EpisodeDownloadSheet: View {
         // The episode's own title under its number (as in the episode list).
         let names = Dictionary(episodes.filter { !$0.episodeTitle.isEmpty && $0.episodeTitle != $0.title }.map { ($0.id, $0.episodeTitle) },
                                uniquingKeysWith: { first, _ in first })
+        let labels = Dictionary(episodes.map { ($0.id, $0.label) }, uniquingKeysWith: { first, _ in first })
         NavigationStack {
             List {
                 Section {
@@ -760,7 +741,7 @@ struct EpisodeDownloadSheet: View {
                                 Image(systemName: row.fixed || selection.contains(row.id) ? "checkmark.circle.fill" : "circle")
                                     .foregroundStyle(row.fixed ? Color.secondary : Color.accentColor)
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text("Episode \(row.number)").foregroundStyle(row.fixed ? Color.secondary : Color.primary)
+                                    Text("Episode \(labels[row.id] ?? String(row.number))").foregroundStyle(row.fixed ? Color.secondary : Color.primary)
                                     if let name = names[row.id] {
                                         Text(name).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                                     }
@@ -827,7 +808,7 @@ struct EpisodeRow: View {
                     if style == .next {
                         Text("Next to watch").font(.caption2.bold()).foregroundStyle(PudgeTheme.accent)
                     }
-                    Text("Episode \(item.number)").font(titleFont)
+                    Text("Episode \(item.label)").font(titleFont)
                         .foregroundStyle(style == .watched ? Color.secondary : Color.primary)
                     if !item.episodeTitle.isEmpty && item.episodeTitle != item.title {
                         Text(item.episodeTitle).font(style == .watched ? Font.caption2 : Font.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -928,6 +909,8 @@ struct VideoGestureLayer: UIViewRepresentable {
     var subtitleBase: CGRect = .zero
     var onTap: (VideoTapAction) -> Void
     var onZoom: (VideoZoomGesture) -> Void
+    /// A swipe up (true) or down on the picture at 1× (full screen on the iPhone).
+    var onSwipe: (Bool) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -941,7 +924,12 @@ struct VideoGestureLayer: UIViewRepresentable {
         let pan = UIPanGestureRecognizer(target: coordinator, action: #selector(Coordinator.panned(_:)))
         pan.minimumNumberOfTouches = 1
         pan.maximumNumberOfTouches = 1
-        for recognizer in [tap, pinch, pan] as [UIGestureRecognizer] {
+        let swipes = [UISwipeGestureRecognizer.Direction.up, .down].map { direction in
+            let swipe = UISwipeGestureRecognizer(target: coordinator, action: #selector(Coordinator.swiped(_:)))
+            swipe.direction = direction
+            return swipe
+        }
+        for recognizer in [tap, pinch, pan] + swipes as [UIGestureRecognizer] {
             recognizer.delegate = coordinator
             view.addGestureRecognizer(recognizer)
         }
@@ -1021,6 +1009,8 @@ struct VideoGestureLayer: UIViewRepresentable {
             }
         }
 
+        @objc func swiped(_ recognizer: UISwipeGestureRecognizer) { layer.onSwipe(recognizer.direction == .up) }
+
         /// A touch on the subtitle line (a word, its selection, a handle's target past its edges)
         /// or on any selection on screen (or while a handle is dragged) is the text's: no tap,
         /// pinch or pan of the video starts from it.
@@ -1036,9 +1026,11 @@ struct VideoGestureLayer: UIViewRepresentable {
             }
         }
 
-        /// The drag only pans a zoomed picture (at 1× it does not start, nothing else waits on it).
+        /// The drag only pans a zoomed picture (at 1× it does not start, nothing else waits on it);
+        /// a swipe turns the screen only at 1×.
         func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
-            recognizer === pan ? layer.zoomed : true
+            if recognizer is UISwipeGestureRecognizer { return !layer.zoomed }
+            return recognizer === pan ? layer.zoomed : true
         }
 
         /// Pinch and pan go together (VideoZoom ignores the pan while the pinch lasts).
@@ -1169,6 +1161,23 @@ enum PlayerAudioSession {
             }
             let took = ProcessInfo.processInfo.systemUptime - started
             if took > 1 { AppLog.write("player", String(format: "audio session activation took %.1f s", took)) }
+        }
+    }
+
+    /// The audiobook's session (spoken audio) on the same queue, awaited: the book starts once
+    /// the session is active. On the main thread it was a hang risk (Xcode: "AVAudioSession Hang
+    /// Risk"), and its release could cross a video's activation.
+    static func activateSpokenAudio() async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            queue.async {
+                do {
+                    try AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio)
+                    try AVAudioSession.sharedInstance().setActive(true)
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
         }
     }
 
@@ -1369,10 +1378,10 @@ final class VideoController: ObservableObject {
 
     /// The episode takes the lock screen / Control Center and the headphones' presses (the
     /// audiobook is forgotten when an episode opens: a press on the AirPods started it).
-    func takeRemoteCommands(title: String, number: Int) {
+    func takeRemoteCommands(title: String, episode label: String) {
         guard !closed else { return }
         nowPlayingTitle = title
-        nowPlayingSubtitle = VideoNowPlaying.subtitle(number: number)
+        nowPlayingSubtitle = VideoNowPlaying.subtitle(label: label)
         releaseRemoteTargets()
         let commands = MPRemoteCommandCenter.shared()
         NowPlayingCommands.setEnabled(false)
@@ -1709,7 +1718,7 @@ final class VideoController: ObservableObject {
 }
 
 /// The orientations the app allows now (PlayerOrientation), asked by the app delegate. On the
-/// iPhone the video player follows the phone or the side its lock keeps; the iPad is unchanged.
+/// iPhone the video player follows the phone or its full-screen button; the iPad is unchanged.
 @MainActor
 enum PlayerOrientationGate {
     private(set) static var allowed: PlayerOrientation.Allowed = .app
@@ -1749,11 +1758,23 @@ enum PlayerOrientationGate {
         }
     }
 
-    /// The player opened, closed or its lock changed: the allowed orientations follow, and the
-    /// screen turns to a locked side now (following the phone: no turn, the player opens the way
-    /// the phone is held).
-    static func apply(playerOnScreen: Bool, lock: PlayerRotationLock) {
-        allowed = PlayerOrientation.allowed(isPad: isPad, playerOnScreen: playerOnScreen, lock: lock)
+    /// How the phone is held now (nil: flat, or not known; with Control Center's lock on iOS
+    /// reports no turns).
+    static var deviceSide: ScreenSide? {
+        switch UIDevice.current.orientation {
+        case .portrait: return .portrait
+        case .portraitUpsideDown: return .portraitUpsideDown
+        case .landscapeLeft: return .landscapeLeft
+        case .landscapeRight: return .landscapeRight
+        default: return nil
+        }
+    }
+
+    /// The player opened, closed or its full-screen button changed the mode: the allowed
+    /// orientations follow, and with `turn` the screen turns there now (none: the player opens
+    /// the way the phone is held).
+    static func apply(playerOnScreen: Bool, mode: PlayerScreenMode, turn: PlayerOrientation.Turn? = nil) {
+        allowed = PlayerOrientation.allowed(isPad: isPad, playerOnScreen: playerOnScreen, mode: mode)
         guard let scene else { return }
         for window in scene.windows {
             var controller = window.rootViewController
@@ -1762,8 +1783,8 @@ enum PlayerOrientationGate {
                 controller = current.presentedViewController
             }
         }
-        guard allowed != .app else { return }
-        scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { error in
+        guard !isPad, let turn else { return }
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: turn == .landscape ? .landscape : .portrait)) { error in
             AppLog.write("video", "orientation not changed: \(error.localizedDescription)")
         }
     }
@@ -1776,8 +1797,10 @@ struct VideoPlayerScreen: View {
     let stream: StreamPlayback?
     @StateObject private var video: VideoController
     @State private var retrying = false
-    /// The player's own rotation lock (iPhone): the side shown when locked, or follow the phone.
-    @State private var rotationLock: PlayerRotationLock = .followDevice
+    /// iPhone: the player turns with the phone, or as its full-screen button said.
+    @State private var screenMode: PlayerScreenMode = .followDevice
+    /// How the phone was last held (flat on a table: as before).
+    @State private var deviceSide: ScreenSide?
     @Environment(\.dismiss) private var dismiss
     @State private var track: SubtitleTrack?
     /// Set once the player went (onDisappear): a subtitle read still running starts nothing.
@@ -1851,7 +1874,8 @@ struct VideoPlayerScreen: View {
             // there, see PlayerTouchView); a plain line stays in SwiftUI below.
             VideoGestureLayer(zoomed: zoom.isZoomed, subtitle: subtitleLine, subtitleBase: subtitleBase,
                               onTap: { action in perform(action) },
-                              onZoom: { gesture in zoomGesture(gesture) })
+                              onZoom: { gesture in zoomGesture(gesture) },
+                              onSwipe: { up in swiped(up: up) })
                 .ignoresSafeArea()
                 .accessibilityHidden(true)
             if let ripple { rippleView(ripple) }
@@ -1901,7 +1925,15 @@ struct VideoPlayerScreen: View {
             lookup = nil; textLookup = nil
             dismiss()
         }
-        .onChange(of: rotationLock) { _, lock in PlayerOrientationGate.apply(playerOnScreen: true, lock: lock) }
+        .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
+            // Held the way the full-screen button chose: the player follows the phone again.
+            guard let side = PlayerOrientationGate.deviceSide else { return }
+            deviceSide = side
+            let mode = PlayerOrientation.deviceTurned(screenMode, to: side)
+            guard mode != screenMode else { return }
+            screenMode = mode
+            PlayerOrientationGate.apply(playerOnScreen: true, mode: mode)
+        }
         // Small at the bottom (a card in the corner in landscape): the video stays in view.
         .bottomPanel(item: $lookup, onDismiss: resume) { item in WordSheet(media: media, lookup: item) }
         .bottomPanel(item: $textLookup, title: "Look up", onDismiss: resume) { item in TextLookupSheet(media: media, lookup: item) }
@@ -1914,7 +1946,9 @@ struct VideoPlayerScreen: View {
             media.playerOpened(episode.id)
             // On screen (again): the read below may start the player.
             playerClosed = false
-            PlayerOrientationGate.apply(playerOnScreen: true, lock: rotationLock)
+            UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+            deviceSide = PlayerOrientationGate.deviceSide ?? deviceSide
+            PlayerOrientationGate.apply(playerOnScreen: true, mode: screenMode)
             // The audiobook is forgotten (its place saved): the headphones and the lock screen are
             // the episode's now. The audio session stays for the video.
             media.app.player.stop(releaseSession: false)
@@ -1932,7 +1966,7 @@ struct VideoPlayerScreen: View {
                     : stream?.stream.video.sizeBytes
                 video.begin(episodeId: episode.id, local: stream == nil, fileBytes: fileBytes, expectedMs: episode.durationMs,
                             subtitles: track?.cues.count)
-                video.takeRemoteCommands(title: episode.title, number: episode.number)
+                video.takeRemoteCommands(title: episode.title, episode: episode.label)
                 video.player.play()
                 // Fresh Jiten states for the subtitle words (the downloaded ones may be old); they are
                 // kept with the episode, so without the Mac words keep the colours of the last update.
@@ -2014,7 +2048,8 @@ struct VideoPlayerScreen: View {
             if stream != nil { media.endStream(episode.id) } else { Task { await media.refreshEpisodes() } }
             media.playerClosed(episode.id)
             // The app's own orientations again (the iPhone list follows the device or its lock).
-            PlayerOrientationGate.apply(playerOnScreen: false, lock: rotationLock)
+            PlayerOrientationGate.apply(playerOnScreen: false, mode: screenMode, turn: PlayerOrientation.closing(screenMode))
+            UIDevice.current.endGeneratingDeviceOrientationNotifications()
         }
     }
 
@@ -2056,7 +2091,7 @@ struct VideoPlayerScreen: View {
                 Button("Try again") { Task { await retryStream() } }
                     .buttonStyle(.borderedProminent)
                 if let item = stream?.item, media.localEpisodes[item.id] == nil {
-                    Button("Download") { dismiss(); Task { await media.download(item) } }
+                    Button("Download") { dismiss(); media.downloadNext(item) }
                         .buttonStyle(.bordered)
                 }
             }
@@ -2128,7 +2163,7 @@ struct VideoPlayerScreen: View {
                 .accessibilityHidden(true)
             Group {
                 switch panel {
-                case .timing: SubtitleTimingSheet(delays: delays, episodeId: episode.id)
+                case .timing: SubtitleTimingSheet(delays: delays, episodeId: episode.id, source: episode.subtitleSource)
                 case .size: SubtitleSizeSheet(textPercent: $textPercent)
                 }
             }
@@ -2188,7 +2223,11 @@ struct VideoPlayerScreen: View {
         video.pause()
         let start = cue.start + Int64(delayMs)
         let controller = video
-        lookup = WordLookup(token: token, surface: surface, sentence: cue.text.replacingOccurrences(of: "\n", with: " "),
+        // The line's place in the episode: the Mac cuts its frame and audio for the word's card
+        // (an episode of a previous Mac is not this Mac's of that number).
+        let clip = media.isOtherMac(episode) ? nil
+            : DeckClip(episodeId: episode.id, startMs: start, endMs: cue.end + Int64(delayMs), atMs: video.timeMs)
+        lookup = WordLookup(token: token, surface: surface, sentence: cue.text.replacingOccurrences(of: "\n", with: " "), clip: clip,
                             playFromHere: { [weak controller] in
                                 controller?.seek(start); controller?.player.play(); lookup = nil
                             })
@@ -2297,7 +2336,9 @@ struct VideoPlayerScreen: View {
 
     /// Subtitle words in Jiten's colours (as in the Jiten mpv extension), with furigana as on the Mac.
     private var subtitleStyle: ReaderStyle {
-        var style = ReaderStyle.make(media.readerLook, fontSize: Double(subtitleFontSize), marks: "color", furigana: furigana)
+        var style = ReaderStyle.make(media.readerLook, fontSize: Double(subtitleFontSize), marks: "color", furigana: furigana,
+                                     wordMarks: media.wordMarks)
+        style.oneSentence = true
         style.subtitleLook = media.subtitleLook
         style.palette = .jiten
         style.text = .white
@@ -2314,19 +2355,9 @@ struct VideoPlayerScreen: View {
                 .accessibilityLabel("Close")
             VStack(alignment: .leading) {
                 Text(episode.title).font(.headline).lineLimit(1)
-                Text("Episode \(episode.number)" + (stream == nil ? "" : " · from the Mac")).font(.caption).foregroundStyle(.secondary)
+                Text("Episode \(episode.label)" + (stream == nil ? "" : " · from the Mac")).font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
-            if UIDevice.current.userInterfaceIdiom != .pad {
-                // Keeps the side shown now (upright or on its side); again: follows the phone.
-                Button { touched(); rotationLock = PlayerOrientation.toggled(rotationLock, current: PlayerOrientationGate.currentSide) } label: {
-                    Image(systemName: PlayerOrientation.isLocked(rotationLock) ? "lock.rotation" : "lock.open.rotation")
-                        .font(.title3).frame(width: 44, height: 44)
-                        .foregroundStyle(PlayerOrientation.isLocked(rotationLock) ? Color.accentColor : Color.white)
-                }
-                .accessibilityLabel(PlayerOrientation.isLocked(rotationLock) ? "Rotation locked: tap to follow the device" : "Lock rotation")
-                .accessibilityIdentifier("player-rotation-lock")
-            }
             // Timing and text size are two different settings: each its own button and panel.
             Button { toggleWheelPanel(.timing) } label: {
                 Image(systemName: "timer").font(.title3).frame(width: 44, height: 44)
@@ -2388,10 +2419,13 @@ struct VideoPlayerScreen: View {
     private var controls: some View {
         VStack(spacing: 8) {
             // The played part, and lighter behind it what is already here (no waiting there).
-            SeekBar(timeMs: video.timeMs, durationMs: video.durationMs, buffered: video.buffered,
-                    seek: { video.seek($0) },
-                    onEditingChanged: { editing in scrubbing = editing; touched() })
-                .accessibilityLabel("Position")
+            HStack(spacing: 6) {
+                SeekBar(timeMs: video.timeMs, durationMs: video.durationMs, buffered: video.buffered,
+                        seek: { video.seek($0) },
+                        onEditingChanged: { editing in scrubbing = editing; touched() })
+                    .accessibilityLabel("Position")
+                if UIDevice.current.userInterfaceIdiom != .pad { fullScreenButton }
+            }
             HStack {
                 Text(PudgeTheme.time(video.timeMs)).font(.caption.monospacedDigit())
                 Spacer()
@@ -2409,6 +2443,29 @@ struct VideoPlayerScreen: View {
         }
         .padding(.horizontal, 16).padding(.bottom, 10)
         .background(LinearGradient(colors: [.clear, .black.opacity(0.75)], startPoint: .top, endPoint: .bottom))
+    }
+
+    /// iPhone: full screen on its side and back, as in YouTube (also with Control Center's lock on).
+    private var fullScreenButton: some View {
+        Button { turnScreen(PlayerOrientation.toggled(showing: PlayerOrientationGate.currentSide, device: deviceSide)) } label: {
+            Image(systemName: upright ? "arrow.up.left.and.arrow.down.right" : "arrow.down.right.and.arrow.up.left")
+                .font(.body.bold()).foregroundStyle(.white).frame(width: 44, height: 44)
+        }
+        .accessibilityLabel(upright ? "Full screen" : "Leave full screen")
+        .accessibilityIdentifier("player-full-screen")
+    }
+
+    /// iPhone: a swipe up on the video opens full screen, down leaves it.
+    private func swiped(up: Bool) {
+        guard UIDevice.current.userInterfaceIdiom != .pad, !zoom.isZoomed,
+              let change = PlayerOrientation.swiped(up: up, showing: PlayerOrientationGate.currentSide, device: deviceSide) else { return }
+        turnScreen(change)
+    }
+
+    private func turnScreen(_ change: PlayerOrientation.Change) {
+        touched()
+        screenMode = change.mode
+        PlayerOrientationGate.apply(playerOnScreen: true, mode: change.mode, turn: change.turn)
     }
 
     /// Previous/next subtitle line (the current line restarts when it began over 1.5 s ago).
@@ -2436,6 +2493,9 @@ struct SeekBar: View {
     let seek: (Int64) -> Void
     let onEditingChanged: (Bool) -> Void
     @State private var dragging = false
+    /// True while a finger is on the bar. A touch the system takes over (a swipe home, a call)
+    /// ends no drag: this resets by itself, or the controls stayed on screen from then on.
+    @GestureState private var touching = false
 
     private var played: Double {
         durationMs > 0 ? min(1, max(0, Double(timeMs) / Double(durationMs))) : 0
@@ -2460,6 +2520,7 @@ struct SeekBar: View {
             .frame(width: width, height: proxy.size.height)
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0)
+                .updating($touching) { _, state, _ in state = true }
                 .onChanged { value in
                     if !dragging { dragging = true; onEditingChanged(true) }
                     seek(Int64(BufferedBar.fraction(x: Double(value.location.x), width: Double(width)) * Double(max(1, durationMs))))
@@ -2471,6 +2532,7 @@ struct SeekBar: View {
             .animation(.easeOut(duration: 0.15), value: dragging)
         }
         .frame(height: 32)
+        .onChange(of: touching) { _, now in if !now && dragging { dragging = false; onEditingChanged(false) } }
         .accessibilityElement()
         .accessibilityValue(PudgeTheme.time(timeMs))
         .accessibilityAdjustableAction { direction in
@@ -2509,10 +2571,12 @@ struct SeekRipple: Equatable {
 struct SubtitleTimingSheet: View {
     @ObservedObject var delays: SubtitleDelayStore
     let episodeId: Int
+    /// The Mac's subtitle the player shows: the timing is set for it.
+    let source: String?
     @State private var tenths: Int
 
-    init(delays: SubtitleDelayStore, episodeId: Int) {
-        self.delays = delays; self.episodeId = episodeId
+    init(delays: SubtitleDelayStore, episodeId: Int, source: String? = nil) {
+        self.delays = delays; self.episodeId = episodeId; self.source = source
         _tenths = State(initialValue: SubtitleDelayWheel.tenths(fromMs: delays.ms(episodeId)))
     }
 
@@ -2528,7 +2592,7 @@ struct SubtitleTimingSheet: View {
                          label: { SubtitleDelayWheel.label(tenths: $0) })
                 .frame(width: 130, height: 120)
                 .clipped()
-                .onChange(of: tenths) { _, value in delays.set(SubtitleDelayWheel.ms(fromTenths: value), for: episodeId) }
+                .onChange(of: tenths) { _, value in delays.set(SubtitleDelayWheel.ms(fromTenths: value), for: episodeId, source: source) }
             Text("+ later, − earlier").font(.caption2).foregroundStyle(.secondary)
         }
         .frame(width: 130)
@@ -2746,6 +2810,33 @@ struct ReviewGateScreen: View {
             Text(card.word).font(JapaneseType.font(size: wide ? 38 : 46, bold: true)).multilineTextAlignment(.center)
                 .padding(.top, wide ? 4 : 24)
             if revealed, !card.reading.isEmpty { Text(card.reading).font(JapaneseType.font(.title2)).foregroundStyle(.secondary) }
+            confusables(card)
+        }
+    }
+
+    /// Words written like this one with another reading, before the answer too (the Mac's
+    /// "Don't confuse with" and "Confusable readings"): which of them is asked.
+    @ViewBuilder private func confusables(_ card: GateCard) -> some View {
+        let readings = (card.confusableReadings ?? []).joined(separator: " ・ ")
+        if !readings.isEmpty {
+            VStack(spacing: 3) {
+                Text("Confusable readings").font(.caption).foregroundStyle(.secondary)
+                Text(readings).font(JapaneseType.font(.subheadline))
+            }.multilineTextAlignment(.center)
+        }
+        if let words = card.dontConfuse, !words.isEmpty {
+            VStack(spacing: 3) {
+                Text("Don't confuse with").font(.caption).foregroundStyle(.secondary)
+                ForEach(words, id: \.self) { word in
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        if !word.reading.isEmpty { Text(word.reading).font(JapaneseType.font(.subheadline, bold: true)) }
+                        if !word.meaning.isEmpty { Text(word.meaning).font(.subheadline).foregroundStyle(.secondary) }
+                    }
+                }
+            }
+            .multilineTextAlignment(.center)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("gate-dont-confuse")
         }
     }
 

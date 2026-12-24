@@ -22,6 +22,7 @@ from .consumption_words import READY, WordUnits
 from .i18n import err, t
 from .review_episode_due import episode_cue_words, resolve_episode_review_subtitle
 from .word_states import word_state_group
+from .logging_utils import log_ignored
 
 Pair = tuple[int, int]
 DEFAULT_LIMIT = 40
@@ -53,6 +54,7 @@ def word_states(service: Any, pairs: Iterable[Pair], *, live: bool) -> dict[Pair
         try:
             rows = service.jiten_live_states(wanted[start : start + 500], force=False)
         except Exception:  # noqa: BLE001 - the kept states stay
+            log_ignored()
             break
         for row in rows or []:
             if not isinstance(row, dict):
@@ -186,6 +188,45 @@ def _unit_key(api: Any, item: Any) -> str:
     return f"anime:{media.media_uuid}" if media is not None else ""
 
 
+# Bumped when the words of the cues are found differently.
+CUES_VERSION = "cues-v1"
+
+
+def _cues_source(item: Any) -> str:
+    """The subtitle the episode's words come from ("" when it cannot be read): the stored words
+    of another subtitle (a better one prepared later) are not this one's."""
+    from .subtitle_delay import subtitle_identity
+
+    identity = subtitle_identity(
+        getattr(item, "subtitle_path", None),
+        getattr(item, "embedded_subtitle_id", None),
+        video=getattr(item, "video_path", None),
+    )
+    return f"{identity}|{CUES_VERSION}" if identity else ""
+
+
+def _stored_cues(units: WordUnits, key: str, item: Any) -> list[Any] | None:
+    """The words stored for the episode when they belong to its subtitle now, else None.
+
+    Words stored before they named their subtitle are taken as this one's once (then named):
+    which subtitle they came from is not known."""
+    if not key:
+        return None
+    status, words = units.lookup([key]).get(key, (None, None))
+    if status != READY:
+        return None
+    payload = words if isinstance(words, dict) else {}
+    cues = list(payload.get("cues") or [])
+    source = _cues_source(item)
+    stored = payload.get("subtitle")
+    if not source:
+        return cues
+    if stored is None:
+        units.store(key, {**payload, "subtitle": source})
+        return cues
+    return cues if stored == source else None
+
+
 def options(api: Any, media_id: int) -> dict[str, Any]:
     """The episode picker: every episode in the library, and the next one to watch."""
     anime = api.manager.db.get_anime(int(media_id))
@@ -269,6 +310,7 @@ class EpisodeWords:
                     payload={"media_id": job["media_id"], "episode": job["episode"]},
                 )
             except Exception:  # noqa: BLE001 - the journal is optional
+                log_ignored()
                 job["center_id"] = ""
         thread = threading.Thread(
             target=self._run, args=(job, anime, limit, bool(force)), name="episode-words", daemon=True
@@ -325,7 +367,7 @@ class EpisodeWords:
                     message=t("episodeWords.jobProgress", current=current, total=total),
                 )
             except Exception:  # noqa: BLE001
-                pass
+                log_ignored()
 
     def _run(self, job: dict[str, Any], anime: Any, limit: int, force: bool) -> None:
         api = self.api
@@ -374,10 +416,9 @@ class EpisodeWords:
         "unit" (already counted), "parsed", "no_subtitles"; raises _Paused."""
         api = self.api
         key = _unit_key(api, item)
-        if key:
-            status, words = units.lookup([key]).get(key, (None, None))
-            if status == READY:
-                return list((words or {}).get("cues") or []), "unit"
+        stored = _stored_cues(units, key, item)
+        if stored is not None:
+            return stored, "unit"
         if not _has_subtitles(item):
             return None, "no_subtitles"
         reason = self._gate(bulk=bulk, force=force)
@@ -404,7 +445,11 @@ class EpisodeWords:
             raise
         if key:
             units.enqueue({key: ("anime", {"media_uuid": key.split(":", 1)[1]})})
-            units.store(key, {"cues": cues})
+            payload: dict[str, Any] = {"cues": cues}
+            source = _cues_source(item)
+            if source:
+                payload["subtitle"] = source
+            units.store(key, payload)
         return cues, "parsed"
 
     def _count(self, job: dict[str, Any], anime: Any, limit: int, force: bool) -> dict[str, Any]:
@@ -439,9 +484,7 @@ class EpisodeWords:
             item = chosen[number]
             if paused:
                 # Episodes already counted are still read; the others wait.
-                key = _unit_key(api, item)
-                known = units.lookup([key]).get(key, (None, None)) if key else (None, None)
-                cues = list((known[1] or {}).get("cues") or []) if known[0] == READY else None
+                cues = _stored_cues(units, _unit_key(api, item), item)
                 source = (
                     "unit" if cues is not None else ("waiting" if _has_subtitles(item) else "no_subtitles")
                 )
@@ -481,7 +524,7 @@ class EpisodeWords:
                 try:
                     starter()
                 except Exception:  # noqa: BLE001 - it starts on the next look at Statistics
-                    pass
+                    log_ignored()
         extra = {
             "scope": "episode" if single else "title",
             "episode": job["episode"],

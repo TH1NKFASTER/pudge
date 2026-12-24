@@ -638,6 +638,11 @@ local function save_playback(force)
             table.insert(args, '--playback-subtitle-sid')
             table.insert(args, tostring(playback_sid))
         end
+        -- Changed here since the last save (z/x, the reset key). A save that only repeats
+        -- the delay mpv has leaves alone one set on the phone meanwhile.
+        if captured_delay_dirty then
+            table.insert(args, '--playback-sub-delay-changed')
+        end
     end
     if config_path ~= '' then
         table.insert(args, '--config')
@@ -662,6 +667,7 @@ local function save_playback(force)
                   '--data-raw',utils.format_json({video=playback_video,position=position,duration=duration or 0,
                      session=save_session,sequence=save_sequence,active_total=active_total,
                      sub_delay=sent_delay,subtitle=playback_subtitle,
+                     sub_delay_changed=(sent_delay ~= nil and captured_delay_dirty) or nil,
                      subtitle_sid=(sent_delay ~= nil and playback_subtitle == '') and playback_sid or nil}),
                   (owner_url:gsub('/explain$','/playback-save'))}
         }

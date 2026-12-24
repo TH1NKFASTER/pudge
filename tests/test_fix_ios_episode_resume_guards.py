@@ -13,6 +13,7 @@ import re
 from source_policy import source
 
 MEDIA_SWIFT = "ios/Pudge/Features/Media/MediaModel.swift"
+FILES_SWIFT = "ios/Pudge/Features/Transfers/FileTransfer.swift"
 CORE = "ios/PudgeCore/Sources/PudgeCore/RangedResume.swift"
 
 
@@ -31,14 +32,15 @@ def test_downloads_ask_for_the_rest_of_the_file_they_have() -> None:
     attempt = _function(media, "    private func rangedAttempt(")
     assert "RangedResume.headers(offset: offset, sha256: sha256)" in attempt
     assert "session.dataTask(with: request)" in attempt
-    assert "RangedResume.decide(" in media
+    assert "RangedResume.decide(" in source(FILES_SWIFT)
     assert '"If-Range"' in source(CORE)
 
 
 def test_a_cut_episode_keeps_its_bytes_and_goes_on_when_the_mac_answers() -> None:
     media = source(MEDIA_SWIFT)
     download = _function(
-        media, "    func download(_ episode: EpisodeItem, quality chosen: VideoQuality? = nil) async {"
+        media,
+        "    private func download(_ episode: EpisodeItem, quality chosen: VideoQuality? = nil) async {",
     )
     assert "let resumable = TransferRetry.isTransient(error)" in download
     assert "if !resumable {" in download

@@ -166,7 +166,10 @@ def test_jiten_add_uploads_the_game_picture_as_card_media(tmp_path) -> None:
         assert result["ok"] is True
         kinds = [entry[0] for entry in requests]
         assert kinds == ["deck", "sentence", "media"]
-        assert len(requests[0][2]["sentence"]) == 150  # mined like a manga page: full sentence on the card
+        # The deck's sentence is cut around the word to Jiten's 150 characters, the card's marks it.
+        sentence = requests[0][2]["sentence"]
+        assert "二階堂ヒロ" in sentence and 140 <= len(sentence) <= 150
+        assert requests[1][3].replace("**", "") == sentence
         assert requests[2][3:] == (b"JPEG", "pudge-vn-frame-3.jpg")
     finally:
         api.close()

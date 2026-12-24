@@ -304,7 +304,7 @@ def test_iphone_gets_nine_colours_and_the_word_state_of_each_token() -> None:
     colors = media.reader_settings()["colors"]
     assert {state: colors[state] for state in STATES} == JITEN_DEFAULTS
     assert (colors["learning"], colors["known"]) == ("#f59e0b", "#2dd4bf")  # older iPhone apps
-    word = lambda card: token_flags(card, set(), set()) >> 7  # noqa: E731
+    word = lambda card: token_flags(card, set(), set()) >> 7 & 15  # noqa: E731
     assert word({"states": ["mature", "due"]}) == STATES.index("due") + 1
     assert word({"states": ["mature", "mastered"]}) == STATES.index("mastered") + 1
     assert word({"states": ["new"], "normalizedState": "not_in_deck"}) == STATES.index("not_in_deck") + 1
@@ -515,6 +515,7 @@ def test_load_from_jiten_profile_fills_the_rows_and_saves_them_editable(page) ->
     assert {k: v for k, v in out["saved"][0].items() if k.startswith("word_color_")} == {
         "word_color_theme": "custom",
         **{f"word_color_{s}": PROFILE["colors"][s] for s in STATES},
+        "word_color_popular": "#fde047",  # Pudge's own: Jiten has none
     }
     assert (
         out["note"]

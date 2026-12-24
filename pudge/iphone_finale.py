@@ -102,9 +102,7 @@ class IPhoneFinale:
             media_id = int(row.get("media_id") or 0)
             if warm is None or media_id <= 0:
                 return False
-            number = int(row.get("media_episode_end") or 0) or int(
-                row.get("media_episode") or row.get("episode") or 0
-            )
+            _first, number = self.media._numbers(row)
             queued = bool(warm(media_id, number))
         except Exception as exc:  # noqa: BLE001 - only a warm-up
             self.media._log("FAIL step=iphone.finale_warm error=%r", str(exc)[:200])

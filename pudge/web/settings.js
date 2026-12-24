@@ -24,7 +24,7 @@
     root.querySelectorAll('.setting-block').forEach(block => {
       block.classList.toggle('settings-category-hidden', !searching && block.dataset.settingsCategory !== active);
     });
-    root.querySelectorAll('[data-settings-category]').forEach(button => {
+    root.querySelectorAll('.settings-categories [data-settings-category]').forEach(button => {
       button.classList.toggle('active', button.dataset.settingsCategory === active);
       button.setAttribute('aria-selected', button.dataset.settingsCategory === active ? 'true' : 'false');
     });

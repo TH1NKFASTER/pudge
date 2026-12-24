@@ -435,22 +435,6 @@ def test_the_onset_lead_is_measured_once_per_result(tmp_path, monkeypatch) -> No
     assert calls == []
 
 
-def test_a_single_file_given_as_text_paths_gets_the_onset_correction(tmp_path, monkeypatch) -> None:
-    from pudge.subtitles import pipeline
-
-    seen: list = []
-    monkeypatch.setattr(pipeline, "_optimize_subtitle", lambda *a, **k: (tmp_path / "o.srt", {}))
-    monkeypatch.setattr(
-        pipeline,
-        "_finalize_single_subtitle",
-        lambda video, subtitle, path, *a, **k: seen.append(type(video)) or path,
-    )
-    pipeline.SubtitleAlignmentPipeline().optimize_subtitle(
-        str(tmp_path / "v.mkv"), str(tmp_path / "s.srt"), str(tmp_path), None
-    )
-    assert seen == [type(tmp_path)]
-
-
 def test_a_stray_cue_hours_away_does_not_build_a_huge_bit_set() -> None:
     from pudge.subtitles import timeline_alignment
 

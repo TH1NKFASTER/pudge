@@ -9,10 +9,12 @@ public enum TransferRetry {
     /// Attempts in all, the first one included.
     public static let attempts = 6
 
-    /// URL error codes of a dropped, stalled or not yet answering connection.
+    /// URL error codes of a dropped, stalled or not yet answering connection, and of iOS's own
+    /// download service gone away (another one starts by itself).
     static let transientCodes: Set<Int> = [
         NSURLErrorNetworkConnectionLost, NSURLErrorTimedOut, NSURLErrorCannotConnectToHost,
         NSURLErrorNotConnectedToInternet, NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed,
+        NSURLErrorBackgroundSessionWasDisconnected,
     ]
 
     /// A connection problem worth another try (not a refusal, a cancel or a file error).
@@ -39,4 +41,26 @@ public enum TransferRetry {
 
     /// Seconds to wait before the attempt after `attempt`.
     public static func delay(after attempt: Int) -> Double { min(15, 2 * Double(max(1, attempt))) }
+}
+
+/// Which run of a download counts, per item. One cancelled and started again at once is another
+/// run: the old one, still asleep between two attempts, must neither go on (both wrote the same
+/// partial file) nor take the new one's row or files away when it ends.
+public struct DownloadRuns<Key: Hashable> {
+    private var current: [Key: Int] = [:]
+    private var serial = 0
+    public init() {}
+
+    public mutating func begin(_ key: Key) -> Int {
+        serial += 1
+        current[key] = serial
+        return serial
+    }
+    public mutating func cancel(_ key: Key) { current[key] = nil }
+    /// The run ended by itself.
+    public mutating func end(_ key: Key, _ run: Int) { if current[key] == run { current[key] = nil } }
+    /// Neither cancelled nor replaced.
+    public func isCurrent(_ key: Key, _ run: Int) -> Bool { current[key] == run }
+    /// Another run of the same item began.
+    public func isReplaced(_ key: Key, _ run: Int) -> Bool { current[key].map { $0 != run } ?? false }
 }

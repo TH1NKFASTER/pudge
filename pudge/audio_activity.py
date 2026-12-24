@@ -1,10 +1,21 @@
 from __future__ import annotations
 
+import os
 import subprocess
-import threading
-from collections.abc import Iterable
-from pathlib import Path
+from collections.abc import Iterable, Sequence
 from typing import Any
+
+import numpy as np
+
+_RATE = 16_000
+_STEP = _RATE // 100  # samples in 10 ms
+_QUIETEST = -120
+# The voice is measured in blocks of half a minute; what is this far below it is no speech any more.
+_BLOCK = 3_000
+_BELOW_VOICE = 33.0
+_LEAST_GAP = 12
+_CLICK = 5
+_BREATH, _BREATH_BELOW_VOICE = 60, 20.0
 
 
 def merge_activity_regions(
@@ -35,271 +46,89 @@ def merge_activity_regions(
     return [{"start": round(start, 3), "end": round(end, 3)} for start, end in merged]
 
 
-def gate_activity_regions(
-    regions: Iterable[dict[str, Any]],
-    speech_hints: Iterable[dict[str, Any]],
-    *,
-    padding_seconds: float = 0.30,
-) -> list[dict[str, float]]:
-    """Discard energetic music/noise that is not near an STT speech hint."""
-
-    padded: list[dict[str, float]] = []
-    for row in speech_hints:
-        if not isinstance(row, dict):
-            continue
-        try:
-            start = float(row.get("start") or 0.0)
-            end = float(row.get("end") or start)
-        except (TypeError, ValueError):
-            continue
-        padded.append(
-            {
-                "start": max(0.0, start - padding_seconds),
-                "end": end + padding_seconds,
-            }
-        )
-    gates = merge_activity_regions(padded, bridge_seconds=0.0)
-    if not gates:
-        return merge_activity_regions(regions, bridge_seconds=0.0)
-    gated: list[dict[str, float]] = []
-    for region in regions:
-        try:
-            region_start = float(region.get("start") or 0.0)
-            region_end = float(region.get("end") or region_start)
-        except (AttributeError, TypeError, ValueError):
-            continue
-        for gate in gates:
-            start = max(region_start, float(gate["start"]))
-            end = min(region_end, float(gate["end"]))
-            if end - start >= 0.02:
-                gated.append({"start": start, "end": end})
-    return merge_activity_regions(gated, bridge_seconds=0.0)
+def has_pauses(regions: Sequence[dict[str, float]]) -> bool:
+    """Whether the silences of a reading were found: a narrator stops some 20 times a minute, and
+    with music under the voice there is none to measure."""
+    if len(regions) < 2:
+        return False
+    stops = sum(after["start"] - before["end"] >= 0.25 for before, after in zip(regions, regions[1:]))
+    return stops * 60.0 >= 4.0 * (regions[-1]["end"] - regions[0]["start"])
 
 
-def activity_regions_from_features(
-    energy_db: Any,
-    spectral_flux: Any,
-    *,
-    frame_seconds: float = 0.02,
-) -> tuple[list[dict[str, float]], dict[str, float]]:
-    """Turn short-time FFT features into stable speech regions.
-
-    Energy carries ordinary voiced speech. Positive spectral flux recovers soft
-    consonant onsets that sit just below the adaptive energy threshold. Short
-    gaps are bridged inside a phrase, while sentence-sized pauses remain gaps.
-    """
-
-    import numpy as np
-
-    energy = np.asarray(energy_db, dtype=np.float32).reshape(-1)
-    flux = np.asarray(spectral_flux, dtype=np.float32).reshape(-1)
-    count = min(int(energy.size), int(flux.size))
-    if count < 2:
-        return [], {"noise_floor_db": -80.0, "speech_threshold_db": -40.0}
-    energy = np.nan_to_num(energy[:count], nan=-120.0, neginf=-120.0, posinf=0.0)
-    flux = np.nan_to_num(flux[:count], nan=0.0, neginf=0.0, posinf=0.0)
-
-    noise_floor = float(np.percentile(energy, 18))
-    speech_level = float(np.percentile(energy, 78))
-    spread = max(0.0, speech_level - noise_floor)
-    margin = max(3.0, min(12.0, spread * 0.38))
-    threshold = min(speech_level - 1.0, noise_floor + margin)
-    threshold = max(-62.0, min(-24.0, threshold))
-    flux_threshold = float(np.percentile(flux, 84))
-
-    active = energy >= threshold
-    if flux_threshold > 0:
-        onset = (flux >= flux_threshold) & (energy >= threshold - 6.0)
-        # Include one frame before and two frames after a spectral onset.
-        active |= np.convolve(onset.astype(np.int8), np.ones(4, dtype=np.int8), mode="same") > 0
-
-    # Close only sub-word gaps. A sentence pause must remain visible so the
-    # reader highlight can wait for the next real utterance.
-    max_gap = max(1, round(0.10 / max(0.005, float(frame_seconds))))
-    cursor = 0
-    while cursor < count:
-        if active[cursor]:
-            cursor += 1
-            continue
-        gap_start = cursor
-        while cursor < count and not active[cursor]:
-            cursor += 1
-        if gap_start > 0 and cursor < count and cursor - gap_start <= max_gap:
-            active[gap_start:cursor] = True
-
-    minimum_frames = max(2, round(0.08 / max(0.005, float(frame_seconds))))
-    regions: list[dict[str, float]] = []
-    cursor = 0
-    while cursor < count:
-        if not active[cursor]:
-            cursor += 1
-            continue
-        start = cursor
-        while cursor < count and active[cursor]:
-            cursor += 1
-        if cursor - start < minimum_frames:
-            continue
-        regions.append(
-            {
-                "start": round(max(0.0, (start - 1) * frame_seconds), 3),
-                "end": round((cursor + 1) * frame_seconds, 3),
-            }
-        )
-    return merge_activity_regions(regions, bridge_seconds=0.0), {
-        "noise_floor_db": round(noise_floor, 3),
-        "speech_level_db": round(speech_level, 3),
-        "speech_threshold_db": round(threshold, 3),
-        "spectral_flux_threshold": round(flux_threshold, 6),
-    }
-
-
-def analyze_audio_activity(
-    source: Path,
-    *,
-    ffmpeg: str,
-    sample_rate: int = 8_000,
-    timeout: float | None = 3600.0,
-) -> dict[str, Any]:
-    """Decode a low-rate waveform and build an energy/FFT speech clock."""
-
-    import numpy as np
-
-    frame_size = 256
-    hop_size = 160
-    frame_seconds = hop_size / float(sample_rate)
-    command = [
-        str(ffmpeg),
-        "-nostdin",
-        "-v",
-        "error",
-        "-i",
-        str(Path(source)),
-        "-map",
-        "0:a:0",
-        "-vn",
-        "-sn",
-        "-dn",
-        # Raw PCM keeps no timestamps: a gap inside the track would collapse and
-        # every region after it be early by the gap (audio_timeline).
-        "-af",
-        "aresample=async=1",
-        "-ac",
-        "1",
-        "-ar",
-        str(sample_rate),
-        "-f",
-        "s16le",
-        "pipe:1",
-    ]
-    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    if process.stdout is None or process.stderr is None:
-        process.kill()
-        raise RuntimeError("ffmpeg did not expose the audiobook waveform")
-
-    # Drain stderr concurrently: a decoder that fills the stderr pipe before
-    # writing stdout would otherwise deadlock against our stdout reader.
-    stderr_chunks: list[bytes] = []
-    stderr_stream = process.stderr
-
-    def drain_stderr() -> None:
-        try:
-            while True:
-                chunk = stderr_stream.read(65536)
-                if not chunk:
-                    break
-                stderr_chunks.append(chunk)
-                # Keep only a bounded tail for diagnostics.
-                if len(stderr_chunks) > 64:
-                    del stderr_chunks[:-32]
-        except (OSError, ValueError):
-            pass
-
-    stderr_thread = threading.Thread(target=drain_stderr, name="audio-activity-stderr", daemon=True)
-    stderr_thread.start()
-    timed_out = threading.Event()
-    watchdog: threading.Timer | None = None
-    if timeout is not None and float(timeout) > 0:
-
-        def kill_on_timeout() -> None:
-            timed_out.set()
-            try:
-                process.kill()
-            except OSError:
-                pass
-
-        watchdog = threading.Timer(float(timeout), kill_on_timeout)
-        watchdog.daemon = True
-        watchdog.start()
-
-    window = np.hanning(frame_size).astype(np.float32)
-    buffer = np.empty(0, dtype=np.float32)
-    energies: list[Any] = []
-    fluxes: list[Any] = []
-    previous_spectrum: Any = None
-    pending_byte = b""
-    try:
-        while True:
-            raw = process.stdout.read(1024 * 1024)
-            if not raw:
-                break
-            raw = pending_byte + raw
-            if len(raw) % 2:
-                pending_byte, raw = raw[-1:], raw[:-1]
-            else:
-                pending_byte = b""
-            if not raw:
-                continue
-            samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
-            buffer = np.concatenate((buffer, samples))
-            while buffer.size >= frame_size:
-                available = 1 + (int(buffer.size) - frame_size) // hop_size
-                take = min(4096, available)
-                frames = np.lib.stride_tricks.sliding_window_view(buffer, frame_size)[
-                    : take * hop_size : hop_size
-                ]
-                rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
-                energies.append((20.0 * np.log10(rms + 1e-9)).astype(np.float32))
-                spectrum = np.abs(np.fft.rfft(frames * window, axis=1)).astype(np.float32)
-                prior = (
-                    np.vstack((previous_spectrum, spectrum[:-1]))
-                    if previous_spectrum is not None
-                    else np.vstack((spectrum[:1], spectrum[:-1]))
-                )
-                positive_change = np.maximum(0.0, spectrum - prior)
-                flux = positive_change.sum(axis=1) / (spectrum.sum(axis=1) + 1e-6)
-                fluxes.append(flux.astype(np.float32))
-                previous_spectrum = spectrum[-1:]
-                buffer = buffer[take * hop_size :]
-        returncode = process.wait(timeout=30)
-        stderr_thread.join(timeout=5)
-        stderr = b"".join(stderr_chunks).decode("utf-8", errors="replace")
-    except BaseException:
-        process.kill()
-        process.wait(timeout=5)
-        raise
-    finally:
-        if watchdog is not None:
-            watchdog.cancel()
-        stderr_thread.join(timeout=5)
-    if timed_out.is_set():
-        raise TimeoutError(f"ffmpeg audio activity analysis exceeded {float(timeout):g}s")
-    if returncode != 0:
-        raise RuntimeError(stderr.strip()[-1200:] or "ffmpeg could not analyze audiobook audio")
-    if not energies:
-        raise ValueError("Audiobook waveform contained no readable audio")
-
-    energy = np.concatenate(energies)
-    flux = np.concatenate(fluxes)
-    regions, diagnostics = activity_regions_from_features(
-        energy,
-        flux,
-        frame_seconds=frame_seconds,
+def loudness(path: str | os.PathLike[str], ffmpeg: str) -> np.ndarray:
+    """The level of an audio file in steps of 10 ms (dB below full scale, int8), decoded as fast
+    as ffmpeg can: seconds for an audiobook of eight hours."""
+    process = subprocess.Popen(
+        [ffmpeg, "-v", "quiet", "-nostdin", "-i", os.fspath(path), "-vn"]
+        + ["-ac", "1", "-ar", str(_RATE), "-f", "s16le", "-"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
     )
-    return {
-        "schema": "audio-activity-v1",
-        "sample_rate": int(sample_rate),
-        "frame_seconds": frame_seconds,
-        "frame_count": int(energy.size),
-        "regions": regions,
-        **diagnostics,
-    }
+    assert process.stdout is not None
+    pieces: list[np.ndarray] = []
+    rest = b""
+    try:
+        while raw := process.stdout.read(_STEP * 2 * 6_000):
+            raw = rest + raw
+            steps = len(raw) // (_STEP * 2)
+            rest = raw[steps * _STEP * 2 :]
+            samples = np.frombuffer(raw[: steps * _STEP * 2], "<i2").reshape(steps, _STEP) / np.float32(32768)
+            level = 20.0 * np.log10(np.sqrt((samples * samples).mean(axis=1)) + 1e-6)
+            pieces.append(np.clip(level, _QUIETEST, 0).astype(np.int8))
+    finally:
+        process.stdout.close()
+        if process.poll() is None:
+            process.terminate()
+        process.wait()
+    return np.concatenate(pieces) if pieces else np.empty(0, np.int8)
+
+
+def book_loudness(files: Sequence[dict[str, Any]], ffmpeg: str) -> np.ndarray | None:
+    """``loudness`` of an audiobook's files on the book's own clock; None when one cannot be read
+    to its end (a silence that is none would hold the text for minutes)."""
+    total = round(max((float(row["end"]) for row in files), default=0.0) * 100)
+    levels = np.full(total, _QUIETEST, np.int8)
+    for row in files:
+        start, end = float(row["start"]), float(row["end"])
+        if end <= start:
+            continue
+        part = loudness(str(row["path"]), ffmpeg)
+        if len(part) < (end - start) * 98 - 200:
+            return None
+        at = round(start * 100)
+        part = part[: max(0, round(end * 100) - at)]
+        levels[at : at + len(part)] = part
+    return levels if total else None
+
+
+def speech_regions(levels: np.ndarray) -> list[dict[str, float]]:
+    """Where somebody speaks, in seconds. The limit follows the reading: far enough below the voice
+    for its quietest sounds, above the room's own noise, and a breath in a pause is no speech."""
+    curve = np.asarray(levels, dtype=np.float32)
+    count = len(curve)
+    if not count:
+        return []
+    blocks = (count + _BLOCK - 1) // _BLOCK
+    around = [curve[max(0, (index - 1) * _BLOCK) : (index + 2) * _BLOCK] for index in range(blocks)]
+    noise = np.array([np.percentile(part, 5) for part in around])
+    voice = np.array([np.percentile(part, 90) for part in around])
+    # A block of silence or music alone has no voice to measure: about the book's own.
+    voice = np.maximum(voice, float(np.median(voice)) - 12.0)
+    middles = (np.arange(blocks) + 0.5) * _BLOCK
+    steps = np.arange(count)
+    low, high = np.interp(steps, middles, noise), np.interp(steps, middles, voice)
+    loud = curve >= np.minimum(high - 18.0, np.maximum(low + 8.0, high - _BELOW_VOICE))
+    edges = np.flatnonzero(np.diff(np.concatenate(([0], loud.astype(np.int8), [0]))))
+    spans: list[list[int]] = []
+    for start, end in zip(edges[::2].tolist(), edges[1::2].tolist()):
+        if spans and start - spans[-1][1] < _LEAST_GAP:
+            spans[-1][1] = end
+        else:
+            spans.append([start, end])
+    return [
+        {"start": round(start / 100, 3), "end": round(end / 100, 3)}
+        for start, end in spans
+        if end - start >= _CLICK
+        and not (end - start < _BREATH and curve[start:end].max() < high[start] - _BREATH_BELOW_VOICE)
+    ]

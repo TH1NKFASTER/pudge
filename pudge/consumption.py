@@ -367,40 +367,41 @@ class ConsumptionLedger:
         path = str(Path(video_path).expanduser().resolve())
         with self.database.connect() as conn:
             row = conn.execute(
-                """
-                SELECT e.media_id,COALESCE(e.media_episode,e.episode) AS episode,e.media_episode_end AS episode_end,
-                       e.title AS episode_title,a.title AS anime_title
-                FROM episodes e LEFT JOIN anime a ON a.media_id=e.media_id
-                WHERE e.video_path=? ORDER BY e.updated_at DESC LIMIT 1
-                """,
-                (path,),
+                "SELECT * FROM episodes WHERE video_path=? ORDER BY updated_at DESC LIMIT 1", (path,)
             ).fetchone()
-        if row is None or row["media_id"] is None:
+        return self.anime_row_media(row) if row is not None else None
+
+    def anime_row_media(self, row: Any) -> ConsumptionMediaRef | None:
+        """The media of one ``episodes`` row (also of a deleted one, as gone_episodes keeps it)."""
+        if row["media_id"] is None:
             return None
         media_id = int(row["media_id"])
+        number = row["media_episode"] if row["media_episode"] is not None else row["episode"]
+        with self.database.connect() as conn:
+            anime = conn.execute("SELECT title FROM anime WHERE media_id=?", (media_id,)).fetchone()
         # Movies and one-part specials are stored without an episode number.
         # AniList counts them as episode 1, and their watch time must reach
         # statistics like any episode's (a two-hour movie used to be dropped).
-        single_part = row["episode"] is None
-        episode = 1 if single_part else int(row["episode"])
-        title = str(row["anime_title"] or media_id)
+        single_part = number is None
+        episode = 1 if single_part else int(number)
+        title = str((anime["title"] if anime is not None else None) or media_id)
         if not single_part:
             title += f" · {episode}"
-        if row["episode_end"] is not None:
-            title += f"–{int(row['episode_end'])}"  # two episodes in one file
+        if row["media_episode_end"] is not None:
+            title += f"–{int(row['media_episode_end'])}"  # two episodes in one file
         return self.ensure_media(
             kind="anime_episode",
             title=title,
             aliases=[
                 ("external", f"anilist:{media_id}:episode:{episode}"),
-                ("video_path", path),
+                ("video_path", str(row["video_path"])),
             ],
             current_library_kind="anime_episode",
             current_library_id=f"{media_id}:{episode}",
             metadata={
                 "media_id": media_id,
                 "episode": episode,
-                "episode_title": str(row["episode_title"] or ""),
+                "episode_title": str(row["title"] or ""),
             },
         )
 

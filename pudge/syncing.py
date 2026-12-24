@@ -16,9 +16,9 @@ import subprocess
 import tempfile
 import time
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Iterable
+from typing import TYPE_CHECKING, Callable, Iterable, NamedTuple
 
 from rapidfuzz import fuzz
 
@@ -33,7 +33,7 @@ from .cache_management import (
 from .config import SyncConfig
 from .i18n import err
 from .language import TEXT_SUBTITLE_EXTENSIONS
-from .logging_utils import configure_logging, timed_step
+from .logging_utils import configure_logging, log_ignored, timed_step
 from .alignment_guard import GUARD_VERSION, stabilize_music_marker_pairs, validate_alignment_output
 from .pipeline_cache import tool_identity_key
 from .models import SubtitleCandidate
@@ -609,6 +609,41 @@ def _speech_moves_cold_open_off_a_stable_timeline(
         meta["reason"] = str(epilogue["reason"])
         meta["selection_reason"] = "embedded_timeline_over_speech_epilogue_move"
     return epilogue_moved, meta
+
+
+def _speech_leaves_the_reference(
+    timeline_result: dict[str, object],
+    timeline_aligned: Path | None,
+    speech_aligned: Path | None,
+    timing_reference: Path | None,
+) -> tuple[bool, dict[str, object]]:
+    """True when the speech map of a file puts lines beside the video's own track that its
+    subtitle timeline had on it: a cold open or an epilogue carried across a song, or a long
+    stretch on another clock (``agreement``). Kingdom E38: the early-edit check took a speech
+    map 0.45 s off for ten minutes, and 11 lines at the cut 5 s off, over a timeline whose lines
+    were on the English track all along (0.6 of them there, against 0.1)."""
+    moved, meta = _speech_moves_cold_open_off_a_stable_timeline(
+        timeline_result, timeline_aligned, speech_aligned, timing_reference
+    )
+    if moved or timeline_aligned is None or speech_aligned is None or timing_reference is None:
+        return moved, meta
+    from .subtitles import agreement
+
+    try:
+        found = agreement.compare(
+            parse_srt(timeline_aligned),
+            parse_srt(speech_aligned),
+            parse_srt(timing_reference),
+            agreement.TWO_MAPS,
+        )
+    except (OSError, UnicodeError, ValueError):
+        return False, meta
+    meta = {**meta, "agreement": found}
+    if found["verdict"] != "worse":
+        return False, meta
+    meta["reason"] = "speech_moved_lines_off_the_reference"
+    meta["selection_reason"] = "embedded_timeline_over_speech_off_the_reference"
+    return True, meta
 
 
 def _reference_start_coverage(reference: list[tuple[float, float, str]], starts: list[float]) -> float:
@@ -6736,6 +6771,98 @@ def _cue_group_span(
     return group[0][0], max(end for _start, end, _text in group)
 
 
+_GROUP_CUES = 3
+_GROUP_SECONDS = 18.0
+# Cues further apart than a group and its largest error never meet.
+_GROUP_BAND_SECONDS = _GROUP_SECONDS + 7.0
+_CANDIDATE_SKIP_COST, _REFERENCE_SKIP_COST = 0.95, 0.70
+
+
+def _group_cost(candidate: tuple[float, float], reference: tuple[float, float], cues: int) -> float | None:
+    """What it costs to call two groups of cues the same speech; None: they are not."""
+    duration = max(0.05, candidate[1] - candidate[0])
+    reference_duration = max(0.05, reference[1] - reference[0])
+    if reference_duration > _GROUP_SECONDS:
+        return None
+    start_error, end_error = abs(candidate[0] - reference[0]), abs(candidate[1] - reference[1])
+    center_error = abs((candidate[0] + candidate[1] - reference[0] - reference[1]) / 2.0)
+    longer = max(duration, reference_duration) / min(duration, reference_duration)
+    if start_error > 2.0 or end_error > 2.0 or center_error > 1.6 or longer > 2.6:
+        return None
+    return (
+        0.95 * start_error
+        + 0.75 * end_error
+        + 0.28 * abs(math.log(duration / reference_duration))
+        + 0.10 * (cues - 2)
+    )
+
+
+def _match_cue_groups(
+    candidate: list[tuple[float, float, str]], reference: list[tuple[float, float, str]]
+) -> list[tuple[int, int, int, int, float]]:
+    """The cheapest monotonic pairing of groups of up to three cues: ``(first candidate cue, first
+    reference cue, candidate cues, reference cues, cost)``. Only cues near each other in time are
+    compared: the whole table took minutes and hundreds of MB for a film of 2000 lines."""
+    count, reference_count = len(candidate), len(reference)
+    starts = list(itertools.accumulate((cue[0] for cue in reference), max))
+    own = list(itertools.accumulate((cue[0] for cue in candidate), max))
+    # Of the state "this many cues of each are done": the reference cues worth looking at.
+    lows = [0] + [bisect.bisect_left(starts, start - _GROUP_BAND_SECONDS) for start in own]
+    highs = [bisect.bisect_right(starts, start + _GROUP_BAND_SECONDS) for start in own] + [reference_count]
+    highs = [max(high, low) for high, low in zip(highs, [*lows[1:], reference_count])]
+    costs = [[float("inf")] * (high - low + 1) for low, high in zip(lows, highs)]
+    steps: list[list[tuple[int, int, float | None] | None]] = [[None] * len(row) for row in costs]
+    costs[0][0] = 0.0
+    spans = [
+        [
+            _cue_group_span(reference, index, size)
+            for size in range(1, min(_GROUP_CUES, reference_count - index) + 1)
+        ]
+        for index in range(reference_count)
+    ]
+    for index in range(count + 1):
+        low, row = lows[index], costs[index]
+        groups = []
+        for size in range(1, min(_GROUP_CUES, count - index) + 1):
+            span = _cue_group_span(candidate, index, size)
+            if span[1] - span[0] > _GROUP_SECONDS:
+                break
+            groups.append((size, span))
+        for place, base in enumerate(row):
+            if base == float("inf"):
+                continue
+            at = low + place
+
+            def reach(size: int, others: int, value: float, cost: float | None) -> None:
+                place = at + others - lows[index + size]
+                if 0 <= place < len(costs[index + size]) and value < costs[index + size][place]:
+                    costs[index + size][place] = value
+                    steps[index + size][place] = (size, others, cost)
+
+            if index < count:
+                reach(1, 0, base + _CANDIDATE_SKIP_COST, None)
+            if at < reference_count:
+                reach(0, 1, base + _REFERENCE_SKIP_COST, None)
+                if groups and abs(candidate[index][0] - reference[at][0]) <= 2.0:
+                    for size, span in groups:
+                        for others, other in enumerate(spans[at], start=1):
+                            cost = _group_cost(span, other, size + others)
+                            if cost is not None:
+                                reach(size, others, base + cost, cost)
+    matches: list[tuple[int, int, int, int, float]] = []
+    index, at = count, reference_count
+    while index or at:
+        step = steps[index][at - lows[index]]
+        if step is None:
+            return []
+        size, others, cost = step
+        index, at = index - size, at - others
+        if cost is not None:
+            matches.append((index, at, size, others, cost))
+    matches.reverse()
+    return matches
+
+
 def refine_with_embedded_reference_groups(
     aligned: Path,
     reference: Path,
@@ -6782,125 +6909,7 @@ def refine_with_embedded_reference_groups(
 
     candidate = [cue for _index, cue in candidate_dialogue]
     reference_items = [cue for _index, cue in reference_dialogue]
-    candidate_count = len(candidate)
-    reference_count = len(reference_items)
-    infinity = float("inf")
-    dp = [[infinity] * (reference_count + 1) for _ in range(candidate_count + 1)]
-    back: list[list[tuple[int, int, str, int, int, float | None] | None]] = [
-        [None] * (reference_count + 1) for _ in range(candidate_count + 1)
-    ]
-    dp[0][0] = 0.0
-    candidate_skip_cost = 0.95
-    reference_skip_cost = 0.70
-    maximum_group = 3
-    maximum_group_span = 18.0
-
-    for candidate_index in range(candidate_count + 1):
-        for reference_index in range(reference_count + 1):
-            base = dp[candidate_index][reference_index]
-            if base == infinity:
-                continue
-            if candidate_index < candidate_count:
-                value = base + candidate_skip_cost
-                if value < dp[candidate_index + 1][reference_index]:
-                    dp[candidate_index + 1][reference_index] = value
-                    back[candidate_index + 1][reference_index] = (
-                        candidate_index,
-                        reference_index,
-                        "skip_candidate",
-                        1,
-                        0,
-                        None,
-                    )
-            if reference_index < reference_count:
-                value = base + reference_skip_cost
-                if value < dp[candidate_index][reference_index + 1]:
-                    dp[candidate_index][reference_index + 1] = value
-                    back[candidate_index][reference_index + 1] = (
-                        candidate_index,
-                        reference_index,
-                        "skip_reference",
-                        0,
-                        1,
-                        None,
-                    )
-
-            for candidate_group_size in range(1, maximum_group + 1):
-                if candidate_index + candidate_group_size > candidate_count:
-                    break
-                candidate_start, candidate_end = _cue_group_span(
-                    candidate, candidate_index, candidate_group_size
-                )
-                candidate_duration = max(0.05, candidate_end - candidate_start)
-                if candidate_duration > maximum_group_span:
-                    break
-                for reference_group_size in range(1, maximum_group + 1):
-                    if reference_index + reference_group_size > reference_count:
-                        break
-                    reference_start, reference_end = _cue_group_span(
-                        reference_items, reference_index, reference_group_size
-                    )
-                    reference_duration = max(0.05, reference_end - reference_start)
-                    if reference_duration > maximum_group_span:
-                        break
-                    start_error = abs(candidate_start - reference_start)
-                    end_error = abs(candidate_end - reference_end)
-                    center_error = abs(
-                        (candidate_start + candidate_end - reference_start - reference_end) / 2.0
-                    )
-                    duration_ratio = max(candidate_duration, reference_duration) / min(
-                        candidate_duration, reference_duration
-                    )
-                    if start_error > 2.0 or end_error > 2.0 or center_error > 1.6 or duration_ratio > 2.6:
-                        continue
-                    cost = (
-                        0.95 * start_error
-                        + 0.75 * end_error
-                        + 0.28 * abs(math.log(candidate_duration / reference_duration))
-                        + 0.10 * (candidate_group_size + reference_group_size - 2)
-                    )
-                    value = base + cost
-                    target_candidate = candidate_index + candidate_group_size
-                    target_reference = reference_index + reference_group_size
-                    if value < dp[target_candidate][target_reference]:
-                        dp[target_candidate][target_reference] = value
-                        back[target_candidate][target_reference] = (
-                            candidate_index,
-                            reference_index,
-                            "match",
-                            candidate_group_size,
-                            reference_group_size,
-                            cost,
-                        )
-
-    matches: list[tuple[int, int, int, int, float]] = []
-    candidate_index = candidate_count
-    reference_index = reference_count
-    while candidate_index or reference_index:
-        transition = back[candidate_index][reference_index]
-        if transition is None:
-            return aligned, _result("reference_groups_alignment_failed", applied=False)
-        (
-            previous_candidate,
-            previous_reference,
-            transition_type,
-            candidate_group_size,
-            reference_group_size,
-            cost,
-        ) = transition
-        if transition_type == "match" and cost is not None:
-            matches.append(
-                (
-                    previous_candidate,
-                    previous_reference,
-                    candidate_group_size,
-                    reference_group_size,
-                    float(cost),
-                )
-            )
-        candidate_index = previous_candidate
-        reference_index = previous_reference
-    matches.reverse()
+    matches = _match_cue_groups(candidate, reference_items)
 
     replacements: dict[int, tuple[float, float]] = {}
     accepted_groups: list[dict[str, object]] = []
@@ -11667,9 +11676,9 @@ def _optimize_subtitle_unguarded(
                 and speech_result.get("sync_was_successful")
                 and speech_result.get("reference_alignment_reliable")
             ):
-                # As in the multi-candidate path: speech that carries the cold open off a
-                # one-clock timeline the embedded reference confirms does not replace it.
-                cold_open_moved, cold_open_meta = _speech_moves_cold_open_off_a_stable_timeline(
+                # As in the multi-candidate path: speech that carries the cold open (or a long
+                # stretch) off a timeline the embedded reference confirms does not replace it.
+                cold_open_moved, cold_open_meta = _speech_leaves_the_reference(
                     alass_result, alass_out, speech_path, timing_reference
                 )
             if (
@@ -12548,6 +12557,52 @@ _EMBEDDED_REFERENCE_SRT_MAX_ACTIVITY_GAP = 0.12
 _EMBEDDED_REFERENCE_LANGUAGE_MIN_ACTIVITY = 0.65
 
 
+_LANGUAGE_RANK = {
+    "japanese_only": 2,
+    "unknown": 1,
+    "mixed_japanese_english": 0,
+    "mixed_japanese_chinese": 0,
+    "chinese_only": 0,
+}
+
+
+def _language_purity(candidate: SubtitleCandidate) -> str:
+    details = candidate.details if isinstance(candidate.details, dict) else {}
+    return str(details.get("language_purity") or "unknown")
+
+
+def _candidate_language_rank(candidate: SubtitleCandidate) -> int:
+    """The language tier every choice prefers: Japanese only > unknown > mixed."""
+    return _LANGUAGE_RANK.get(_language_purity(candidate), 1)
+
+
+def candidate_context(candidate: SubtitleCandidate) -> dict[str, object]:
+    """What the quality gate and the quality score know about the file itself: its name and its
+    Jimaku entry, not its timing. Every result carries it, whichever step timed the file."""
+    details = candidate.details if isinstance(candidate.details, dict) else {}
+    return {
+        "source": candidate.source,
+        "name": candidate.name,
+        "filename_score": candidate.score,
+        "subtitle_suffix": candidate.path.suffix.casefold(),
+        **{
+            key: details.get(key)
+            for key in (
+                "episode_match",
+                "title_similarity",
+                "entry_anilist_match",
+                "entry_exact_title_match",
+                "single_special_exact_entry",
+                "exact_anilist_movie_entry",
+                "media_format",
+                "entry_id",
+                "entry_anilist_id",
+                "requested_anilist_id",
+            )
+        },
+    }
+
+
 def _rank_embedded_reference_candidates(
     items: list[
         tuple[
@@ -12603,18 +12658,10 @@ def _rank_embedded_reference_candidates(
         return isinstance(structure, dict) and structure.get("reason") == "ok"
 
     def language_purity(item: tuple[object, ...]) -> str:
-        candidate = item[1]
-        details = candidate.details if isinstance(candidate.details, dict) else {}
-        return str(details.get("language_purity") or "unknown")
+        return _language_purity(item[1])  # type: ignore[arg-type]
 
     def language_priority(item: tuple[object, ...]) -> int:
-        return {
-            "japanese_only": 2,
-            "unknown": 1,
-            "mixed_japanese_english": 0,
-            "mixed_japanese_chinese": 0,
-            "chinese_only": 0,
-        }.get(language_purity(item), 1)
+        return _candidate_language_rank(item[1])  # type: ignore[arg-type]
 
     structurally_valid = [item for item in items if structure_ok(item)]
     activity_pool = structurally_valid or items
@@ -12632,13 +12679,7 @@ def _rank_embedded_reference_candidates(
     )
     best_language_purity = max(
         (language_purity(item) for item in language_pool),
-        key=lambda value: {
-            "japanese_only": 2,
-            "unknown": 1,
-            "mixed_japanese_english": 0,
-            "mixed_japanese_chinese": 0,
-            "chinese_only": 0,
-        }.get(value, 1),
+        key=lambda value: _LANGUAGE_RANK.get(value, 1),
         default="unknown",
     )
     same_language_pool = [item for item in language_pool if language_priority(item) == best_language_priority]
@@ -12770,8 +12811,6 @@ def _exact_jimaku_timing_consensus(
         if source_key and source_key in seen_sources:
             duplicates += 1
             continue
-        if source_key:
-            seen_sources.add(source_key)
         try:
             weighted = float(activity.get("weighted") or 0.0)
         except (TypeError, ValueError):
@@ -12787,6 +12826,9 @@ def _exact_jimaku_timing_consensus(
         )
         if exact_identity and structurally_complete and weighted >= 0.80:
             qualified.append((weighted, item))
+            # Only now: a worse copy of the text that did not count took the voice of this one.
+            if source_key:
+                seen_sources.add(source_key)
 
     scores = sorted((score for score, _item in qualified), reverse=True)
     payload: dict[str, object] = {
@@ -13027,18 +13069,6 @@ def _embedded_rank_regression_guard(
     return (winner if accepted else None), meta
 
 
-def _candidate_language_rank(candidate: SubtitleCandidate) -> int:
-    details = candidate.details if isinstance(candidate.details, dict) else {}
-    purity = str(details.get("language_purity") or "unknown")
-    return {
-        "japanese_only": 2,
-        "unknown": 1,
-        "mixed_japanese_english": 0,
-        "mixed_japanese_chinese": 0,
-        "chinese_only": 0,
-    }.get(purity, 1)
-
-
 def _weak_mixed_language_successes(
     evaluated: list[tuple[SubtitleCandidate, Path, dict[str, object]]],
 ) -> set[Path]:
@@ -13086,6 +13116,1140 @@ def _weak_mixed_language_successes(
     return weak
 
 
+@dataclass(frozen=True, slots=True)
+class _AlignmentRun:
+    """What every step of one candidate choice works with."""
+
+    video: Path
+    cache_dir: Path
+    config: SyncConfig
+    ffmpeg_path: str
+    ffprobe_path: str
+    alass_path: str
+    force: bool
+    verbose: bool
+    prefer_srt: bool
+    llm: OllamaClient | None
+
+    @property
+    def tools(self) -> dict[str, str]:
+        return {
+            "ffmpeg_path": self.ffmpeg_path,
+            "ffprobe_path": self.ffprobe_path,
+            "alass_path": self.alass_path,
+        }
+
+    @property
+    def effort(self) -> dict[str, bool]:
+        return {"force": self.force, "verbose": self.verbose}
+
+    def as_plain_srt(self, subtitle: Path) -> Path:
+        if subtitle.suffix.casefold() not in {".ass", ".ssa"}:
+            return subtitle
+        converted, _conversion = convert_to_plain_srt(
+            subtitle, self.cache_dir, ffmpeg_path=self.ffmpeg_path, **self.effort
+        )
+        return converted
+
+    def speech_clock(self, candidate: SubtitleCandidate) -> tuple[Path | None, dict[str, object]]:
+        """The file timed by the Japanese speech; None without a clock that can be trusted."""
+        aligned, result = _try_japanese_stt_fallback(
+            self.video, candidate.path, self.cache_dir, self.config, verbose=self.verbose, **self.tools
+        )
+        trusted = bool(result.get("sync_was_successful")) and bool(result.get("reference_alignment_reliable"))
+        return (aligned if trusted else None), result
+
+
+class _Prealigned(NamedTuple):
+    """One candidate timed to the video's own (embedded) subtitle track."""
+
+    rank: tuple[float, ...]
+    candidate: SubtitleCandidate
+    aligned: Path
+    result: dict[str, object]
+    activity: dict[str, object]
+    structure: dict[str, object]
+
+
+_Choice = tuple[SubtitleCandidate, Path, dict[str, object]]
+
+
+def _time_to_reference(
+    run: _AlignmentRun,
+    candidate: SubtitleCandidate,
+    source: Path,
+    reference: Path,
+    reference_info: dict[str, object],
+    *,
+    position: str,
+    index: int,
+) -> _Prealigned | None:
+    """``source`` (the candidate as plain SRT) on the embedded track's clock: a file of this very
+    release as it is, else the line timelines, else ALASS. None when nothing fits."""
+    result = _exact_release_zero_offset_result(run.video, candidate.path, source, reference)
+    stage = f"optimize_candidate_{index}_exact_release"
+    aligned = source
+    if result is None:
+        aligned, result = align_subtitle_timelines(
+            source,
+            reference,
+            run.cache_dir,
+            max_offset_seconds=run.config.max_offset_seconds,
+            force=run.force,
+        )
+        stage = f"optimize_candidate_{index}"
+    timeline_attempt = dict(result)
+    _record_timeline_debug_attempt(run.cache_dir, run.video, source, reference, timeline_attempt, stage=stage)
+    if bool(result.get("timeline_alignment_reliable")):
+        if run.verbose:
+            print(
+                f"  Subtitle-only timeline alignment accepted: segments={result.get('timeline_segments', [])}"
+            )
+    elif reference_info.get("timing_reference_other_language"):
+        # Not a clock for ALASS (see ``_optimize_subtitle_unguarded``): this
+        # candidate is timed later from the audio.
+        if run.verbose:
+            print(f"  Subtitle candidate {position}: untagged reference not used without a timeline match")
+        return None
+    else:
+        aligned, result = synchronize_with_alass(
+            reference, source, run.cache_dir, run.config, **run.tools, **run.effort
+        )
+        result["timeline_alignment_attempt"] = timeline_attempt
+    if not bool(result.get("sync_was_successful")):
+        if run.verbose:
+            print(f"  Subtitle candidate {position}: ALASS failed ({result.get('reason', '-')})")
+        return None
+    if result.get("offset_seconds") is None:
+        result.update(_subtitle_shift_summary(source, aligned))
+    aligned = run.as_plain_srt(aligned)
+    structure_ok, structure_reason, structure = _validate_embedded_reference_output(
+        source, aligned, reference
+    )
+    activity = compare_timing_activity(aligned, reference)
+    if run.verbose:
+        offset = result.get("offset_seconds")
+        if not isinstance(offset, (int, float)):
+            offset_text = "non-linear"
+        elif result.get("alass_constant_shift") is not False:
+            offset_text = f"{float(offset):+.2f}s"
+        else:
+            offset_text = f"non-linear (median={float(offset):+.2f}s)"
+        print(
+            f"  Subtitle candidate {position}: "
+            f"offset={offset_text}, structure={structure_reason}, "
+            f"activity={activity.get('weighted', '-')}"
+        )
+    rank = (
+        1.0 if structure_ok else 0.0,
+        float(activity.get("weighted") or 0.0) if activity.get("available") else 0.0,
+        float(run.prefer_srt and candidate.path.suffix.casefold() == ".srt"),
+        float(candidate.score),
+    )
+    return _Prealigned(
+        rank, candidate, aligned, dict(result), activity, {**structure, "reason": structure_reason}
+    )
+
+
+def _time_candidates_to_reference(
+    run: _AlignmentRun,
+    candidates: list[SubtitleCandidate],
+    reference: Path,
+    reference_info: dict[str, object],
+) -> list[_Prealigned]:
+    """Every text file on the embedded track's clock.
+
+    One translation published as SRT and ASS (or uploaded twice) has the same cues: it is
+    aligned once and the copy reuses the result."""
+    prealigned: list[_Prealigned] = []
+    seen: list[tuple[tuple[str, list[tuple[float, float]]], str, _Prealigned | None]] = []
+    for index, candidate in enumerate(candidates, start=1):
+        if candidate.path.suffix.casefold() not in {".srt", ".ass", ".ssa"}:
+            continue
+        source = run.as_plain_srt(candidate.path)
+        if source.suffix.casefold() != ".srt":
+            continue
+        cue_set = _candidate_cue_set(source)
+        earlier = next((entry for entry in seen if _same_cue_set(entry[0], cue_set)), None)
+        if earlier is not None:
+            _cues, earlier_name, item = earlier
+            configure_logging().info(
+                "CACHE step=subtitle.candidate_same_cues video=%s candidate=%r same_as=%r",
+                run.video.name,
+                candidate.name,
+                earlier_name,
+            )
+            if item is None:
+                continue  # the same cues already failed to align
+            native_srt = float(run.prefer_srt and candidate.path.suffix.casefold() == ".srt")
+            prealigned.append(
+                _Prealigned(
+                    (item.rank[0], item.rank[1], native_srt, float(candidate.score)),
+                    candidate,
+                    item.aligned,
+                    {**item.result, "alignment_reused_from": earlier_name},
+                    dict(item.activity),
+                    dict(item.structure),
+                )
+            )
+            continue
+        item = _time_to_reference(
+            run,
+            candidate,
+            source,
+            reference,
+            reference_info,
+            position=f"{index}/{len(candidates)}",
+            index=index,
+        )
+        if cue_set is not None:
+            seen.append((cue_set, candidate.name, item))
+        if item is not None:
+            prealigned.append(item)
+    return prealigned
+
+
+class _ReferenceChoice:
+    """The choice among the files timed to the video's own subtitle track.
+
+    In this order: a file whose line timeline fits the track; one with an early cut, once the
+    Japanese speech has confirmed it; one whose ALASS map several releases (or an exceptionally
+    strong single one) confirm; one whose text an LLM confirms. None of them: the audio decides
+    (``_rank_candidates_by_audio``)."""
+
+    def __init__(
+        self,
+        run: _AlignmentRun,
+        candidate_count: int,
+        prealigned: list[_Prealigned],
+        reference: Path,
+        reference_info: dict[str, object],
+        edit_points: list[float],
+    ) -> None:
+        self.run = run
+        self.reference = reference
+        self.reference_info = reference_info
+        self.edit_points = edit_points
+        self.logger = configure_logging()
+        ranked, ranking = _rank_embedded_reference_candidates(prealigned, prefer_srt=run.prefer_srt)
+        self.ranked = [_Prealigned(*item) for item in ranked]
+        self.selection: dict[str, object] = {
+            "candidate_count": candidate_count,
+            "prealigned_count": len(prealigned),
+            "prefer_srt": run.prefer_srt,
+            "embedded_reference_ranking": ranking,
+        }
+        self.speech_attempts: list[dict[str, object]] = []
+        if ranking.get("format_preference_applied"):
+            self._log_format_preference(ranking)
+
+    def _log_format_preference(self, ranking: dict[str, object]) -> None:
+        self.logger.info(
+            "SELECT step=subtitle.embedded_reference_format_preference "
+            "video=%s raw_best=%r selected=%r best_activity=%s selected_activity=%s "
+            "activity_gap=%s max_gap=%s language=%s",
+            self.run.video.name,
+            ranking.get("raw_best"),
+            ranking.get("selected"),
+            ranking.get("best_activity"),
+            ranking.get("selected_activity"),
+            ranking.get("selected_activity_gap"),
+            ranking.get("srt_max_activity_gap"),
+            ranking.get("selected_language_purity"),
+        )
+        if self.run.verbose:
+            print(f"  Selected a clean SRT with acceptable timing quality: {ranking.get('selected')}")
+
+    def choose(self, *, ask_llm: bool) -> _Choice | None:
+        choice = self._fitting_timeline() or self._early_cut() or self._confirmed_map()
+        if choice is None and ask_llm:
+            choice = self._confirmed_text()
+        return choice
+
+    def _result(
+        self,
+        base: dict[str, object],
+        output: Path,
+        *,
+        engine: str,
+        reason: str,
+        mode: str | None = None,
+        **extra: object,
+    ) -> dict[str, object]:
+        """``base`` (how the file was timed) as the final result of this choice."""
+        final = {
+            **base,
+            "reason": "applied",
+            "sync_was_successful": True,
+            "engine": engine,
+            "output": str(output),
+            "timing_reference": str(self.reference),
+            "timing_reference_language": self.reference_info.get("language"),
+            "timing_reference_title": self.reference_info.get("title"),
+            "reference_alignment_reliable": True,
+            "selection_reason": reason,
+            **extra,
+        }
+        if mode is not None:
+            final["candidate_selection"] = {"mode": mode, **self.selection}
+        return final
+
+    # -------------------------------------------------------------- the line timelines
+    @staticmethod
+    def _is_exact_jimaku(item: _Prealigned) -> bool:
+        return (
+            item.candidate.source == "jimaku"
+            and item.candidate.details.get("episode_match") == "exact"
+            and _candidate_has_exact_anilist_identity(item.candidate)
+        )
+
+    def _timeline_item(self, *, needs_speech: bool) -> _Prealigned | None:
+        """The best file whose timeline fits the track and that is this episode by its Jimaku
+        entry or by how well the timeline fits."""
+        for item in self.ranked:
+            if (
+                not bool(item.result.get("timeline_alignment_reliable"))
+                or _timeline_needs_audio_verification(item.result) != needs_speech
+                or item.structure.get("reason") != "ok"
+            ):
+                continue
+            validation = item.result.get("timeline_validation")
+            fits = isinstance(validation, dict) and (
+                float(validation.get("after", {}).get("f1", 0.0) or 0.0) >= 0.72
+                or bool(validation.get("layered_reference_acceptance"))
+            )
+            if self._is_exact_jimaku(item) or (
+                fits and float(validation.get("activity_f1", 0.0) or 0.0) >= 0.72  # type: ignore[union-attr]
+            ):
+                return item
+        return None
+
+    def _fitting_timeline(self) -> _Choice | None:
+        item = self._timeline_item(needs_speech=False)
+        if item is None:
+            return None
+        if self.run.verbose:
+            print(
+                "  Selected deterministic subtitle timeline: "
+                f"{item.candidate.name}; segments={item.result.get('timeline_segments', [])}"
+            )
+        return (
+            item.candidate,
+            item.aligned,
+            self._result(
+                item.result,
+                item.aligned,
+                engine="embedded-reference+timeline",
+                reason="subtitle_timeline_alignment",
+                mode="subtitle_timeline_alignment",
+                reference_activity=item.activity,
+                reference_output_structure=item.structure,
+            ),
+        )
+
+    # -------------------------------------------------------------- an early cut: speech decides
+    def _salvaged_item(self) -> _Prealigned | None:
+        """A file whose rejected timeline still shows a sparse cold open on its own clock."""
+        for item in self.ranked:
+            attempt = item.result.get("timeline_alignment_attempt")
+            if (
+                not isinstance(attempt, dict)
+                or item.structure.get("reason") != "ok"
+                or not self._is_exact_jimaku(item)
+            ):
+                continue
+            salvaged = _salvage_sparse_preopening_timeline_attempt(attempt)
+            if salvaged is None:
+                continue
+            self.logger.info(
+                "VERIFY step=subtitle.unstable_sparse_preop video=%s candidate=%r salvage=%s",
+                self.run.video.name,
+                item.candidate.name,
+                salvaged.get("timeline_unstable_sparse_preopening_salvage"),
+            )
+            return item._replace(result=salvaged)
+        return None
+
+    def _early_cut(self) -> _Choice | None:
+        item = self._timeline_item(needs_speech=True)
+        salvaged = item is None
+        if item is None:
+            item = self._salvaged_item()
+        if item is None:
+            return None
+        self.logger.info(
+            "VERIFY step=subtitle.early_edit_speech video=%s candidate=%r risk=%s",
+            self.run.video.name,
+            item.candidate.name,
+            item.result.get("timeline_early_edit_audio_verification"),
+        )
+        speech_path, speech = self.run.speech_clock(item.candidate)
+        choice: _Choice | None = None
+        if speech_path is not None and salvaged:
+            choice, speech_path, speech = self._repaired_cold_open(item, speech_path, speech)
+        if choice is None and speech_path is not None:
+            choice = self._speech_or_timeline(item, speech_path, speech, salvaged=salvaged)
+        if choice is not None:
+            return choice
+        self.speech_attempts.append(dict(speech))
+        self.logger.warning(
+            "FALLBACK step=subtitle.early_edit_speech video=%s candidate=%r reason=%s",
+            self.run.video.name,
+            item.candidate.name,
+            speech.get("reason"),
+        )
+        # A salvaged timeline only says that the speech should be asked.
+        return None if salvaged else self._timeline_after_unsafe_speech(item, speech)
+
+    def _repaired_cold_open(
+        self, item: _Prealigned, speech_path: Path, speech: dict[str, object]
+    ) -> tuple[_Choice | None, Path | None, dict[str, object]]:
+        """The ALASS map with the cold open put where the track and the speech agree; a speech
+        map that contradicts it is dropped."""
+        repaired, repair = _repair_salvaged_sparse_preop_after_bad_stt_map(
+            item.aligned, item.result, speech, self.reference, self.run.cache_dir
+        )
+        jump, delta = repair.get("largest_stt_jump_seconds"), repair.get("expected_clock_delta_seconds")
+        refinement = repair.get("refinement")
+        if bool(repair.get("applied")):
+            self.logger.warning(
+                "OVERRIDE step=subtitle.salvaged_sparse_preop video=%s candidate=%r "
+                "stt_jump=%s expected_delta=%s refinement=%s",
+                self.run.video.name,
+                item.candidate.name,
+                jump,
+                delta,
+                refinement.get("reason") if isinstance(refinement, dict) else None,
+            )
+            final = self._result(
+                item.result,
+                repaired,
+                engine="embedded-reference+alass+salvaged-sparse-preop",
+                reason="salvaged_sparse_preop_dual_reference",
+                mode="salvaged_sparse_preop_dual_reference",
+                salvaged_sparse_preop_repair=repair,
+                speech_verification=self._speech_map(speech),
+            )
+            return (item.candidate, repaired, final), speech_path, speech
+        if not bool(repair.get("conflict_detected")):
+            return None, speech_path, speech
+        self.logger.warning(
+            "REJECT step=subtitle.salvaged_sparse_preop_bad_stt_map "
+            "video=%s candidate=%r reason=%s stt_jump=%s expected_delta=%s",
+            self.run.video.name,
+            item.candidate.name,
+            repair.get("reason"),
+            jump,
+            delta,
+        )
+        rejected = {
+            **speech,
+            "sync_was_successful": False,
+            "reference_alignment_reliable": False,
+            "reason": "salvaged_sparse_preop_bad_stt_map",
+            "salvaged_sparse_preop_repair": repair,
+        }
+        return None, None, rejected
+
+    @staticmethod
+    def _speech_map(speech: dict[str, object]) -> dict[str, object]:
+        return {
+            "engine": speech.get("engine"),
+            "offset_seconds": speech.get("offset_seconds"),
+            "stt_alass_transition_safety": speech.get("stt_alass_transition_safety"),
+        }
+
+    def _speech_or_timeline(
+        self, item: _Prealigned, speech_path: Path, speech: dict[str, object], *, salvaged: bool
+    ) -> _Choice:
+        """The speech's clock for a file with an early cut, unless the track contradicts it."""
+        run, reference = self.run, self.reference
+        speech_path, scaffold = _restore_embedded_opening_clock_scaffold(
+            speech_path, item.result, speech, run.cache_dir, embedded_reference=reference
+        )
+        if not salvaged:
+            keep_timeline, conflict = _prefer_embedded_timeline_over_conflicting_speech(
+                item.result, speech, scaffold
+            )
+            if not keep_timeline:
+                keep_timeline, moved = _speech_leaves_the_reference(
+                    item.result, item.aligned, speech_path, reference
+                )
+                conflict = moved if keep_timeline else conflict
+            if keep_timeline:
+                return self._timeline_over_speech(item, speech, scaffold, conflict)
+        late_cut: dict[str, object] = {"applied": False, "reason": "salvaged_timeline"}
+        if not salvaged:
+            speech_path, late_cut = _keep_late_timeline_cut_after_speech(
+                speech_path, item.aligned, item.result, reference, run.cache_dir
+            )
+        if late_cut.get("applied"):
+            self.logger.warning(
+                "REPAIR step=subtitle.early_edit_speech_late_cut video=%s candidate=%r "
+                "boundary=%s jump=%s activity=%s->%s",
+                run.video.name,
+                item.candidate.name,
+                late_cut.get("boundary_source_time"),
+                late_cut.get("jump_seconds"),
+                late_cut.get("speech_activity_weighted"),
+                late_cut.get("spliced_activity_weighted"),
+            )
+        activity = compare_timing_activity(speech_path, reference)
+        stronger, guard = _embedded_rank_regression_guard(self.ranked, item.candidate, activity)
+        if stronger is not None:
+            return self._stronger_file(
+                _Prealigned(*stronger), item.candidate, speech, activity, scaffold, guard
+            )
+        engine = str(speech.get("engine") or "")
+        if scaffold.get("applied"):
+            engine = f"{engine or 'japanese-stt+alass'}+embedded-opening-scaffold"
+        if late_cut.get("applied"):
+            # Not "timeline": an engine with it counts as an unverified timeline edit.
+            engine = f"{engine or 'japanese-stt+alass'}+late-cut"
+        final = {
+            **speech,
+            "engine": engine or speech.get("engine"),
+            "reason": "applied",
+            "sync_was_successful": True,
+            "output": str(speech_path),
+            "reference_activity": activity,
+            "selection_reason": "early_edit_japanese_speech_verification",
+            "embedded_timeline_attempt": dict(item.result),
+            "timeline_early_edit_audio_verification": item.result.get(
+                "timeline_early_edit_audio_verification"
+            ),
+            "embedded_opening_clock_scaffold": scaffold,
+            "timeline_late_cut": late_cut,
+            "candidate_selection": {"mode": "early_edit_japanese_speech_verification", **self.selection},
+        }
+        self.logger.info(
+            "ACCEPT step=subtitle.early_edit_speech video=%s candidate=%r engine=%s activity=%s",
+            run.video.name,
+            item.candidate.name,
+            final["engine"],
+            activity.get("weighted"),
+        )
+        return item.candidate, speech_path, final
+
+    def _timeline_over_speech(
+        self,
+        item: _Prealigned,
+        speech: dict[str, object],
+        scaffold: dict[str, object],
+        conflict: dict[str, object],
+    ) -> _Choice:
+        self.logger.warning(
+            "OVERRIDE step=subtitle.stt_clock_conflict video=%s candidate=%r speech_offset=%s "
+            "timeline_post_offset=%s conflict=%s holdout_p90=%s",
+            self.run.video.name,
+            item.candidate.name,
+            conflict.get("speech_offset_seconds"),
+            conflict.get("post_offset_seconds"),
+            conflict.get("clock_conflict_seconds"),
+            conflict.get("holdout_p90_seconds"),
+        )
+        return (
+            item.candidate,
+            item.aligned,
+            self._result(
+                item.result,
+                item.aligned,
+                engine="embedded-reference+timeline",
+                reason=str(conflict.get("selection_reason") or "embedded_timeline_over_conflicting_stt"),
+                mode="embedded_timeline_over_conflicting_stt",
+                reference_activity=item.activity,
+                reference_output_structure=item.structure,
+                speech_clock_conflict=conflict,
+                speech_verification={
+                    "engine": speech.get("engine"),
+                    "offset_seconds": speech.get("offset_seconds"),
+                    "opening_scaffold": scaffold,
+                },
+            ),
+        )
+
+    def _stronger_file(
+        self,
+        item: _Prealigned,
+        risky: SubtitleCandidate,
+        speech: dict[str, object],
+        speech_activity: dict[str, object],
+        scaffold: dict[str, object],
+        guard: dict[str, object],
+    ) -> _Choice:
+        """Another file of this episode fits the track far better than the speech-timed one."""
+        self.logger.warning(
+            "REJECT step=subtitle.early_edit_speech_regression "
+            "video=%s speech_candidate=%r protected_candidate=%r "
+            "speech_activity=%s embedded_activity=%s regression=%s",
+            self.run.video.name,
+            risky.name,
+            item.candidate.name,
+            guard.get("speech_activity"),
+            guard.get("embedded_activity"),
+            guard.get("activity_regression"),
+        )
+        return (
+            item.candidate,
+            item.aligned,
+            self._result(
+                item.result,
+                item.aligned,
+                engine="embedded-reference+alass+activity-regression-guard",
+                reason="embedded_rank_over_weaker_speech",
+                mode="embedded_rank_over_weaker_speech",
+                reference_activity=item.activity,
+                reference_output_structure=item.structure,
+                speech_regression_guard=guard,
+                speech_verification={
+                    "candidate": risky.name,
+                    "engine": speech.get("engine"),
+                    "offset_seconds": speech.get("offset_seconds"),
+                    "reference_activity": speech_activity,
+                    "opening_scaffold": scaffold,
+                },
+            ),
+        )
+
+    def _timeline_after_unsafe_speech(self, item: _Prealigned, speech: dict[str, object]) -> _Choice | None:
+        strong, unsafe = _strong_embedded_timeline_after_unsafe_stt(item.result, speech)
+        if not strong:
+            return None
+        self.logger.warning(
+            "OVERRIDE step=subtitle.unsafe_stt_map video=%s candidate=%r "
+            "largest_jump=%s transient_excursions=%s holdout_p90=%s",
+            self.run.video.name,
+            item.candidate.name,
+            unsafe.get("largest_unsupported_jump_seconds"),
+            unsafe.get("transient_excursions"),
+            unsafe.get("timeline_holdout_p90_seconds"),
+        )
+        return (
+            item.candidate,
+            item.aligned,
+            self._result(
+                item.result,
+                item.aligned,
+                engine="embedded-reference+timeline",
+                reason="embedded_timeline_after_unsafe_stt_map",
+                mode="embedded_timeline_after_unsafe_stt_map",
+                reference_activity=item.activity,
+                reference_output_structure=item.structure,
+                unsafe_stt_map=unsafe,
+                speech_verification={
+                    "reason": speech.get("reason"),
+                    "attempts": speech.get("stt_alass_attempts"),
+                },
+            ),
+        )
+
+    # -------------------------------------------------------------- an ALASS map, confirmed
+    def _confirmed_map(self) -> _Choice | None:
+        """A map that several exact releases (or one exceptionally strong file) confirm."""
+        pool = [item for item in self.ranked if not _timeline_needs_audio_verification(item.result)]
+        found, consensus = _exact_jimaku_timing_consensus(pool, cache_dir=self.run.cache_dir)
+        if found is None:
+            return None
+        item = _Prealigned(*found)
+        choice = self._confirmed_map_with_cold_open(item)
+        if choice is not None:
+            return choice
+        reason = str(consensus.get("reason") or "exact_jimaku_timing_consensus")
+        aligned, activity, suffix, refinements = self._refined(item)
+        choice, staircase = self._staircase_by_speech(item, aligned)
+        if choice is not None:
+            return choice
+        final = self._result(
+            item.result,
+            aligned,
+            engine=f"embedded-reference+alass{suffix}+trusted-clock",
+            reason=reason,
+            timing_reference_validation={
+                "accepted": True,
+                "reason": reason,
+                "same_episode": True,
+                "usable_for_timing": True,
+                "similarity": None,
+                "matched_samples": 0,
+                "total_samples": 0,
+                "semantic_check_skipped": True,
+                "reference_activity": activity,
+                "consensus": consensus,
+            },
+            reference_activity=activity,
+            reference_output_structure=item.structure,
+            candidate_selection={"mode": reason, **self.selection, "consensus": consensus},
+            **staircase,
+            **refinements,
+        )
+        if "reference_group_refinement" in refinements:
+            final["engine"] = f"{final['engine']}+reference-groups"
+        self.logger.info(
+            "ACCEPT step=subtitle.timing_consensus video=%s candidate=%r qualified=%s "
+            "median_activity=%s best_activity=%s",
+            self.run.video.name,
+            item.candidate.name,
+            consensus.get("qualified_candidates"),
+            consensus.get("median_activity"),
+            consensus.get("best_activity"),
+        )
+        if self.run.verbose:
+            print(
+                "  Exact episode confirmed by a strict AniList/Jimaku "
+                f"and timing match: {item.candidate.name}"
+            )
+        return item.candidate, aligned, final
+
+    def _confirmed_map_with_cold_open(self, item: _Prealigned) -> _Choice | None:
+        """A strong mutual subtitle consensus can still share the same wrong pre-opening clock
+        (for example, different releases cut the cold open identically). If the rejected timeline
+        attempt carries a sparse-preopening signal, require Japanese speech to arbitrate the
+        first dialogue cues before trusting the global subtitle clock."""
+        attempt = item.result.get("timeline_alignment_attempt")
+        salvaged = _salvage_sparse_preopening_timeline_attempt(attempt) if isinstance(attempt, dict) else None
+        if salvaged is None:
+            return None
+        speech_path, speech = self.run.speech_clock(item.candidate)
+        if speech_path is None:
+            return None
+        repaired, repair = _repair_salvaged_sparse_preop_after_bad_stt_map(
+            item.aligned, salvaged, speech, self.reference, self.run.cache_dir
+        )
+        if not bool(repair.get("applied")):
+            return None
+        refinement = repair.get("refinement")
+        self.logger.warning(
+            "OVERRIDE step=subtitle.trusted_clock_sparse_preop video=%s candidate=%r refinement=%s",
+            self.run.video.name,
+            item.candidate.name,
+            refinement.get("reason") if isinstance(refinement, dict) else None,
+        )
+        final = self._result(
+            item.result,
+            repaired,
+            engine="embedded-reference+alass+trusted-clock+salvaged-sparse-preop",
+            reason="trusted_clock_with_salvaged_sparse_preop",
+            reference_activity=compare_timing_activity(repaired, self.reference),
+            reference_output_structure=item.structure,
+            salvaged_sparse_preop_repair=repair,
+            speech_verification=self._speech_map(speech),
+        )
+        return item.candidate, repaired, final
+
+    def _staircase_by_speech(
+        self, item: _Prealigned, aligned: Path
+    ) -> tuple[_Choice | None, dict[str, object]]:
+        """A map on clocks a few seconds apart is asked of the Japanese speech whatever confirmed
+        it: its lines lie under the track's lines on the wrong clock too. ``aligned``: the file
+        with its local repairs (one of them can be what put a stretch off). The file on the
+        speech's clock when that one is clearly better, and what the check found."""
+        run = self.run
+        language = str(self.reference_info.get("language") or "").casefold()
+        if language in {"ja", "jp", "jpn"} or not _staircase_check.is_staircase_map(item.result):
+            return None, {}
+        speech_path, check = _check_staircase_map_with_speech(
+            run.video,
+            item.candidate.path,
+            aligned,
+            self.reference,
+            run.cache_dir,
+            run.config,
+            verbose=run.verbose,
+            **run.tools,
+        )
+        speech = check.pop("result", None)
+        found: dict[str, object] = {"staircase_speech_check": check}
+        if speech_path is None or not isinstance(speech, dict):
+            return None, found
+        reason = "staircase_map_japanese_speech"
+        final = {
+            **speech,
+            "reason": "applied",
+            "sync_was_successful": True,
+            "output": str(speech_path),
+            "reference_activity": compare_timing_activity(speech_path, self.reference),
+            "selection_reason": reason,
+            "candidate_selection": {"mode": reason, **self.selection},
+            **found,
+        }
+        return (item.candidate, speech_path, final), found
+
+    def _refined(self, item: _Prealigned) -> tuple[Path, dict[str, object], str, dict[str, object]]:
+        """The local cuts and groups of lines ALASS left off: (file, activity, engine suffix,
+        what was done)."""
+        run, reference = self.run, self.reference
+        aligned, activity, suffix = item.aligned, item.activity, ""
+        done: dict[str, object] = {}
+        repaired, repair = repair_with_embedded_reference_piecewise(
+            aligned,
+            reference,
+            run.cache_dir,
+            run.config,
+            llm=run.llm,
+            edit_points=self.edit_points,
+            **run.effort,
+        )
+        if repair.get("applied"):
+            aligned, activity = repaired, compare_timing_activity(repaired, reference)
+            suffix = _reference_repair_engine_suffix(repair)
+            done["reference_piecewise_repair"] = repair
+        grouped, groups = refine_with_embedded_reference_groups(
+            aligned, reference, run.cache_dir, matching_basis=item.aligned, **run.effort
+        )
+        if groups.get("applied"):
+            aligned, activity = grouped, compare_timing_activity(grouped, reference)
+            done["reference_group_refinement"] = groups
+        return aligned, activity, suffix, done
+
+    def _confirmed_text(self) -> _Choice | None:
+        """The first of five maps whose Japanese lines the LLM finds beside their translation."""
+        assert self.run.llm is not None
+        pool = [item for item in self.ranked if not _timeline_needs_audio_verification(item.result)][:5]
+        for position, item in enumerate(pool, start=1):
+            if item.structure.get("reason") != "ok":
+                continue
+            validation = self.run.llm.compare_subtitle_semantics(
+                item.aligned, self.reference, alignment_mode="timestamp", force=self.run.force
+            )
+            validation["alignment_mode"] = "alass-timestamp"
+            validation["estimated_offset_seconds"] = item.result.get("offset_seconds")
+            validation["alass_constant_shift"] = item.result.get("alass_constant_shift")
+            validation["alass_shift_spread_seconds"] = item.result.get("alass_shift_spread_seconds")
+            validation["reference_activity"] = item.activity
+            validation["reference_output_structure"] = item.structure
+            validation = _apply_robust_semantic_activity_gate(validation, item.activity)
+            if self.run.verbose:
+                state = "accepted" if validation.get("accepted") else "rejected"
+                print(
+                    f"  LLM check of subtitle candidate {position}/{len(pool)}: {state}, "
+                    f"similarity={validation.get('similarity', '-')}, "
+                    f"phrases={validation.get('matched_samples', '-')}/"
+                    f"{validation.get('total_samples', '-')}, "
+                    f"reason={validation.get('reason', '-')}"
+                )
+            if not bool(validation.get("accepted")):
+                continue
+            aligned, activity, suffix, refinements = self._refined(item)
+            choice, staircase = self._staircase_by_speech(item, aligned)
+            if choice is not None:
+                return choice
+            validation["reference_activity"] = activity
+            final = self._result(
+                item.result,
+                aligned,
+                engine=f"embedded-reference+alass{suffix}",
+                reason="subtitle_reference_before_audio",
+                timing_reference_validation=validation,
+                reference_activity=activity,
+                reference_output_structure=item.structure,
+                candidate_selection={
+                    "mode": "subtitle_reference_before_audio",
+                    **self.selection,
+                    "semantic_rank": position,
+                },
+                **staircase,
+                **refinements,
+            )
+            if "reference_group_refinement" in refinements:
+                final["engine"] = f"{final['engine']}+reference-groups"
+            return item.candidate, aligned, final
+        return None
+
+
+def _check_candidates_by_audio(
+    run: _AlignmentRun, candidates: list[SubtitleCandidate]
+) -> tuple[Path | None, list[_Choice]]:
+    """(speech reference, every file with ffsubsync's result against the shared audio analysis).
+
+    Identical files in the same format (re-uploads) are evaluated once; the output keeps the
+    input format, so an SRT never reuses an ASS result."""
+    reference, info = prepare_speech_reference(
+        run.video, run.cache_dir, run.config, ffmpeg_path=run.ffmpeg_path, **run.effort
+    )
+    if run.verbose and reference is not None:
+        print(f"  Shared audio analysis: {'cached' if info.get('reason') == 'cached' else 'ready'}")
+    config = replace(run.config, engine="ffsubsync", compare_engines=False)
+    plan: list[int | None] = []
+    seen: list[tuple[str, tuple[str, list[tuple[float, float]]], int]] = []
+    for position, candidate in enumerate(candidates):
+        suffix = candidate.path.suffix.casefold()
+        cue_set = _candidate_cue_set(candidate.path) if suffix == ".srt" else None
+        earlier = next(
+            (entry[2] for entry in seen if entry[0] == suffix and _same_cue_set(entry[1], cue_set)),
+            None,
+        )
+        plan.append(earlier)
+        if earlier is None and cue_set is not None:
+            seen.append((suffix, cue_set, position))
+    unique = [position for position, earlier in enumerate(plan) if earlier is None]
+    outcomes: dict[int, tuple[Path, dict[str, object]]] = {}
+    workers = _candidate_evaluation_workers(len(unique)) if reference is not None else 1
+    if workers > 1:
+        outcomes = _evaluate_candidates_in_processes(
+            run.video,
+            [(position, candidates[position]) for position in unique],
+            run.cache_dir,
+            config,
+            ffmpeg_path=run.ffmpeg_path,
+            force=run.force,
+            reference=reference,
+            workers=workers,
+        )
+    for position in unique:
+        if position in outcomes:
+            continue
+        candidate = candidates[position]
+        if run.verbose:
+            print(f"  Checking {position + 1}/{len(candidates)}: {candidate.name}")
+        outcomes[position] = synchronize_subtitle(
+            run.video,
+            candidate.path,
+            run.cache_dir,
+            config,
+            ffmpeg_path=run.ffmpeg_path,
+            force=run.force,
+            verbose=run.verbose,
+            quiet=True,
+            tag="candidate-eval",
+            reference=reference,
+        )
+    evaluated: list[_Choice] = []
+    for position, (candidate, earlier) in enumerate(zip(candidates, plan, strict=True)):
+        path, result = outcomes[position if earlier is None else earlier]
+        if earlier is None:
+            result["engine"] = "ffsubsync-evaluation"
+            if run.verbose:
+                print(
+                    f"    score={result.get('alignment_score', '-')}, "
+                    f"offset={result.get('offset_seconds', '-')}, reason={result.get('reason')}"
+                )
+        else:
+            result = {
+                **result,
+                "engine": "ffsubsync-evaluation",
+                "alignment_reused_from": candidates[earlier].name,
+            }
+            configure_logging().info(
+                "CACHE step=subtitle.candidate_same_cues video=%s candidate=%r same_as=%r",
+                run.video.name,
+                candidate.name,
+                candidates[earlier].name,
+            )
+        evaluated.append((candidate, path, result))
+    return reference, evaluated
+
+
+def _audio_clock_choice(run: _AlignmentRun, evaluated: list[_Choice]) -> _Choice | None:
+    """Three independent releases with one small audio offset need no further check."""
+    found, consensus = _exact_jimaku_audio_clock_consensus(
+        evaluated, prefer_srt=run.prefer_srt, cache_dir=run.cache_dir
+    )
+    if found is None:
+        return None
+    candidate, output, result = found
+    configure_logging().info(
+        "ACCEPT step=subtitle.audio_clock_consensus video=%s candidate=%r offsets=%s spread=%s",
+        run.video.name,
+        candidate.name,
+        consensus.get("offsets_seconds"),
+        consensus.get("offset_spread_seconds"),
+    )
+    final = {
+        **result,
+        "reason": "applied",
+        "sync_was_successful": True,
+        "engine": "ffsubsync+trusted-exact-jimaku-clock",
+        "output": str(output),
+        "selection_reason": "exact_jimaku_audio_clock_consensus",
+        "candidate_selection": {
+            "mode": "exact_jimaku_audio_clock_consensus",
+            "candidate_count": len(evaluated),
+            "consensus": consensus,
+        },
+        "reference_alignment_reliable": True,
+    }
+    return candidate, output, final
+
+
+def _order_by_audio(
+    run: _AlignmentRun,
+    evaluated: list[_Choice],
+    *,
+    srt_tolerance_ratio: float,
+    srt_tolerance_absolute: float,
+) -> tuple[list[_Choice], dict[str, object]]:
+    """(the files in the order they are aligned in full, how the first one was chosen)."""
+    weak_mixed_paths = _weak_mixed_language_successes(evaluated)
+    if weak_mixed_paths:
+        configure_logging().info(
+            "REJECT step=subtitle.weak_mixed_language_success video=%s candidates=%s",
+            run.video.name,
+            [item[0].name for item in evaluated if item[0].path in weak_mixed_paths],
+        )
+
+    def successful(item: _Choice) -> bool:
+        return bool(item[2].get("sync_was_successful")) and item[0].path not in weak_mixed_paths
+
+    def score(item: _Choice) -> float:
+        value = item[2].get("alignment_score")
+        try:
+            return float(value) if value is not None else float("-inf")  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return float("-inf")
+
+    def native_srt(item: _Choice) -> int:
+        return int(run.prefer_srt and item[0].path.suffix.casefold() == ".srt")
+
+    # Language purity is a hard preference tier, not just a filename bonus.
+    # Otherwise a bilingual CHS+JPN file with lots of duplicate cues can win
+    # purely because its raw alignment score is numerically larger.
+    pool = [item for item in evaluated if successful(item)] or evaluated
+    best_language = max((_candidate_language_rank(item[0]) for item in pool), default=1)
+    pool = [item for item in pool if _candidate_language_rank(item[0]) == best_language] or pool
+    best_score = max((score(item) for item in pool), default=float("-inf"))
+    tolerance = max(
+        max(0.0, srt_tolerance_absolute),
+        abs(best_score) * max(0.0, srt_tolerance_ratio) if best_score != float("-inf") else 0.0,
+    )
+    near_best = [item for item in pool if score(item) >= best_score - tolerance] or pool
+    first = max(near_best, key=lambda item: (native_srt(item), item[0].score, score(item)))
+
+    def fallback_rank(item: _Choice) -> tuple[int, int, int, float, int, float]:
+        candidate = item[0]
+        exact_identity = (
+            candidate.source == "jimaku"
+            and candidate.details.get("episode_match") in {"exact", "range", "absolute"}
+            and _candidate_has_exact_anilist_identity(candidate)
+        )
+        return (
+            int(exact_identity),
+            int(successful(item)),
+            _candidate_language_rank(candidate),
+            score(item),
+            native_srt(item),
+            candidate.score,
+        )
+
+    # The old flow optimized exactly one filename winner. If that source had a
+    # different broadcast master or a broken caption clock, all other Jimaku
+    # variants were silently discarded. Keep the normal winner first, then try
+    # source-diverse alternatives until one passes the full quality gate.
+    # Every evaluated candidate stays in the queue (successful ones first): a source
+    # whose audio check failed only on its offset limit (a TV capture with minutes of
+    # pre-roll) still gets the full alignment, with its speech fallbacks.
+    ordered = [first]
+    seen_paths = {first[0].path}
+    for item in sorted(evaluated, key=fallback_rank, reverse=True):
+        if item[0].path not in seen_paths:
+            ordered.append(item)
+            seen_paths.add(item[0].path)
+    return ordered, {
+        "best_alignment": best_score,
+        "srt_tolerance": tolerance,
+        "near_best_count": len(near_best),
+        "best_language_priority": best_language,
+        "preferred_language_count": len(pool),
+        "prefer_srt": run.prefer_srt,
+    }
+
+
+def _align_in_order(
+    run: _AlignmentRun,
+    ordered: list[_Choice],
+    *,
+    selection: dict[str, object],
+    evaluated: list[_Choice],
+    speech_reference: Path | None,
+    validate_embedded_reference_with_llm: bool,
+    attempt_limit: int,
+) -> tuple[SubtitleCandidate | None, Path | None, dict[str, object]]:
+    """The full alignment of one file after the other until one passes the quality gate."""
+    rows = [
+        {
+            "name": candidate.name,
+            "source": candidate.source,
+            "filename_score": candidate.score,
+            "alignment_score": result.get("alignment_score"),
+            "offset_seconds": result.get("offset_seconds"),
+            "successful": bool(result.get("sync_was_successful")),
+            "language_purity": (
+                candidate.details.get("language_purity") if isinstance(candidate.details, dict) else None
+            ),
+            "bilingual_cjk": bool(
+                candidate.details.get("bilingual_cjk") if isinstance(candidate.details, dict) else False
+            ),
+        }
+        for candidate, _path, result in evaluated
+    ]
+    # Eight (the default) is intentionally above the usual number of per-episode Jimaku
+    # sources while still preventing pathological entries from causing an
+    # unbounded cold-start loop.
+    limit = min(max(1, attempt_limit), len(ordered))
+    attempts: list[dict[str, object]] = []
+    last_result = _result("all_candidate_quality_checks_failed", sync_was_successful=False)
+    for attempt, (candidate, _path, evaluation) in enumerate(ordered[:limit], start=1):
+        path, result = optimize_subtitle(
+            run.video,
+            candidate.path,
+            run.cache_dir,
+            run.config,
+            **run.tools,
+            **run.effort,
+            reference=speech_reference,
+            llm=run.llm,
+            validate_embedded_reference_with_llm=validate_embedded_reference_with_llm,
+        )
+        if result.get("alignment_score") is None:
+            result["alignment_score"] = evaluation.get("alignment_score")
+        result["candidate_selection"] = {
+            **selection,
+            "quality_attempt": attempt,
+            "quality_attempt_limit": limit,
+        }
+        result["candidate_results"] = rows
+        result["candidate_context"] = candidate_context(candidate)
+        accepted, reason = subtitle_quality_accepted(result)
+        result["candidate_quality_accepted"] = accepted
+        result["candidate_quality_reason"] = reason
+        attempts.append(
+            {
+                "attempt": attempt,
+                "name": candidate.name,
+                "source": candidate.source,
+                "path": str(candidate.path),
+                "accepted": accepted,
+                "reason": reason,
+                "raw_fallback_disqualified": raw_fallback_disqualified(result),
+                "raw_fallback_needs_exact_identity": raw_fallback_needs_exact_identity(result),
+                "alignment_score": result.get("alignment_score"),
+                "engine": result.get("engine"),
+            }
+        )
+        configure_logging().info(
+            "RESULT step=subtitle.quality_fallback video=%s attempt=%s/%s accepted=%s reason=%r "
+            "candidate=%r source=%s",
+            run.video.name,
+            attempt,
+            limit,
+            accepted,
+            reason,
+            candidate.name,
+            candidate.source,
+        )
+        result["quality_fallback_attempts"] = list(attempts)
+        last_result = result
+        if accepted and path is not None:
+            if attempt > 1:
+                result["selection_reason"] = "quality_fallback_candidate"
+            return candidate, path, result
+        if run.verbose and attempt < limit:
+            print(f"  Candidate {attempt} rejected ({reason}); checking the next source…")
+    last_result["quality_fallback_attempts"] = attempts
+    last_result["candidate_quality_accepted"] = False
+    last_result["candidate_quality_reason"] = err("sync.allCheckedRejected")
+    return None, None, last_result
+
+
 def _optimize_candidates_unguarded(
     video: Path,
     candidates: Iterable[SubtitleCandidate],
@@ -13104,34 +14268,32 @@ def _optimize_candidates_unguarded(
     validate_embedded_reference_with_llm: bool = False,
     quality_attempt_limit: int = 8,
 ) -> tuple[SubtitleCandidate | None, Path | None, dict[str, object]]:
-    """Score every candidate with one shared audio analysis, then optimize the winner."""
+    """Time the files to the video's own subtitle track and take one that fits it; without one
+    score every file on one shared audio analysis, then align the best until one is accepted.
+    A single file goes the same way (the audio only decides between several)."""
+    run = _AlignmentRun(
+        video=video,
+        cache_dir=cache_dir,
+        config=config,
+        ffmpeg_path=ffmpeg_path,
+        ffprobe_path=ffprobe_path,
+        alass_path=alass_path,
+        force=force,
+        verbose=verbose,
+        prefer_srt=prefer_srt,
+        llm=llm,
+    )
     all_candidates = list(candidates)
     identity_rejected = [
         candidate for candidate in all_candidates if _candidate_explicit_anilist_mismatch(candidate)
     ]
-    verification_attempts: list[dict[str, object]] = []
     candidate_list = [
         candidate for candidate in all_candidates if not _candidate_explicit_anilist_mismatch(candidate)
     ]
     if not candidate_list:
         reason = "explicit_anilist_identity_mismatch" if identity_rejected else "no_candidates"
-        return (
-            None,
-            None,
-            _result(
-                reason,
-                sync_was_successful=False,
-                identity_rejected=[
-                    {
-                        "name": candidate.name,
-                        "source": candidate.source,
-                        "entry_anilist_id": candidate.details.get("entry_anilist_id"),
-                        "requested_anilist_id": candidate.details.get("requested_anilist_id"),
-                    }
-                    for candidate in identity_rejected
-                ],
-            ),
-        )
+        rejected_rows = [_identity_row(candidate) for candidate in identity_rejected]
+        return None, None, _result(reason, sync_was_successful=False, identity_rejected=rejected_rows)
     if identity_rejected:
         configure_logging().info(
             "REJECT step=subtitle.optimize reason=explicit_anilist_mismatch count=%s candidates=%s",
@@ -13145,1327 +14307,67 @@ def _optimize_candidates_unguarded(
                 for candidate in identity_rejected
             ],
         )
-    container_edit_points = (
-        probe_container_edit_points(video, ffprobe_path) if config.use_container_chapters else []
-    )
+    edit_points = probe_container_edit_points(video, ffprobe_path) if config.use_container_chapters else []
+    speech_attempts: list[dict[str, object]] = []
+    ask_llm = validate_embedded_reference_with_llm and llm is not None
     # Prefer a subtitle clock before extracting audio. Container chapters make
     # the deterministic exact-episode consensus and local cut repair useful even
     # when semantic LLM checks are disabled (the default). Only ambiguous
-    # candidates enter the optional LLM loop below.
-    if config.use_container_chapters or (validate_embedded_reference_with_llm and llm is not None):
-        timing_reference, timing_reference_result = extract_embedded_timing_reference(
-            video,
-            cache_dir,
-            ffmpeg_path=ffmpeg_path,
-            ffprobe_path=ffprobe_path,
-            force=force,
-            verbose=verbose,
+    # candidates enter the optional LLM loop.
+    if config.use_container_chapters or ask_llm:
+        reference, reference_info = extract_embedded_timing_reference(
+            video, cache_dir, ffmpeg_path=ffmpeg_path, ffprobe_path=ffprobe_path, **run.effort
         )
-        if timing_reference is not None:
+        if reference is not None:
             if verbose:
-                language = timing_reference_result.get("language") or "-"
-                title = timing_reference_result.get("title") or "-"
+                language, title = reference_info.get("language") or "-", reference_info.get("title") or "-"
                 print(f"  Reference before audio analysis: embedded track {language}, {title}")
-
-            prealigned: list[
-                tuple[
-                    tuple[float, ...],
-                    SubtitleCandidate,
-                    Path,
-                    dict[str, object],
-                    dict[str, object],
-                    dict[str, object],
-                ]
-            ] = []
-            # One translation published as SRT and ASS (or uploaded twice) has
-            # the same cues: align it once and reuse the result for the copy.
-            aligned_cue_sets: list[
-                tuple[tuple[str, list[tuple[float, float]]], str, dict[str, object] | None]
-            ] = []
-            for index, candidate in enumerate(candidate_list, start=1):
-                if candidate.path.suffix.casefold() not in {".srt", ".ass", ".ssa"}:
-                    continue
-                semantic_source = candidate.path
-                if semantic_source.suffix.casefold() in {".ass", ".ssa"}:
-                    semantic_source, conversion = convert_to_plain_srt(
-                        semantic_source,
-                        cache_dir,
-                        ffmpeg_path=ffmpeg_path,
-                        force=force,
-                        verbose=verbose,
-                    )
-                    if semantic_source.suffix.casefold() != ".srt":
-                        continue
-
-                cue_set = _candidate_cue_set(semantic_source)
-                earlier = next(
-                    (entry for entry in aligned_cue_sets if _same_cue_set(entry[0], cue_set)),
-                    None,
-                )
-                if earlier is not None:
-                    _cues, earlier_name, earlier_item = earlier
-                    configure_logging().info(
-                        "CACHE step=subtitle.candidate_same_cues video=%s candidate=%r same_as=%r",
-                        video.name,
-                        candidate.name,
-                        earlier_name,
-                    )
-                    if earlier_item is None:
-                        continue  # the same cues already failed to align
-                    native_srt = float(prefer_srt and candidate.path.suffix.casefold() == ".srt")
-                    reused_result = dict(earlier_item["alass_result"])
-                    reused_result["alignment_reused_from"] = earlier_name
-                    prealigned.append(
-                        (
-                            (
-                                earlier_item["rank"][0],
-                                earlier_item["rank"][1],
-                                native_srt,
-                                float(candidate.score),
-                            ),
-                            candidate,
-                            earlier_item["aligned"],
-                            reused_result,
-                            dict(earlier_item["activity"]),
-                            dict(earlier_item["structure"]),
-                        )
-                    )
-                    continue
-                memo_slot: int | None = None
-                if cue_set is not None:
-                    memo_slot = len(aligned_cue_sets)
-                    aligned_cue_sets.append((cue_set, candidate.name, None))
-
-                exact_release_result = _exact_release_zero_offset_result(
-                    video, candidate.path, semantic_source, timing_reference
-                )
-                if exact_release_result is not None:
-                    aligned = semantic_source
-                    alass_result = exact_release_result
-                    timeline_attempt = dict(alass_result)
-                    debug_stage = f"optimize_candidate_{index}_exact_release"
-                else:
-                    aligned, alass_result = align_subtitle_timelines(
-                        semantic_source,
-                        timing_reference,
-                        cache_dir,
-                        max_offset_seconds=config.max_offset_seconds,
-                        force=force,
-                    )
-                    timeline_attempt = dict(alass_result)
-                    debug_stage = f"optimize_candidate_{index}"
-                _record_timeline_debug_attempt(
-                    cache_dir,
-                    video,
-                    semantic_source,
-                    timing_reference,
-                    timeline_attempt,
-                    stage=debug_stage,
-                )
-                if not bool(alass_result.get("timeline_alignment_reliable")) and timing_reference_result.get(
-                    "timing_reference_other_language"
-                ):
-                    # Not a clock for ALASS (see ``_optimize_subtitle_unguarded``): this
-                    # candidate is timed later from the audio.
-                    if verbose:
-                        print(
-                            f"  Subtitle candidate {index}/{len(candidate_list)}: "
-                            "untagged reference not used without a timeline match"
-                        )
-                    continue
-                if not bool(alass_result.get("timeline_alignment_reliable")):
-                    aligned, alass_result = synchronize_with_alass(
-                        timing_reference,
-                        semantic_source,
-                        cache_dir,
-                        config,
-                        alass_path=alass_path,
-                        ffmpeg_path=ffmpeg_path,
-                        ffprobe_path=ffprobe_path,
-                        force=force,
-                        verbose=verbose,
-                    )
-                    alass_result["timeline_alignment_attempt"] = timeline_attempt
-                elif verbose:
-                    print(
-                        "  Subtitle-only timeline alignment accepted: "
-                        f"segments={alass_result.get('timeline_segments', [])}"
-                    )
-                if not bool(alass_result.get("sync_was_successful")):
-                    if verbose:
-                        print(
-                            f"  Subtitle candidate {index}/{len(candidate_list)}: "
-                            f"ALASS failed ({alass_result.get('reason', '-')})"
-                        )
-                    continue
-                if alass_result.get("offset_seconds") is None:
-                    alass_result.update(_subtitle_shift_summary(semantic_source, aligned))
-
-                aligned_plain = aligned
-                if aligned_plain.suffix.casefold() in {".ass", ".ssa"}:
-                    aligned_plain, _ = convert_to_plain_srt(
-                        aligned_plain,
-                        cache_dir,
-                        ffmpeg_path=ffmpeg_path,
-                        force=force,
-                        verbose=verbose,
-                    )
-                structure_ok, structure_reason, structure = _validate_embedded_reference_output(
-                    semantic_source,
-                    aligned_plain,
-                    timing_reference,
-                )
-                activity = compare_timing_activity(aligned_plain, timing_reference)
-                weighted = float(activity.get("weighted") or 0.0) if activity.get("available") else 0.0
-                native_srt = float(prefer_srt and candidate.path.suffix.casefold() == ".srt")
-                rank = (
-                    1.0 if structure_ok else 0.0,
-                    weighted,
-                    native_srt,
-                    float(candidate.score),
-                )
-                structure_payload = dict(structure)
-                structure_payload["reason"] = structure_reason
-                prealigned.append(
-                    (
-                        rank,
-                        candidate,
-                        aligned_plain,
-                        dict(alass_result),
-                        activity,
-                        structure_payload,
-                    )
-                )
-                if memo_slot is not None and cue_set is not None:
-                    aligned_cue_sets[memo_slot] = (
-                        cue_set,
-                        candidate.name,
-                        {
-                            "rank": rank,
-                            "aligned": aligned_plain,
-                            "alass_result": dict(alass_result),
-                            "activity": dict(activity),
-                            "structure": dict(structure_payload),
-                        },
-                    )
-                if verbose:
-                    offset = alass_result.get("offset_seconds")
-                    constant_shift = alass_result.get("alass_constant_shift")
-                    if isinstance(offset, (int, float)) and constant_shift is not False:
-                        offset_text = f"{float(offset):+.2f}s"
-                    elif isinstance(offset, (int, float)):
-                        offset_text = f"non-linear (median={float(offset):+.2f}s)"
-                    else:
-                        offset_text = "non-linear"
-                    print(
-                        f"  Subtitle candidate {index}/{len(candidate_list)}: "
-                        f"offset={offset_text}, structure={structure_reason}, "
-                        f"activity={activity.get('weighted', '-')}"
-                    )
-
-            sorted_prealigned, embedded_rank_meta = _rank_embedded_reference_candidates(
-                prealigned,
-                prefer_srt=prefer_srt,
+            prealigned = _time_candidates_to_reference(run, candidate_list, reference, reference_info)
+            by_reference = _ReferenceChoice(
+                run, len(candidate_list), prealigned, reference, reference_info, edit_points
             )
-            if embedded_rank_meta.get("format_preference_applied"):
-                configure_logging().info(
-                    "SELECT step=subtitle.embedded_reference_format_preference "
-                    "video=%s raw_best=%r selected=%r best_activity=%s selected_activity=%s "
-                    "activity_gap=%s max_gap=%s language=%s",
-                    video.name,
-                    embedded_rank_meta.get("raw_best"),
-                    embedded_rank_meta.get("selected"),
-                    embedded_rank_meta.get("best_activity"),
-                    embedded_rank_meta.get("selected_activity"),
-                    embedded_rank_meta.get("selected_activity_gap"),
-                    embedded_rank_meta.get("srt_max_activity_gap"),
-                    embedded_rank_meta.get("selected_language_purity"),
-                )
-                if verbose:
-                    print(
-                        "  Selected a clean SRT with acceptable timing quality: "
-                        f"{embedded_rank_meta.get('selected')}"
-                    )
-            risky_timeline_item = next(
-                (
-                    item
-                    for item in sorted_prealigned
-                    if bool(item[3].get("timeline_alignment_reliable"))
-                    and _timeline_needs_audio_verification(item[3])
-                    and isinstance(item[5], dict)
-                    and item[5].get("reason") == "ok"
-                    and (
-                        (
-                            item[1].source == "jimaku"
-                            and item[1].details.get("episode_match") == "exact"
-                            and _candidate_has_exact_anilist_identity(item[1])
-                        )
-                        or (
-                            isinstance(item[3].get("timeline_validation"), dict)
-                            and (
-                                float(item[3]["timeline_validation"].get("after", {}).get("f1", 0.0) or 0.0)
-                                >= 0.72
-                                or bool(item[3]["timeline_validation"].get("layered_reference_acceptance"))
-                            )
-                            and float(item[3]["timeline_validation"].get("activity_f1", 0.0) or 0.0) >= 0.72
-                        )
-                    )
-                ),
-                None,
-            )
-            risky_timeline_salvaged = False
-            if risky_timeline_item is None:
-                for item in sorted_prealigned:
-                    attempt = item[3].get("timeline_alignment_attempt")
-                    if not isinstance(attempt, dict):
-                        continue
-                    if not (
-                        isinstance(item[5], dict)
-                        and item[5].get("reason") == "ok"
-                        and item[1].source == "jimaku"
-                        and item[1].details.get("episode_match") == "exact"
-                        and _candidate_has_exact_anilist_identity(item[1])
-                    ):
-                        continue
-                    salvaged = _salvage_sparse_preopening_timeline_attempt(attempt)
-                    if salvaged is None:
-                        continue
-                    risky_timeline_item = (
-                        item[0],
-                        item[1],
-                        item[2],
-                        salvaged,
-                        item[4],
-                        item[5],
-                    )
-                    risky_timeline_salvaged = True
-                    configure_logging().info(
-                        "VERIFY step=subtitle.unstable_sparse_preop video=%s candidate=%r salvage=%s",
-                        video.name,
-                        item[1].name,
-                        salvaged.get("timeline_unstable_sparse_preopening_salvage"),
-                    )
-                    break
-            deterministic_timeline_item = next(
-                (
-                    item
-                    for item in sorted_prealigned
-                    if bool(item[3].get("timeline_alignment_reliable"))
-                    and not _timeline_needs_audio_verification(item[3])
-                    and isinstance(item[5], dict)
-                    and item[5].get("reason") == "ok"
-                    and (
-                        (
-                            item[1].source == "jimaku"
-                            and item[1].details.get("episode_match") == "exact"
-                            and _candidate_has_exact_anilist_identity(item[1])
-                        )
-                        or (
-                            isinstance(item[3].get("timeline_validation"), dict)
-                            and (
-                                float(item[3]["timeline_validation"].get("after", {}).get("f1", 0.0) or 0.0)
-                                >= 0.72
-                                or bool(item[3]["timeline_validation"].get("layered_reference_acceptance"))
-                            )
-                            and float(item[3]["timeline_validation"].get("activity_f1", 0.0) or 0.0) >= 0.72
-                        )
-                    )
-                ),
-                None,
-            )
-            if deterministic_timeline_item is not None:
-                (
-                    _rank,
-                    candidate,
-                    aligned,
-                    timeline_result,
-                    activity,
-                    structure,
-                ) = deterministic_timeline_item
-                final_result = dict(timeline_result)
-                final_result.update(
-                    {
-                        "reason": "applied",
-                        "sync_was_successful": True,
-                        "engine": "embedded-reference+timeline",
-                        "output": str(aligned),
-                        "timing_reference": str(timing_reference),
-                        "timing_reference_language": timing_reference_result.get("language"),
-                        "timing_reference_title": timing_reference_result.get("title"),
-                        "reference_activity": activity,
-                        "reference_output_structure": structure,
-                        "reference_alignment_reliable": True,
-                        "selection_reason": "subtitle_timeline_alignment",
-                        "candidate_selection": {
-                            "mode": "subtitle_timeline_alignment",
-                            "candidate_count": len(candidate_list),
-                            "prealigned_count": len(prealigned),
-                            "prefer_srt": prefer_srt,
-                            "embedded_reference_ranking": embedded_rank_meta,
-                        },
-                    }
-                )
-                if verbose:
-                    print(
-                        "  Selected deterministic subtitle timeline: "
-                        f"{candidate.name}; "
-                        f"segments={timeline_result.get('timeline_segments', [])}"
-                    )
-                return candidate, aligned, final_result
+            choice = by_reference.choose(ask_llm=ask_llm)
+            if choice is not None:
+                return choice
+            speech_attempts = by_reference.speech_attempts
 
-            if risky_timeline_item is not None:
-                (
-                    _risk_rank,
-                    risky_candidate,
-                    _embedded_aligned,
-                    risky_timeline_result,
-                    _risk_activity,
-                    _risk_structure,
-                ) = risky_timeline_item
-                risk_payload = risky_timeline_result.get("timeline_early_edit_audio_verification")
-                configure_logging().info(
-                    "VERIFY step=subtitle.early_edit_speech video=%s candidate=%r risk=%s",
-                    video.name,
-                    risky_candidate.name,
-                    risk_payload,
-                )
-                speech_aligned, speech_result = _try_japanese_stt_fallback(
-                    video,
-                    risky_candidate.path,
-                    cache_dir,
-                    config,
-                    ffmpeg_path=ffmpeg_path,
-                    ffprobe_path=ffprobe_path,
-                    alass_path=alass_path,
-                    verbose=verbose,
-                )
-                if (
-                    speech_aligned is not None
-                    and bool(speech_result.get("sync_was_successful"))
-                    and bool(speech_result.get("reference_alignment_reliable"))
-                ):
-                    salvaged_repair: dict[str, object] | None = None
-                    if risky_timeline_salvaged:
-                        repaired_baseline, salvaged_repair = _repair_salvaged_sparse_preop_after_bad_stt_map(
-                            _embedded_aligned,
-                            risky_timeline_result,
-                            speech_result,
-                            timing_reference,
-                            cache_dir,
-                        )
-                        if bool(salvaged_repair.get("applied")):
-                            final_result = dict(risky_timeline_result)
-                            final_result.update(
-                                {
-                                    "reason": "applied",
-                                    "sync_was_successful": True,
-                                    "engine": "embedded-reference+alass+salvaged-sparse-preop",
-                                    "output": str(repaired_baseline),
-                                    "timing_reference": str(timing_reference),
-                                    "timing_reference_language": timing_reference_result.get("language"),
-                                    "timing_reference_title": timing_reference_result.get("title"),
-                                    "reference_alignment_reliable": True,
-                                    "selection_reason": "salvaged_sparse_preop_dual_reference",
-                                    "salvaged_sparse_preop_repair": salvaged_repair,
-                                    "speech_verification": {
-                                        "engine": speech_result.get("engine"),
-                                        "offset_seconds": speech_result.get("offset_seconds"),
-                                        "stt_alass_transition_safety": speech_result.get(
-                                            "stt_alass_transition_safety"
-                                        ),
-                                    },
-                                    "candidate_selection": {
-                                        "mode": "salvaged_sparse_preop_dual_reference",
-                                        "candidate_count": len(candidate_list),
-                                        "prealigned_count": len(prealigned),
-                                        "prefer_srt": prefer_srt,
-                                        "embedded_reference_ranking": embedded_rank_meta,
-                                    },
-                                }
-                            )
-                            configure_logging().warning(
-                                "OVERRIDE step=subtitle.salvaged_sparse_preop video=%s candidate=%r "
-                                "stt_jump=%s expected_delta=%s refinement=%s",
-                                video.name,
-                                risky_candidate.name,
-                                salvaged_repair.get("largest_stt_jump_seconds"),
-                                salvaged_repair.get("expected_clock_delta_seconds"),
-                                (
-                                    salvaged_repair.get("refinement", {}).get("reason")
-                                    if isinstance(salvaged_repair.get("refinement"), dict)
-                                    else None
-                                ),
-                            )
-                            return risky_candidate, repaired_baseline, final_result
-                        if bool(salvaged_repair.get("conflict_detected")):
-                            configure_logging().warning(
-                                "REJECT step=subtitle.salvaged_sparse_preop_bad_stt_map "
-                                "video=%s candidate=%r reason=%s stt_jump=%s expected_delta=%s",
-                                video.name,
-                                risky_candidate.name,
-                                salvaged_repair.get("reason"),
-                                salvaged_repair.get("largest_stt_jump_seconds"),
-                                salvaged_repair.get("expected_clock_delta_seconds"),
-                            )
-                            speech_aligned = None
-                            speech_result = dict(speech_result)
-                            speech_result.update(
-                                {
-                                    "sync_was_successful": False,
-                                    "reference_alignment_reliable": False,
-                                    "reason": "salvaged_sparse_preop_bad_stt_map",
-                                    "salvaged_sparse_preop_repair": salvaged_repair,
-                                }
-                            )
-
-                    if speech_aligned is None:
-                        pass
-                    else:
-                        speech_aligned, opening_scaffold = _restore_embedded_opening_clock_scaffold(
-                            speech_aligned,
-                            risky_timeline_result,
-                            speech_result,
-                            cache_dir,
-                            embedded_reference=timing_reference,
-                        )
-                        prefer_embedded, conflict_meta = _prefer_embedded_timeline_over_conflicting_speech(
-                            risky_timeline_result,
-                            speech_result,
-                            opening_scaffold,
-                        )
-                        if not prefer_embedded:
-                            cold_open_moved, cold_open_meta = _speech_moves_cold_open_off_a_stable_timeline(
-                                risky_timeline_result,
-                                _embedded_aligned,
-                                speech_aligned,
-                                timing_reference,
-                            )
-                            if cold_open_moved:
-                                prefer_embedded, conflict_meta = True, cold_open_meta
-                        if prefer_embedded and not risky_timeline_salvaged:
-                            final_result = dict(risky_timeline_result)
-                            final_result.update(
-                                {
-                                    "reason": "applied",
-                                    "sync_was_successful": True,
-                                    "engine": "embedded-reference+timeline",
-                                    "output": str(_embedded_aligned),
-                                    "timing_reference": str(timing_reference),
-                                    "timing_reference_language": timing_reference_result.get("language"),
-                                    "timing_reference_title": timing_reference_result.get("title"),
-                                    "reference_activity": _risk_activity,
-                                    "reference_output_structure": _risk_structure,
-                                    "reference_alignment_reliable": True,
-                                    "selection_reason": str(
-                                        conflict_meta.get("selection_reason")
-                                        or "embedded_timeline_over_conflicting_stt"
-                                    ),
-                                    "speech_clock_conflict": conflict_meta,
-                                    "speech_verification": {
-                                        "engine": speech_result.get("engine"),
-                                        "offset_seconds": speech_result.get("offset_seconds"),
-                                        "opening_scaffold": opening_scaffold,
-                                    },
-                                    "candidate_selection": {
-                                        "mode": "embedded_timeline_over_conflicting_stt",
-                                        "candidate_count": len(candidate_list),
-                                        "prealigned_count": len(prealigned),
-                                        "prefer_srt": prefer_srt,
-                                        "embedded_reference_ranking": embedded_rank_meta,
-                                    },
-                                },
-                            )
-                            configure_logging().warning(
-                                "OVERRIDE step=subtitle.stt_clock_conflict video=%s candidate=%r speech_offset=%s timeline_post_offset=%s conflict=%s holdout_p90=%s",
-                                video.name,
-                                risky_candidate.name,
-                                conflict_meta.get("speech_offset_seconds"),
-                                conflict_meta.get("post_offset_seconds"),
-                                conflict_meta.get("clock_conflict_seconds"),
-                                conflict_meta.get("holdout_p90_seconds"),
-                            )
-                            return risky_candidate, _embedded_aligned, final_result
-
-                        late_cut: dict[str, object] = {"applied": False, "reason": "salvaged_timeline"}
-                        if not risky_timeline_salvaged:
-                            speech_aligned, late_cut = _keep_late_timeline_cut_after_speech(
-                                speech_aligned,
-                                _embedded_aligned,
-                                risky_timeline_result,
-                                timing_reference,
-                                cache_dir,
-                            )
-                        if late_cut.get("applied"):
-                            configure_logging().warning(
-                                "REPAIR step=subtitle.early_edit_speech_late_cut video=%s candidate=%r "
-                                "boundary=%s jump=%s activity=%s->%s",
-                                video.name,
-                                risky_candidate.name,
-                                late_cut.get("boundary_source_time"),
-                                late_cut.get("jump_seconds"),
-                                late_cut.get("speech_activity_weighted"),
-                                late_cut.get("spliced_activity_weighted"),
-                            )
-                        speech_activity = compare_timing_activity(
-                            speech_aligned,
-                            timing_reference,
-                        )
-                        protected_item, regression_guard = _embedded_rank_regression_guard(
-                            sorted_prealigned,
-                            risky_candidate,
-                            speech_activity,
-                        )
-                        if protected_item is not None:
-                            (
-                                _protected_rank,
-                                protected_candidate,
-                                protected_aligned,
-                                protected_result,
-                                protected_activity,
-                                protected_structure,
-                            ) = protected_item
-                            final_result = dict(protected_result)
-                            final_result.update(
-                                {
-                                    "reason": "applied",
-                                    "sync_was_successful": True,
-                                    "engine": "embedded-reference+alass+activity-regression-guard",
-                                    "output": str(protected_aligned),
-                                    "timing_reference": str(timing_reference),
-                                    "timing_reference_language": timing_reference_result.get("language"),
-                                    "timing_reference_title": timing_reference_result.get("title"),
-                                    "reference_activity": protected_activity,
-                                    "reference_output_structure": protected_structure,
-                                    "reference_alignment_reliable": True,
-                                    "selection_reason": "embedded_rank_over_weaker_speech",
-                                    "speech_regression_guard": regression_guard,
-                                    "speech_verification": {
-                                        "candidate": risky_candidate.name,
-                                        "engine": speech_result.get("engine"),
-                                        "offset_seconds": speech_result.get("offset_seconds"),
-                                        "reference_activity": speech_activity,
-                                        "opening_scaffold": opening_scaffold,
-                                    },
-                                    "candidate_selection": {
-                                        "mode": "embedded_rank_over_weaker_speech",
-                                        "candidate_count": len(candidate_list),
-                                        "prealigned_count": len(prealigned),
-                                        "prefer_srt": prefer_srt,
-                                        "embedded_reference_ranking": embedded_rank_meta,
-                                    },
-                                }
-                            )
-                            configure_logging().warning(
-                                "REJECT step=subtitle.early_edit_speech_regression "
-                                "video=%s speech_candidate=%r protected_candidate=%r "
-                                "speech_activity=%s embedded_activity=%s regression=%s",
-                                video.name,
-                                risky_candidate.name,
-                                protected_candidate.name,
-                                regression_guard.get("speech_activity"),
-                                regression_guard.get("embedded_activity"),
-                                regression_guard.get("activity_regression"),
-                            )
-                            return protected_candidate, protected_aligned, final_result
-
-                        final_result = dict(speech_result)
-                        final_result["reference_activity"] = speech_activity
-                        if opening_scaffold.get("applied"):
-                            final_result["engine"] = (
-                                f"{final_result.get('engine') or 'japanese-stt+alass'}"
-                                "+embedded-opening-scaffold"
-                            )
-                        if late_cut.get("applied"):
-                            final_result["engine"] = (
-                                # Not "timeline": an engine with it counts as an unverified timeline edit.
-                                f"{final_result.get('engine') or 'japanese-stt+alass'}+late-cut"
-                            )
-                        final_result.update(
-                            {
-                                "reason": "applied",
-                                "sync_was_successful": True,
-                                "output": str(speech_aligned),
-                                "selection_reason": "early_edit_japanese_speech_verification",
-                                "embedded_timeline_attempt": dict(risky_timeline_result),
-                                "timeline_early_edit_audio_verification": risk_payload,
-                                "embedded_opening_clock_scaffold": opening_scaffold,
-                                "timeline_late_cut": late_cut,
-                                "candidate_selection": {
-                                    "mode": "early_edit_japanese_speech_verification",
-                                    "candidate_count": len(candidate_list),
-                                    "prealigned_count": len(prealigned),
-                                    "prefer_srt": prefer_srt,
-                                    "embedded_reference_ranking": embedded_rank_meta,
-                                },
-                            },
-                        )
-                        configure_logging().info(
-                            "ACCEPT step=subtitle.early_edit_speech video=%s candidate=%r engine=%s activity=%s",
-                            video.name,
-                            risky_candidate.name,
-                            final_result.get("engine"),
-                            (final_result.get("reference_activity") or {}).get("weighted")
-                            if isinstance(final_result.get("reference_activity"), dict)
-                            else None,
-                        )
-                        return risky_candidate, speech_aligned, final_result
-                verification_attempts.append(dict(speech_result))
-                configure_logging().warning(
-                    "FALLBACK step=subtitle.early_edit_speech video=%s candidate=%r reason=%s",
-                    video.name,
-                    risky_candidate.name,
-                    speech_result.get("reason"),
-                )
-                use_embedded, unsafe_stt_meta = (
-                    (False, {"reason": "salvaged_timeline_is_trigger_only"})
-                    if risky_timeline_salvaged
-                    else _strong_embedded_timeline_after_unsafe_stt(
-                        risky_timeline_result,
-                        speech_result,
-                    )
-                )
-                if use_embedded:
-                    final_result = dict(risky_timeline_result)
-                    final_result.update(
-                        {
-                            "reason": "applied",
-                            "sync_was_successful": True,
-                            "engine": "embedded-reference+timeline",
-                            "output": str(_embedded_aligned),
-                            "timing_reference": str(timing_reference),
-                            "timing_reference_language": timing_reference_result.get("language"),
-                            "timing_reference_title": timing_reference_result.get("title"),
-                            "reference_activity": _risk_activity,
-                            "reference_output_structure": _risk_structure,
-                            "reference_alignment_reliable": True,
-                            "selection_reason": "embedded_timeline_after_unsafe_stt_map",
-                            "unsafe_stt_map": unsafe_stt_meta,
-                            "speech_verification": {
-                                "reason": speech_result.get("reason"),
-                                "attempts": speech_result.get("stt_alass_attempts"),
-                            },
-                            "candidate_selection": {
-                                "mode": "embedded_timeline_after_unsafe_stt_map",
-                                "candidate_count": len(candidate_list),
-                                "prealigned_count": len(prealigned),
-                                "prefer_srt": prefer_srt,
-                                "embedded_reference_ranking": embedded_rank_meta,
-                            },
-                        }
-                    )
-                    configure_logging().warning(
-                        "OVERRIDE step=subtitle.unsafe_stt_map video=%s candidate=%r "
-                        "largest_jump=%s transient_excursions=%s holdout_p90=%s",
-                        video.name,
-                        risky_candidate.name,
-                        unsafe_stt_meta.get("largest_unsupported_jump_seconds"),
-                        unsafe_stt_meta.get("transient_excursions"),
-                        unsafe_stt_meta.get("timeline_holdout_p90_seconds"),
-                    )
-                    return risky_candidate, _embedded_aligned, final_result
-
-            embedded_consensus_pool = [
-                item for item in sorted_prealigned if not _timeline_needs_audio_verification(item[3])
-            ]
-            consensus_item, consensus = _exact_jimaku_timing_consensus(
-                embedded_consensus_pool, cache_dir=cache_dir
-            )
-            if consensus_item is not None:
-                _rank, candidate, aligned, alass_result, activity, structure = consensus_item
-
-                # A strong mutual subtitle consensus can still share the same wrong
-                # pre-opening clock (for example, different releases cut the cold
-                # open identically).  If the rejected timeline attempt carries a
-                # sparse-preopening signal, require Japanese speech to arbitrate the
-                # first dialogue cues before trusting the global subtitle clock.
-                consensus_attempt = alass_result.get("timeline_alignment_attempt")
-                if isinstance(consensus_attempt, dict):
-                    salvaged_consensus = _salvage_sparse_preopening_timeline_attempt(consensus_attempt)
-                    if salvaged_consensus is not None:
-                        speech_aligned, speech_result = _try_japanese_stt_fallback(
-                            video,
-                            candidate.path,
-                            cache_dir,
-                            config,
-                            ffmpeg_path=ffmpeg_path,
-                            ffprobe_path=ffprobe_path,
-                            alass_path=alass_path,
-                            verbose=verbose,
-                        )
-                        if (
-                            speech_aligned is not None
-                            and bool(speech_result.get("sync_was_successful"))
-                            and bool(speech_result.get("reference_alignment_reliable"))
-                        ):
-                            repaired_consensus, consensus_repair = (
-                                _repair_salvaged_sparse_preop_after_bad_stt_map(
-                                    aligned,
-                                    salvaged_consensus,
-                                    speech_result,
-                                    timing_reference,
-                                    cache_dir,
-                                )
-                            )
-                            if bool(consensus_repair.get("applied")):
-                                repaired_activity = compare_timing_activity(
-                                    repaired_consensus, timing_reference
-                                )
-                                final_result = dict(alass_result)
-                                final_result.update(
-                                    {
-                                        "reason": "applied",
-                                        "sync_was_successful": True,
-                                        "engine": "embedded-reference+alass+trusted-clock+salvaged-sparse-preop",
-                                        "output": str(repaired_consensus),
-                                        "timing_reference": str(timing_reference),
-                                        "timing_reference_language": timing_reference_result.get("language"),
-                                        "timing_reference_title": timing_reference_result.get("title"),
-                                        "reference_activity": repaired_activity,
-                                        "reference_output_structure": structure,
-                                        "reference_alignment_reliable": True,
-                                        "selection_reason": "trusted_clock_with_salvaged_sparse_preop",
-                                        "salvaged_sparse_preop_repair": consensus_repair,
-                                        "speech_verification": {
-                                            "engine": speech_result.get("engine"),
-                                            "offset_seconds": speech_result.get("offset_seconds"),
-                                            "stt_alass_transition_safety": speech_result.get(
-                                                "stt_alass_transition_safety"
-                                            ),
-                                        },
-                                    }
-                                )
-                                configure_logging().warning(
-                                    "OVERRIDE step=subtitle.trusted_clock_sparse_preop "
-                                    "video=%s candidate=%r refinement=%s",
-                                    video.name,
-                                    candidate.name,
-                                    (
-                                        consensus_repair.get("refinement", {}).get("reason")
-                                        if isinstance(consensus_repair.get("refinement"), dict)
-                                        else None
-                                    ),
-                                )
-                                return candidate, repaired_consensus, final_result
-
-                consensus_reason = str(consensus.get("reason") or "exact_jimaku_timing_consensus")
-                group_matching_basis = aligned
-                repaired_aligned, repair_result = repair_with_embedded_reference_piecewise(
-                    aligned,
-                    timing_reference,
-                    cache_dir,
-                    config,
-                    llm=llm,
-                    edit_points=container_edit_points,
-                    force=force,
-                    verbose=verbose,
-                )
-                if repair_result.get("applied"):
-                    aligned = repaired_aligned
-                    activity = compare_timing_activity(aligned, timing_reference)
-                grouped_aligned, group_result = refine_with_embedded_reference_groups(
-                    aligned,
-                    timing_reference,
-                    cache_dir,
-                    matching_basis=group_matching_basis,
-                    force=force,
-                    verbose=verbose,
-                )
-                if group_result.get("applied"):
-                    aligned = grouped_aligned
-                    activity = compare_timing_activity(aligned, timing_reference)
-                validation = {
-                    "accepted": True,
-                    "reason": consensus_reason,
-                    "same_episode": True,
-                    "usable_for_timing": True,
-                    "similarity": None,
-                    "matched_samples": 0,
-                    "total_samples": 0,
-                    "semantic_check_skipped": True,
-                    "reference_activity": activity,
-                    "consensus": consensus,
-                }
-                final_result = dict(alass_result)
-                final_result.update(
-                    {
-                        "reason": "applied",
-                        "sync_was_successful": True,
-                        "engine": (
-                            "embedded-reference+alass"
-                            + (
-                                _reference_repair_engine_suffix(repair_result)
-                                if repair_result.get("applied")
-                                else ""
-                            )
-                            + "+trusted-clock"
-                        ),
-                        "output": str(aligned),
-                        "timing_reference": str(timing_reference),
-                        "timing_reference_language": timing_reference_result.get("language"),
-                        "timing_reference_title": timing_reference_result.get("title"),
-                        "timing_reference_validation": validation,
-                        "reference_activity": activity,
-                        "reference_output_structure": structure,
-                        "reference_alignment_reliable": True,
-                        "selection_reason": consensus_reason,
-                        "candidate_selection": {
-                            "mode": consensus_reason,
-                            "candidate_count": len(candidate_list),
-                            "prealigned_count": len(prealigned),
-                            "prefer_srt": prefer_srt,
-                            "consensus": consensus,
-                            "embedded_reference_ranking": embedded_rank_meta,
-                        },
-                    }
-                )
-                if repair_result.get("applied"):
-                    final_result["reference_piecewise_repair"] = repair_result
-                if group_result.get("applied"):
-                    final_result["reference_group_refinement"] = group_result
-                    final_result["engine"] += "+reference-groups"
-                configure_logging().info(
-                    "ACCEPT step=subtitle.timing_consensus video=%s candidate=%r qualified=%s median_activity=%s best_activity=%s",
-                    video.name,
-                    candidate.name,
-                    consensus.get("qualified_candidates"),
-                    consensus.get("median_activity"),
-                    consensus.get("best_activity"),
-                )
-                if verbose:
-                    print(
-                        "  Exact episode confirmed by a strict AniList/Jimaku "
-                        f"and timing match: {candidate.name}"
-                    )
-                return candidate, aligned, final_result
-
-            semantic_candidates = (
-                [item for item in sorted_prealigned if not _timeline_needs_audio_verification(item[3])][:5]
-                if validate_embedded_reference_with_llm and llm is not None
-                else []
-            )
-            for semantic_index, item in enumerate(
-                semantic_candidates,
-                start=1,
-            ):
-                _rank, candidate, aligned, alass_result, activity, structure = item
-                if structure.get("reason") != "ok":
-                    continue
-                validation = llm.compare_subtitle_semantics(
-                    aligned,
-                    timing_reference,
-                    alignment_mode="timestamp",
-                    force=force,
-                )
-                validation["alignment_mode"] = "alass-timestamp"
-                validation["estimated_offset_seconds"] = alass_result.get("offset_seconds")
-                validation["alass_constant_shift"] = alass_result.get("alass_constant_shift")
-                validation["alass_shift_spread_seconds"] = alass_result.get("alass_shift_spread_seconds")
-                validation["reference_activity"] = activity
-                validation["reference_output_structure"] = structure
-                validation = _apply_robust_semantic_activity_gate(validation, activity)
-                if verbose:
-                    state = "accepted" if validation.get("accepted") else "rejected"
-                    print(
-                        f"  LLM check of subtitle candidate {semantic_index}/"
-                        f"{min(5, len(prealigned))}: {state}, "
-                        f"similarity={validation.get('similarity', '-')}, "
-                        f"phrases={validation.get('matched_samples', '-')}/"
-                        f"{validation.get('total_samples', '-')}, "
-                        f"reason={validation.get('reason', '-')}"
-                    )
-                if not bool(validation.get("accepted")):
-                    continue
-
-                final_result = dict(alass_result)
-                group_matching_basis = aligned
-                repaired_aligned, repair_result = repair_with_embedded_reference_piecewise(
-                    aligned,
-                    timing_reference,
-                    cache_dir,
-                    config,
-                    llm=llm,
-                    edit_points=container_edit_points,
-                    force=force,
-                    verbose=verbose,
-                )
-                if repair_result.get("applied"):
-                    aligned = repaired_aligned
-                    activity = compare_timing_activity(aligned, timing_reference)
-                    validation["reference_activity"] = activity
-                grouped_aligned, group_result = refine_with_embedded_reference_groups(
-                    aligned,
-                    timing_reference,
-                    cache_dir,
-                    matching_basis=group_matching_basis,
-                    force=force,
-                    verbose=verbose,
-                )
-                if group_result.get("applied"):
-                    aligned = grouped_aligned
-                    activity = compare_timing_activity(aligned, timing_reference)
-                    validation["reference_activity"] = activity
-                final_result.update(
-                    {
-                        "reason": "applied",
-                        "sync_was_successful": True,
-                        "engine": (
-                            "embedded-reference+alass"
-                            + (
-                                _reference_repair_engine_suffix(repair_result)
-                                if repair_result.get("applied")
-                                else ""
-                            )
-                        ),
-                        "output": str(aligned),
-                        "timing_reference": str(timing_reference),
-                        "timing_reference_language": timing_reference_result.get("language"),
-                        "timing_reference_title": timing_reference_result.get("title"),
-                        "timing_reference_validation": validation,
-                        "reference_activity": activity,
-                        "reference_output_structure": structure,
-                        "reference_alignment_reliable": True,
-                        "selection_reason": "subtitle_reference_before_audio",
-                        "candidate_selection": {
-                            "mode": "subtitle_reference_before_audio",
-                            "candidate_count": len(candidate_list),
-                            "prealigned_count": len(prealigned),
-                            "semantic_rank": semantic_index,
-                            "prefer_srt": prefer_srt,
-                            "embedded_reference_ranking": embedded_rank_meta,
-                        },
-                    }
-                )
-                if repair_result.get("applied"):
-                    final_result["reference_piecewise_repair"] = repair_result
-                if group_result.get("applied"):
-                    final_result["reference_group_refinement"] = group_result
-                    final_result["engine"] += "+reference-groups"
-                return candidate, aligned, final_result
-
-    reference, reference_result = prepare_speech_reference(
-        video,
-        cache_dir,
-        config,
-        ffmpeg_path=ffmpeg_path,
-        force=force,
-        verbose=verbose,
+    speech_reference: Path | None = None
+    if len(candidate_list) > 1:
+        speech_reference, evaluated = _check_candidates_by_audio(run, candidate_list)
+        choice = _audio_clock_choice(run, evaluated)
+        if choice is not None:
+            return choice
+        ordered, selection = _order_by_audio(
+            run,
+            evaluated,
+            srt_tolerance_ratio=srt_tolerance_ratio,
+            srt_tolerance_absolute=srt_tolerance_absolute,
+        )
+    else:
+        evaluated = []
+        ordered = [(candidate_list[0], candidate_list[0].path, {})]
+        selection = {"mode": "only_candidate", "prefer_srt": prefer_srt}
+    chosen, path, result = _align_in_order(
+        run,
+        ordered,
+        selection=selection,
+        evaluated=evaluated,
+        speech_reference=speech_reference,
+        validate_embedded_reference_with_llm=validate_embedded_reference_with_llm,
+        attempt_limit=quality_attempt_limit,
     )
-    if verbose and reference is not None:
-        state = "cached" if reference_result.get("reason") == "cached" else "ready"
-        print(f"  Shared audio analysis: {state}")
+    if chosen is None:
+        result["speech_verification_attempts"] = speech_attempts
+    return chosen, path, result
 
-    evaluation_config = replace(config, engine="ffsubsync", compare_engines=False)
-    # Identical files in the same format (re-uploads) are evaluated once; the
-    # output keeps the input format, so an SRT never reuses an ASS result.
-    plan: list[tuple[SubtitleCandidate, int | None]] = []
-    seen_cue_sets: list[tuple[str, tuple[str, list[tuple[float, float]]], int]] = []
-    for position, candidate in enumerate(candidate_list):
-        suffix = candidate.path.suffix.casefold()
-        cue_set = _candidate_cue_set(candidate.path) if suffix == ".srt" else None
-        earlier = next(
-            (entry[2] for entry in seen_cue_sets if entry[0] == suffix and _same_cue_set(entry[1], cue_set)),
-            None,
-        )
-        plan.append((candidate, earlier))
-        if earlier is None and cue_set is not None:
-            seen_cue_sets.append((suffix, cue_set, position))
-    unique = [position for position, (_candidate, earlier) in enumerate(plan) if earlier is None]
-    outcomes: dict[int, tuple[Path, dict[str, object]]] = {}
-    workers = _candidate_evaluation_workers(len(unique)) if reference is not None else 1
-    if workers > 1:
-        outcomes = _evaluate_candidates_in_processes(
-            video,
-            [(position, plan[position][0]) for position in unique],
-            cache_dir,
-            evaluation_config,
-            ffmpeg_path=ffmpeg_path,
-            force=force,
-            reference=reference,
-            workers=workers,
-        )
-    for position in unique:
-        if position in outcomes:
-            continue
-        candidate = plan[position][0]
-        if verbose:
-            print(f"  Checking {position + 1}/{len(candidate_list)}: {candidate.name}")
-        outcomes[position] = synchronize_subtitle(
-            video,
-            candidate.path,
-            cache_dir,
-            evaluation_config,
-            ffmpeg_path=ffmpeg_path,
-            force=force,
-            verbose=verbose,
-            quiet=True,
-            tag="candidate-eval",
-            reference=reference,
-        )
-    evaluated: list[tuple[SubtitleCandidate, Path, dict[str, object]]] = []
-    for position, (candidate, earlier) in enumerate(plan):
-        if earlier is not None:
-            path, result = outcomes[earlier]
-            reused = dict(result)
-            reused["engine"] = "ffsubsync-evaluation"
-            reused["alignment_reused_from"] = plan[earlier][0].name
-            evaluated.append((candidate, path, reused))
-            configure_logging().info(
-                "CACHE step=subtitle.candidate_same_cues video=%s candidate=%r same_as=%r",
-                video.name,
-                candidate.name,
-                plan[earlier][0].name,
-            )
-            continue
-        path, result = outcomes[position]
-        result["engine"] = "ffsubsync-evaluation"
-        evaluated.append((candidate, path, result))
-        if verbose:
-            print(
-                f"    score={result.get('alignment_score', '-')}, "
-                f"offset={result.get('offset_seconds', '-')}, reason={result.get('reason')}"
-            )
 
-    successful_evaluated = [item for item in evaluated if bool(item[2].get("sync_was_successful"))]
-    weak_mixed_paths = _weak_mixed_language_successes(evaluated)
-    if weak_mixed_paths:
-        configure_logging().info(
-            "REJECT step=subtitle.weak_mixed_language_success video=%s candidates=%s",
-            video.name,
-            [item[0].name for item in evaluated if item[0].path in weak_mixed_paths],
-        )
-        successful_evaluated = [item for item in successful_evaluated if item[0].path not in weak_mixed_paths]
-    audio_consensus_item, audio_consensus = _exact_jimaku_audio_clock_consensus(
-        evaluated, prefer_srt=prefer_srt, cache_dir=cache_dir
-    )
-    if audio_consensus_item is not None:
-        candidate, output, evaluation_result = audio_consensus_item
-        final_result = dict(evaluation_result)
-        final_result.update(
-            {
-                "reason": "applied",
-                "sync_was_successful": True,
-                "engine": "ffsubsync+trusted-exact-jimaku-clock",
-                "output": str(output),
-                "selection_reason": "exact_jimaku_audio_clock_consensus",
-                "candidate_selection": {
-                    "mode": "exact_jimaku_audio_clock_consensus",
-                    "candidate_count": len(candidate_list),
-                    "consensus": audio_consensus,
-                },
-                "reference_alignment_reliable": True,
-            }
-        )
-        configure_logging().info(
-            "ACCEPT step=subtitle.audio_clock_consensus video=%s candidate=%r offsets=%s spread=%s",
-            video.name,
-            candidate.name,
-            audio_consensus.get("offsets_seconds"),
-            audio_consensus.get("offset_spread_seconds"),
-        )
-        return candidate, output, final_result
-    selection_pool = successful_evaluated or evaluated
-
-    def alignment_value(item: tuple[SubtitleCandidate, Path, dict[str, object]]) -> float:
-        raw = item[2].get("alignment_score")
-        try:
-            return float(raw) if raw is not None else float("-inf")
-        except (TypeError, ValueError):
-            return float("-inf")
-
-    def candidate_language_priority(
-        item: tuple[SubtitleCandidate, Path, dict[str, object]],
-    ) -> int:
-        candidate = item[0]
-        details = candidate.details if isinstance(candidate.details, dict) else {}
-        purity = str(details.get("language_purity") or "unknown")
-        return {
-            "japanese_only": 2,
-            "unknown": 1,
-            "mixed_japanese_english": 0,
-            "mixed_japanese_chinese": 0,
-            "chinese_only": 0,
-        }.get(purity, 1)
-
-    # Language purity is a hard preference tier, not just a filename bonus.
-    # Otherwise a bilingual CHS+JPN file with lots of duplicate cues can win
-    # purely because its raw alignment score is numerically larger.
-    best_language_priority = max(
-        (candidate_language_priority(item) for item in selection_pool),
-        default=1,
-    )
-    preferred_language_pool = [
-        item for item in selection_pool if candidate_language_priority(item) == best_language_priority
-    ] or selection_pool
-
-    best_alignment = max(
-        (alignment_value(item) for item in preferred_language_pool),
-        default=float("-inf"),
-    )
-    tolerance = max(
-        max(0.0, srt_tolerance_absolute),
-        abs(best_alignment) * max(0.0, srt_tolerance_ratio) if best_alignment != float("-inf") else 0.0,
-    )
-    near_best = [
-        item for item in preferred_language_pool if alignment_value(item) >= best_alignment - tolerance
-    ] or preferred_language_pool
-
-    def candidate_score(item: tuple[SubtitleCandidate, Path, dict[str, object]]) -> tuple[int, float, float]:
-        candidate, _, _ = item
-        native_srt = int(prefer_srt and candidate.path.suffix.casefold() == ".srt")
-        return native_srt, candidate.score, alignment_value(item)
-
-    primary_item = max(near_best, key=candidate_score)
-
-    def fallback_score(
-        item: tuple[SubtitleCandidate, Path, dict[str, object]],
-    ) -> tuple[int, int, int, float, int, float]:
-        candidate, _, result = item
-        exact_identity = int(
-            candidate.source == "jimaku"
-            and candidate.details.get("episode_match") in {"exact", "range", "absolute"}
-            and _candidate_has_exact_anilist_identity(candidate)
-        )
-        successful = int(bool(result.get("sync_was_successful")) and candidate.path not in weak_mixed_paths)
-        native_srt = int(prefer_srt and candidate.path.suffix.casefold() == ".srt")
-        return (
-            exact_identity,
-            successful,
-            candidate_language_priority(item),
-            alignment_value(item),
-            native_srt,
-            candidate.score,
-        )
-
-    # The old flow optimized exactly one filename winner. If that source had a
-    # different broadcast master or a broken caption clock, all other Jimaku
-    # variants were silently discarded. Keep the normal winner first, then try
-    # source-diverse alternatives until one passes the full quality gate.
-    ordered_items = [primary_item]
-    seen_candidate_paths = {primary_item[0].path}
-    # Every evaluated candidate stays in the queue (successful ones first): a source
-    # whose audio check failed only on its offset limit (a TV capture with minutes of
-    # pre-roll) still gets the full alignment, with its speech fallbacks.
-    for item in sorted(evaluated, key=fallback_score, reverse=True):
-        if item[0].path in seen_candidate_paths:
-            continue
-        ordered_items.append(item)
-        seen_candidate_paths.add(item[0].path)
-
-    candidate_results = [
-        {
-            "name": candidate.name,
-            "source": candidate.source,
-            "filename_score": candidate.score,
-            "alignment_score": result.get("alignment_score"),
-            "offset_seconds": result.get("offset_seconds"),
-            "successful": bool(result.get("sync_was_successful")),
-            "language_purity": (
-                candidate.details.get("language_purity") if isinstance(candidate.details, dict) else None
-            ),
-            "bilingual_cjk": bool(
-                candidate.details.get("bilingual_cjk") if isinstance(candidate.details, dict) else False
-            ),
-        }
-        for candidate, _, result in evaluated
-    ]
-
-    quality_attempts: list[dict[str, object]] = []
-    quality_logger = configure_logging()
-    last_result: dict[str, object] = _result(
-        "all_candidate_quality_checks_failed",
-        sync_was_successful=False,
-    )
-    # Eight is intentionally above the usual number of per-episode Jimaku
-    # sources while still preventing pathological entries from causing an
-    # unbounded cold-start loop.
-    for attempt_index, (candidate, _, evaluation_result) in enumerate(
-        ordered_items[: max(1, quality_attempt_limit)],
-        start=1,
-    ):
-        final_path, final_result = optimize_subtitle(
-            video,
-            candidate.path,
-            cache_dir,
-            config,
-            ffmpeg_path=ffmpeg_path,
-            ffprobe_path=ffprobe_path,
-            alass_path=alass_path,
-            force=force,
-            verbose=verbose,
-            reference=reference,
-            llm=llm,
-            validate_embedded_reference_with_llm=validate_embedded_reference_with_llm,
-        )
-        if final_result.get("alignment_score") is None:
-            final_result["alignment_score"] = evaluation_result.get("alignment_score")
-        final_result["candidate_selection"] = {
-            "best_alignment": best_alignment,
-            "srt_tolerance": tolerance,
-            "near_best_count": len(near_best),
-            "best_language_priority": best_language_priority,
-            "preferred_language_count": len(preferred_language_pool),
-            "prefer_srt": prefer_srt,
-            "quality_attempt": attempt_index,
-            "quality_attempt_limit": min(max(1, quality_attempt_limit), len(ordered_items)),
-        }
-        final_result["candidate_results"] = candidate_results
-        final_result["candidate_context"] = {
-            "source": candidate.source,
-            "name": candidate.name,
-            "filename_score": candidate.score,
-            "episode_match": candidate.details.get("episode_match"),
-            "title_similarity": candidate.details.get("title_similarity"),
-            "entry_anilist_match": candidate.details.get("entry_anilist_match"),
-            "entry_exact_title_match": candidate.details.get("entry_exact_title_match"),
-            "single_special_exact_entry": candidate.details.get("single_special_exact_entry"),
-            "exact_anilist_movie_entry": candidate.details.get("exact_anilist_movie_entry"),
-            "media_format": candidate.details.get("media_format"),
-            "subtitle_suffix": candidate.path.suffix.casefold(),
-            "entry_id": candidate.details.get("entry_id"),
-            "entry_anilist_id": candidate.details.get("entry_anilist_id"),
-            "requested_anilist_id": candidate.details.get("requested_anilist_id"),
-        }
-        accepted, quality_reason = subtitle_quality_accepted(final_result)
-        final_result["candidate_quality_accepted"] = accepted
-        final_result["candidate_quality_reason"] = quality_reason
-        quality_attempts.append(
-            {
-                "attempt": attempt_index,
-                "name": candidate.name,
-                "source": candidate.source,
-                "path": str(candidate.path),
-                "accepted": accepted,
-                "reason": quality_reason,
-                "raw_fallback_disqualified": raw_fallback_disqualified(final_result),
-                "raw_fallback_needs_exact_identity": raw_fallback_needs_exact_identity(final_result),
-                "alignment_score": final_result.get("alignment_score"),
-                "engine": final_result.get("engine"),
-            }
-        )
-        quality_logger.info(
-            "RESULT step=subtitle.quality_fallback video=%s attempt=%s/%s accepted=%s reason=%r candidate=%r source=%s",
-            video.name,
-            attempt_index,
-            min(max(1, quality_attempt_limit), len(ordered_items)),
-            accepted,
-            quality_reason,
-            candidate.name,
-            candidate.source,
-        )
-        final_result["quality_fallback_attempts"] = list(quality_attempts)
-        last_result = final_result
-        if accepted and final_path is not None:
-            if attempt_index > 1:
-                final_result["selection_reason"] = "quality_fallback_candidate"
-            return candidate, final_path, final_result
-        if verbose and attempt_index < min(max(1, quality_attempt_limit), len(ordered_items)):
-            print(f"  Candidate {attempt_index} rejected ({quality_reason}); checking the next source…")
-
-    last_result["speech_verification_attempts"] = verification_attempts
-    last_result["quality_fallback_attempts"] = quality_attempts
-    last_result["candidate_quality_accepted"] = False
-    last_result["candidate_quality_reason"] = err("sync.allCheckedRejected")
-    return None, None, last_result
+def _identity_row(candidate: SubtitleCandidate) -> dict[str, object]:
+    return {
+        "name": candidate.name,
+        "source": candidate.source,
+        "entry_anilist_id": candidate.details.get("entry_anilist_id"),
+        "requested_anilist_id": candidate.details.get("requested_anilist_id"),
+    }
 
 
 _PARALLEL_CANDIDATE_CHECKS = 3
@@ -14486,6 +14388,7 @@ def _candidate_evaluation_workers(count: int) -> int:
 
         snapshot = PowerPolicy(run_command=subprocess.run).snapshot(refresh=True)
     except Exception:  # noqa: BLE001 - unknown power state: stay serial
+        log_ignored()
         return 1
     if snapshot.on_battery is not False or snapshot.thermal_limited or snapshot.mode != "normal":
         return 1
@@ -14558,6 +14461,7 @@ def _candidate_cue_set(path: Path) -> tuple[str, list[tuple[float, float]]] | No
     try:
         cues = parse_srt(Path(path))
     except Exception:  # noqa: BLE001 - unreadable means "align it normally"
+        log_ignored()
         return None
     if not cues:
         return None
@@ -14589,6 +14493,7 @@ def _subtitle_text_fingerprint(path: Path, cache_dir: Path) -> str:
             source = Path(converted)
         cues = parse_srt(source)
     except Exception:  # noqa: BLE001 - no fingerprint means "not a duplicate"
+        log_ignored()
         return ""
     text = "\n".join(re.sub(r"\s+", "", cue[2]) for cue in cues)
     return hashlib.sha256(text.encode("utf-8")).hexdigest() if text else ""
@@ -14861,13 +14766,7 @@ def _last_resort_stt_clock(
         speech_result["last_resort_stt_attempts"] = attempts
         speech_result["candidate_quality_accepted"] = True
         speech_result["candidate_quality_reason"] = reason
-        speech_result["candidate_context"] = {
-            "source": candidate.source,
-            "name": candidate.name,
-            "filename_score": candidate.score,
-            "episode_match": candidate.details.get("episode_match"),
-            "subtitle_suffix": candidate.path.suffix.casefold(),
-        }
+        speech_result["candidate_context"] = candidate_context(candidate)
         configure_logging().info(
             "ACCEPT step=subtitle.last_resort_stt video=%s candidate=%r engine=%s",
             video.name,
@@ -15048,6 +14947,7 @@ def _sync_candidate_pass(
     signal: dict[str, object] | None = None
     quality = ""
     if chosen is not None and path is not None:
+        result.setdefault("candidate_context", candidate_context(chosen))
         _guard_alignment_result(chosen.path, path, result, cache_dir)
         path, result = _recover_rejected_clock(video, chosen.path, path, result, cache_dir, config, **kwargs)
         accepted, quality = subtitle_quality_accepted(result)
@@ -15183,14 +15083,7 @@ def optimize_candidates(
     remaining = [_webvtt_candidate_as_srt(candidate, cache_dir) for candidate in candidates]
     candidates_for_rescue = list(remaining)
     initial_identity_rejected = [
-        {
-            "name": c.name,
-            "source": c.source,
-            "entry_anilist_id": c.details.get("entry_anilist_id"),
-            "requested_anilist_id": c.details.get("requested_anilist_id"),
-        }
-        for c in remaining
-        if _candidate_explicit_anilist_mismatch(c)
+        _identity_row(c) for c in remaining if _candidate_explicit_anilist_mismatch(c)
     ]
     rejected: list[dict[str, object]] = []
     last_result: dict[str, object] = {}
@@ -15205,6 +15098,7 @@ def optimize_candidates(
         last_result = result
         if selected is None or path is None:
             break
+        result.setdefault("candidate_context", candidate_context(selected))
         _guard_alignment_result(selected.path, path, result, cache_dir)
         path, result = _recover_rejected_clock(
             video, selected.path, path, result, cache_dir, config, **kwargs
@@ -15265,7 +15159,7 @@ def optimize_candidates(
                 and not _candidate_explicit_anilist_mismatch(c)
                 # Language purity is a hard tier of the choice: a mixed-language file never
                 # replaces a Japanese-only one on onsets alone.
-                and _language_purity_rank(c) >= _language_purity_rank(selected)
+                and _candidate_language_rank(c) >= _candidate_language_rank(selected)
             ],
             cache_dir,
             config,
@@ -15304,19 +15198,6 @@ def optimize_candidates(
         return None, None, last_result
     path = _apply_onset_lead(video, path, last_result, cache_dir, config, source=selected.path, **kwargs)
     return selected, path, last_result
-
-
-def _language_purity_rank(candidate: SubtitleCandidate) -> int:
-    """The language tier ``optimize_candidates`` prefers (Japanese only > unknown > mixed)."""
-    details = candidate.details if isinstance(candidate.details, dict) else {}
-    purity = str(details.get("language_purity") or "unknown")
-    return {
-        "japanese_only": 2,
-        "unknown": 1,
-        "mixed_japanese_english": 0,
-        "mixed_japanese_chinese": 0,
-        "chinese_only": 0,
-    }.get(purity, 1)
 
 
 def _transcript_text_score(
@@ -15360,22 +15241,24 @@ def _correct_clock_blocks(
     **kwargs: object,
 ) -> Path:
     """Put a block of lines on a stray clock back on its neighbours' (``clock_blocks``), by the
-    audio's own speech onsets; the decision is kept in ``result["clock_block_correction"]``."""
-    from .alignment_guard import _load, _match
-    from .subtitles import clock_blocks, cold_open, onset_lead, scale_check, small_cuts
+    audio's own speech onsets; the decision is kept in ``result["clock_block_correction"]``.
 
-    if (
-        not isinstance(config, SyncConfig)
-        or path.suffix.casefold() != ".srt"
-        or str(result.get("engine") or "") in _ONSET_LEAD_SKIP_ENGINES
-    ):
+    A file played with its own times (timed for this very release, or a map of no shift) has one
+    clock: only its cold open is looked at. A file re-timed for this release can have that one
+    left behind (Yojouhan Shinwa Taikei E6, 5.2 s early)."""
+    from .alignment_guard import _load, _match
+    from .subtitles import clock_blocks, cold_open, onset_lead, scale_check, small_cuts, track_cuts
+
+    if not isinstance(config, SyncConfig) or path.suffix.casefold() != ".srt":
         return path
     speech_source = str(result.get("speech_source") or "")
     if speech_source and Path(speech_source).is_file():
         source = Path(speech_source)
     try:
-        if path.resolve() == Path(source).resolve():
-            return path
+        own_times = (
+            str(result.get("engine") or "") in _ONSET_LEAD_SKIP_ENGINES
+            or path.resolve() == Path(source).resolve()
+        )
         raw = _load(Path(source), cache_dir)
         output = parse_srt(path)
     except (OSError, ValueError):
@@ -15389,18 +15272,46 @@ def _correct_clock_blocks(
         result["clock_block_correction"] = {"applied": False, "reason": "speech_unavailable"}
         return path
     onsets = onset_lead.speech_onsets(activity)
-    # A stretch the source never had (``scale_check``) first: the blocks are clocks of one map.
-    output, stretch = scale_check.check_stretch(
-        output, [(j, float(raw[i][0])) for i, j in _match(raw, output)], onsets
-    )
+    reference_onsets = _small_cut_reference_onsets(result)
+    track_starts = _cold_open_reference_starts(video, result, cache_dir, reference_onsets, **kwargs)
+    stretch: dict[str, object] = {"version": scale_check.VERSION, "applied": False, "reason": "own_times"}
+    diagnostics: dict[str, object] = {
+        "version": clock_blocks.VERSION,
+        "applied": False,
+        "reason": "own_times",
+    }
+    if not own_times:
+        # A stretch the source never had (``scale_check``) first: the blocks are clocks of one map.
+        output, stretch = scale_check.check_stretch(
+            output, [(j, float(raw[i][0])) for i, j in _match(raw, output)], onsets
+        )
     result["stretch_check"] = stretch
     pairs = [(i, j, float(output[j][0]) - float(raw[i][0])) for i, j in _match(raw, output)]
-    corrected, diagnostics = clock_blocks.correct_clock_blocks(output, pairs, onsets)
+    corrected = list(output)
+    if not own_times:
+        corrected, diagnostics = clock_blocks.correct_clock_blocks(output, pairs, onsets)
     result["clock_block_correction"] = diagnostics
+    # Then the changes between the clocks, by the video's own track in another language.
+    cut: dict[str, object] = {"version": track_cuts.VERSION, "applied": False, "reason": "own_times"}
+    if str(result.get("engine") or "").startswith("embedded-reference+timeline"):
+        cut["reason"] = "cut_by_the_timeline"
+    elif not own_times:
+        corrected, cut = track_cuts.correct_cuts(
+            corrected,
+            raw,
+            [(i, j, float(corrected[j][0]) - float(raw[i][0])) for i, j, _shift in pairs],
+            track_starts,
+        )
+    result["cut_correction"] = cut
     # Then the small cuts no clock of the map has, where the reference track and the speech
     # agree (``small_cuts``); the clocks are read off the lines as the blocks left them.
-    reference_onsets = _small_cut_reference_onsets(result)
-    if reference_onsets:
+    if own_times:
+        small_cut: dict[str, object] = {
+            "version": small_cuts.VERSION,
+            "applied": False,
+            "reason": "own_times",
+        }
+    elif reference_onsets:
         corrected, small_cut = small_cuts.correct_small_cuts(
             corrected,
             [(i, j, float(corrected[j][0]) - float(raw[i][0])) for i, j, _shift in pairs],
@@ -15414,20 +15325,22 @@ def _correct_clock_blocks(
         corrected,
         onsets,
         _transcript_text_score(result, cache_dir),
-        _cold_open_reference_starts(video, result, cache_dir, reference_onsets, **kwargs),
+        track_starts,
         {j: (float(raw[i][0]), float(raw[i][1])) for i, j, _shift in pairs},
     )
     result["cold_open_check"] = opening
     if (
         not diagnostics.get("applied")
         and not stretch.get("applied")
+        and not cut.get("applied")
         and not small_cut.get("applied")
         and not opening.get("applied")
     ):
         return path
     stat = path.stat()
     digest = hashlib.sha1(
-        f"{clock_blocks.VERSION}:{scale_check.VERSION}:{small_cuts.VERSION}:{cold_open.VERSION}:"
+        f"{clock_blocks.VERSION}:{scale_check.VERSION}:{track_cuts.VERSION}:{small_cuts.VERSION}:"
+        f"{cold_open.VERSION}:"
         f"{path.resolve()}:{stat.st_size}:{stat.st_mtime_ns}".encode()
     ).hexdigest()[:20]
     output_dir = cache_dir / "clock-blocks"
@@ -15436,9 +15349,10 @@ def _correct_clock_blocks(
     write_srt(corrected, corrected_path, preserve_order=True)
     result["output"] = str(corrected_path)
     configure_logging().info(
-        "APPLY step=subtitle.clock_blocks video=%s moved_cues=%s small_cut_cues=%s",
+        "APPLY step=subtitle.clock_blocks video=%s moved_cues=%s cut_cues=%s small_cut_cues=%s",
         video.name,
         diagnostics.get("moved_cues"),
+        cut.get("moved_cues"),
         small_cut.get("moved_cues"),
     )
     return corrected_path
@@ -15451,8 +15365,8 @@ def _cold_open_reference_starts(
     reference_onsets: list[float],
     **kwargs: object,
 ) -> list[float]:
-    """Line starts of the video's non-Japanese track for ``cold_open``: the track the result was
-    timed to, else (a speech-clocked result) the video's own one when it has one (extracted
+    """Line starts of the video's non-Japanese track for ``track_cuts`` and ``cold_open``: the
+    track the result was timed to, else (a speech-clocked result) the video's own one when it has one (extracted
     once and cached, as for the timing reference)."""
     if reference_onsets:
         return reference_onsets
@@ -15465,6 +15379,7 @@ def _cold_open_reference_starts(
         )
         cues = parse_srt(reference) if reference is not None else []
     except Exception:  # noqa: BLE001 - a witness only: the check runs without it
+        log_ignored()
         return []
     return sorted({round(float(start), 3) for start, end, _text in cues if float(end) > float(start)})
 
@@ -15505,81 +15420,11 @@ def _apply_onset_lead(
         try:
             path = _correct_clock_blocks(video, source, path, result, cache_dir, config, **kwargs)
         except Exception as exc:  # noqa: BLE001 - a refinement never costs the alignment itself
+            log_ignored()
             result["clock_block_correction"] = {"applied": False, "reason": f"error: {exc}"[:200]}
     try:
         return _correct_onset_lead(video, path, result, cache_dir, config, **kwargs)
     except Exception as exc:  # noqa: BLE001 - a refinement never costs the alignment itself
+        log_ignored()
         result["onset_lead_correction"] = {"applied": False, "reason": f"error: {exc}"[:200]}
         return path
-
-
-def finalize_single_subtitle(
-    video: Path,
-    subtitle: Path,
-    path: Path,
-    result: dict[str, object],
-    cache_dir: Path,
-    config: SyncConfig,
-    **kwargs: object,
-) -> Path:
-    """The onset-lead step ``optimize_candidates`` ends with, for one file aligned alone.
-
-    ``optimize_subtitle`` is also the per-candidate step inside ``optimize_candidates``,
-    so the correction lives at the outer boundary and runs once per prepared file:
-    only for an output ``optimize_candidates`` would have accepted."""
-    if "onset_lead_correction" in result:
-        return path
-    if subtitle.suffix.casefold() in TEXT_SUBTITLE_EXTENSIONS:
-        if not subtitle_quality_accepted(result)[0]:
-            return path
-    elif result.get("alignment_output_rejected") or not result.get("sync_was_successful"):
-        return path
-    return _apply_onset_lead(video, path, result, cache_dir, config, source=subtitle, **kwargs)
-
-
-def rescue_single_candidate(
-    video: Path,
-    candidate: SubtitleCandidate,
-    result: dict[str, object],
-    cache_dir: Path,
-    config: SyncConfig,
-    **kwargs: object,
-) -> tuple[Path, dict[str, object]] | None:
-    """The last-resort Japanese speech clock for one text file aligned alone.
-
-    ``optimize_candidates`` ends with ``_last_resort_stt_clock`` when every candidate
-    failed; an episode with a single Jimaku file (or a file chosen by hand) went through
-    ``optimize_subtitle`` only, so a rejected audio map (TV captures with minutes of
-    pre-roll and a kept break) ended as the raw file or no subtitles at all, while the
-    same file next to a second candidate was rescued. Same rescue, same output guard,
-    quality gate and onset-lead step; ``None`` when it does not apply or fails."""
-    candidate = _webvtt_candidate_as_srt(candidate, cache_dir)
-    if (
-        not isinstance(config, SyncConfig)
-        or not getattr(config, "japanese_stt_fallback", False)
-        or candidate.path.suffix.casefold() not in TEXT_SUBTITLE_EXTENSIONS
-        or _candidate_explicit_anilist_mismatch(candidate)
-        or subtitle_quality_accepted(result)[0]
-    ):
-        return None
-    rescued = _last_resort_stt_clock(video, [candidate], cache_dir, config, **kwargs)
-    if rescued is None:
-        return None
-    _selected, path, rescue_result = rescued
-    rescue_result["last_resort_after"] = {
-        "reason": result.get("reason"),
-        "candidate_quality_reason": subtitle_quality_accepted(result)[1],
-    }
-    rescue_result["single_candidate_rejected_result"] = {
-        key: result.get(key)
-        for key in ("reason", "engine", "selection_reason", "offset_seconds")
-        if key in result
-    }
-    from .subtitles.verification import annotate_verification
-
-    annotate_verification(rescue_result)
-    rescue_result.setdefault("alignment_guard_version", GUARD_VERSION)
-    if _media_timeline(video, str(kwargs.get("ffmpeg_path") or "ffmpeg")) is not None:
-        rescue_result.setdefault("audio_timeline", audio_timeline.VERSION)
-    path = _apply_onset_lead(video, path, rescue_result, cache_dir, config, source=candidate.path, **kwargs)
-    return path, rescue_result

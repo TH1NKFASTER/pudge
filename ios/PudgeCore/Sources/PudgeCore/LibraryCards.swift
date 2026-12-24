@@ -496,6 +496,18 @@ public enum AudiobookFinish {
         return reachedEnd(positionMs: positionMs, durationMs: durationMs)
     }
 
+    /// The place Mark finished / Mark unfinished keeps: the Mac's, unless this device has one it
+    /// has not sent yet (listened without the Mac), which is newer.
+    public static func place(localMs: Int64, macMs: Int64?, unsent: Bool) -> Int64 {
+        unsent ? localMs : (macMs ?? localMs)
+    }
+
+    /// Play (or Continue) on a book standing at its very end starts it over, as on the Mac: it
+    /// ended again at once.
+    public static func startsOver(positionMs: Int64, durationMs: Int64) -> Bool {
+        durationMs > 0 && positionMs >= durationMs - 1_000
+    }
+
     /// Mark unfinished at the very end starts the book over (as on the Mac): a place left at
     /// the end would count as finished again on the next save.
     public static func unfinishedPosition(positionMs: Int64, durationMs: Int64) -> Int64 {

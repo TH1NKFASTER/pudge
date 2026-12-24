@@ -277,13 +277,23 @@ def test_a_combined_subtitle_never_becomes_the_first_episode(tmp_path: Path) -> 
     assert json.dumps(result.alignment["double_episode"]["first_candidate"]) == '"ep1"'
 
 
-def test_cues_sent_without_words_get_a_new_revision_until_they_have_them() -> None:
+def test_cues_sent_without_words_get_a_new_revision_until_they_have_them(tmp_path: Path) -> None:
     from pudge.iphone_media import IPhoneMedia
 
-    media = IPhoneMedia.__new__(IPhoneMedia)
+    def server() -> IPhoneMedia:
+        media = IPhoneMedia.__new__(IPhoneMedia)
+        media.service = SimpleNamespace(root=tmp_path)
+        return media
+
+    media = server()
     assert media._untokenized_suffix(7) == ""
-    media._untokenized_cues = {7: time.time()}
+    media._note_untokenized(7, True)
     assert media._untokenized_suffix(7).startswith("-p")
+    # The Mac starts again before the phone's next look: it still says so.
+    media = server()
+    assert media._untokenized_suffix(7).startswith("-p") and media._untokenized_suffix(8) == ""
+    media._note_untokenized(7, False)
+    assert server()._untokenized_suffix(7) == ""
 
 
 # Visual novels -----------------------------------------------------------------------------

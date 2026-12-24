@@ -155,7 +155,10 @@ def test_the_players_gestures_zoom_the_picture_only() -> None:
     # The wheels are UIKit pickers now (CompactWheel; tests/test_fix_ios_player_handles_wheels_size_watched.py).
     assert "UIPinchGestureRecognizer(" in watch and "let picker = UIPickerView()" in watch
     # Timing and text size in separate panels since IOS4 (tests/test_fix_ios4_phone_screens.py).
-    assert "case .timing: SubtitleTimingSheet(delays: delays, episodeId: episode.id)" in watch
+    assert (
+        "case .timing: SubtitleTimingSheet(delays: delays, episodeId: episode.id, source: episode.subtitleSource)"
+        in watch
+    )
     assert 'Button("Later +0.5 s")' not in watch
     for name in (
         "testDoubleTapsSeekOrPauseAndNeverToggleTheControls",
@@ -221,4 +224,4 @@ def test_settings_offer_the_watch_cache_and_the_qualities() -> None:
     assert "local.quality = " in media
     watch = source(WATCH_SWIFT)
     assert "DownloadQualityChoices(media: media, item: item)" in watch
-    assert "media.download(item, quality: quality)" in watch
+    assert "media.downloadNext(item, quality: quality)" in watch

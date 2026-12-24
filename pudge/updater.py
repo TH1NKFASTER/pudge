@@ -435,7 +435,7 @@ class AppUpdater:
             expected = self._expected_digest(release, asset, archive_name)
             self._log("APP release update v%s started", version)
             self.update_root.mkdir(parents=True, exist_ok=True)
-            self._prune_update_sources()
+            self.prune_sources()
             temporary = Path(tempfile.mkdtemp(prefix=f"v{version}-", dir=self.update_root))
             archive = temporary / archive_name
             self._set_state(
@@ -458,7 +458,8 @@ class AppUpdater:
             if temporary is not None:
                 shutil.rmtree(temporary, ignore_errors=True)
 
-    def _prune_update_sources(self) -> None:
+    def prune_sources(self) -> None:
+        """Remove releases downloaded more than a week ago."""
         deadline = time.time() - 7 * 86400
         for path in self.update_root.glob("v*-*"):
             if path.is_symlink() or not re.fullmatch(r"v\d+\.\d+\.\d+-.+", path.name):

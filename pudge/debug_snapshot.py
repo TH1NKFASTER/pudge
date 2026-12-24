@@ -10,8 +10,9 @@ from typing import Any
 
 from .build_identity import build_identity
 from .fsutil import atomic_write_json
-from .logging_utils import DEFAULT_LOG_PATH, tail_log
+from .logging_utils import DEFAULT_LOG_PATH, log_ignored, tail_log
 from .i18n import err
+from .manager_models import file_of_episode
 
 DEBUG_SCHEMA = 1
 # Subtitle traces are kept for the most recently prepared videos only.
@@ -34,6 +35,7 @@ def _jsonable(value: Any) -> Any:
     try:
         return dict(value)
     except Exception:
+        log_ignored()
         return str(value)
 
 
@@ -270,10 +272,9 @@ class DebugSnapshotService:
         if is_movie:
             return next((item for item in rows if item.episode is None), rows[0])
         if episode is not None:
-            return next((item for item in rows if item.episode == int(episode)), None)
+            return file_of_episode(rows, episode)
         if anime is not None:
-            target = int(anime.next_episode)
-            return next((item for item in rows if item.episode == target), None)
+            return file_of_episode(rows, anime.next_episode)
         return None
 
     def _target_episode(self, media_id: int, episode: int | None) -> int | None:
@@ -362,6 +363,7 @@ class DebugSnapshotService:
             try:
                 jobs.append(_jsonable(dict(row)))
             except Exception:
+                log_ignored()
                 jobs.append({"video_path": str(row["video_path"])})
         video = Path(selected.video_path) if selected is not None else None
         subtitle_history: dict[str, Any] = {}
@@ -380,6 +382,7 @@ class DebugSnapshotService:
             try:
                 subtitle_history = self.manager.db.latest_selected_subtitle(video) or {}
             except Exception:
+                log_ignored()
                 subtitle_history = {}
             timeline_path = (
                 self.cache_dir

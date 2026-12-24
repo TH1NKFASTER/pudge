@@ -35,7 +35,8 @@ def test_real_episode_clock_switches_in_opening_gap_and_stays_through_final_dial
     output, result = align_subtitle_timelines(source, reference, tmp_path, force=True)
     assert result["accepted"] and result["timeline_alignment_reliable"]
     assert [(s["offset_seconds"], s["source_end"]) for s in result["timeline_segments"]] == [
-        (-31.5, 253.935),
+        # The cold open's lines, starts and ends, sit 0.3-0.4 s before the window clock of -31.5 s.
+        (-31.88, 253.935),
         (-41.75, None),
     ]
     assert result["timeline_weak_tail_guard"]["reason"] == "weak_singleton_tail_contradicted_by_reference"

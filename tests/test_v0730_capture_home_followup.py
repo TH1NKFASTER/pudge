@@ -107,12 +107,15 @@ def picker_bridge(monkeypatch):
         def setDefaultConfiguration_(self, value):
             self.config = value
 
+        observer = None
+
         def addObserver_(self, value):
-            self.observer = value
+            self.earlier, self.observer = self.observer, value
 
         def removeObserver_(self, value):
-            assert value is self.observer
-            self.observer = None
+            assert value in (self.observer, self.earlier)
+            if value is self.observer:
+                self.observer = None
 
         def setActive_(self, value):
             self.active = value
@@ -183,6 +186,33 @@ def test_picker_accepts_selected_filter_and_releases_observer(picker_bridge):
     _, picker, queued = picker_bridge
     queued.pop(0)()
     assert picker.active is False and picker.observer is None
+
+
+def test_closing_the_first_picker_leaves_the_second_one_open(picker_bridge):
+    module, picker, queued = picker_bridge
+    first, _result = _select(
+        picker_bridge,
+        lambda observer: observer.contentSharingPicker_didUpdateWithFilter_forStream_(None, object(), None),
+    )
+    second = module.WindowPickerSession()
+    second._present()
+    first.close()  # macOS has one picker for the app
+    queued.pop(0)()
+    assert picker.active is True
+    second.close()
+    queued.pop(0)()
+    assert picker.active is False
+
+
+def test_large_frames_are_not_enlarged_for_text_recognition():
+    from pudge.ocr import _recognition_scale
+
+    assert [_recognition_scale(size) for size in ((300, 40), (1920, 120), (2560, 500), (3840, 2160))] == [
+        3,
+        2,
+        1,
+        1,
+    ]
 
 
 def test_picker_cancel_ignores_late_selection(picker_bridge):

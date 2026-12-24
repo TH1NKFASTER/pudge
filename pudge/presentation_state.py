@@ -3,6 +3,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from .logging_utils import log_ignored
+
 
 def _value(obj: Any, name: str, default: Any = None) -> Any:
     if obj is None:
@@ -13,7 +15,7 @@ def _value(obj: Any, name: str, default: Any = None) -> Any:
         if hasattr(obj, "keys") and name in obj.keys():
             return obj[name]
     except Exception:
-        pass
+        log_ignored()
     return getattr(obj, name, default)
 
 

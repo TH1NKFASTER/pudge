@@ -74,28 +74,46 @@
       ? `${hours}:${String(minutes).padStart(2,'0')}:${String(seconds).padStart(2,'0')}`
       : `${minutes}:${String(seconds).padStart(2,'0')}`;
   };
-  // Fields a poll changes while a book is transcribing or playing: everything else the
-  // page shows is in this signature. Equal signature: the cards are patched in place
-  // (FE-5: one transcription rebuilt all cards and 2,400 chapter buttons every 1.4 s).
-  const audioStructureSignature = () => JSON.stringify((audioState?.books || []).map(book => {
-    const transcription = book.transcription && typeof book.transcription === 'object'
-      ? {...book.transcription, progress_percent: undefined, queue_position: undefined, queue_size: undefined}
-      : book.transcription;
-    return {...book, position: undefined, current_chapter: undefined, transcription};
-  }));
+  // Everything the cards show but what a poll patches in place (updateAudioLiveFields,
+  // updateAudioPreparationFields); equal: nothing is drawn again. Of a running analysis every
+  // report has other numbers (its chunk, seconds, memory), and only its line on the card shows
+  // them: compared here, they had all cards drawn again every 1.4 s.
+  const audioStructureSignature = () => JSON.stringify((audioState?.books || []).map(book => ({
+    ...book,
+    position: Number(book.position || 0) > 1, current_chapter: undefined, sleep_timer_seconds: undefined, transcription: undefined,
+    iphone_progress: (book.iphone_progress?.conflicts || []).length,
+  })));
   let audioRenderedSignature = '';
   const updateAudioPreparationFields = () => {
     for (const book of audioState.books || []) {
       const card = document.querySelector(`.audiobook-card[data-audiobook-id="${Number(book.id)}"]`);
-      const node = card?.querySelector('.audiobook-preparation');
-      const html = audioPreparation(book.transcription || {});
-      if (!node || !html) {
-        if (Boolean(node) !== Boolean(html)) return false;
-        continue;
-      }
-      if (node.outerHTML !== html) node.outerHTML = html;
+      if (!card) continue;
+      const node = card.querySelector('.audiobook-preparation'), html = audioPreparation(book.transcription || {});
+      if (!node) { if (html) card.querySelector('.audiobook-main')?.insertAdjacentHTML('afterend', html); }
+      else if (node.outerHTML !== html) node.outerHTML = html;
     }
-    return true;
+  };
+  // The lists of the page that scroll (each series, then the page itself) with their cards.
+  const audioScrollers = root => {
+    const lists = [...root.querySelectorAll('.audiobook-series-scroll[data-series-key]')]
+      .map(node => ({key: `series:${node.dataset.seriesKey || ''}`, node, cards: [...node.children]}));
+    const page = root.closest?.('.page-scroll');
+    if (page && root.getClientRects().length) lists.push({key: 'page', node: page, cards: [...(root.querySelector('.audiobook-list')?.children || [])]});
+    return lists;
+  };
+  // A list is where its first card in view is, not at a number of pixels: cards drawn again can have
+  // other heights above it, and WebKit moves a list by itself when they change after its place was
+  // set (3 to 11 px up at every redraw, until the drop-downs were drawn before that).
+  const audioCardKey = card => String(card.dataset.audiobookId || card.dataset.audiobookSeries || '');
+  const audioScrollPlace = ({node, cards}) => {
+    const top = node.getBoundingClientRect().top, card = cards.find(item => item.getBoundingClientRect().bottom > top);
+    return {scrollTop: Number(node.scrollTop || 0), card: card ? audioCardKey(card) : '', offset: card ? card.getBoundingClientRect().top - top : 0};
+  };
+  const scrollAudioBackTo = ({node, cards}, place) => {
+    const card = place.scrollTop > 0 && place.card ? cards.find(item => audioCardKey(item) === place.card) : null;
+    if (!card) { node.scrollTop = place.scrollTop; return; }
+    const moved = card.getBoundingClientRect().top - node.getBoundingClientRect().top - place.offset;
+    if (moved) node.scrollTop = Number(node.scrollTop || 0) + moved;
   };
   // Each chapter's listening state at the book's place, as on the iPhone: listened (the place
   // is past its end, or the book is finished), current with the share of it listened, ahead.
@@ -134,6 +152,13 @@
       if(button.style.getPropertyValue('--chapter-share')!==share)button.style.setProperty('--chapter-share',share);
     });
   };
+  // The line under a title: place, length, time left, chapter, files.
+  const audioSummary = book => {
+    const duration=Math.max(0,Number(book.duration||0));
+    const position=Math.max(0,Math.min(Number(book.position||0),duration||Number(book.position||0)));
+    const pct=duration?Math.min(100,position/duration*100):0,remaining=Math.max(0,duration-position);
+    return `${formatAudioTime(position)} / ${formatAudioTime(duration)} · ${Math.round(pct)}%${remaining>0?` · ${PudgeI18n.t('media.timeLeft',{time:formatAudioTime(remaining)})}`:''}${book.current_chapter?` · ${String(book.current_chapter.title||'')}`:''}${book.multi_file?` · ${PudgeI18n.tn('media.fileCount',Number(book.file_count||0))}`:''}`;
+  };
   const updateAudioLiveFields = () => {
     for(const book of audioState.books||[]){
       const id=Number(book.id);
@@ -141,11 +166,11 @@
       if(!card)continue;
       const duration=Math.max(0,Number(book.duration||0));
       const position=Math.max(0,Math.min(Number(book.position||0),duration||Number(book.position||0)));
-      const pct=duration?Math.min(100,position/duration*100):0;
-      const remaining=Math.max(0,duration-position);
       const summary=card.querySelector(`[data-audio-live-summary="${id}"]`);
       if(summary){
-        summary.textContent=`${formatAudioTime(position)} / ${formatAudioTime(duration)} · ${Math.round(pct)}%${remaining>0?` · ${PudgeI18n.t('media.timeLeft',{time:formatAudioTime(remaining)})}`:''}${book.current_chapter?` · ${String(book.current_chapter.title||'')}`:''}${book.multi_file?` · ${PudgeI18n.tn('media.fileCount',Number(book.file_count||0))}`:''}`;
+        // The note about another device's place stands behind it.
+        const note=summary.querySelector('.audiobook-sync-conflict'),text=`${audioSummary(book)}${note?' · ':''}`;
+        if(summary.firstChild?.nodeValue!==text){summary.textContent=text;if(note)summary.append(note);}
       }
       updateAudioChapterStates(card,book);
       const scrubber=card.querySelector(`[data-audio-position][data-id="${id}"]`);
@@ -263,14 +288,10 @@
         .map(node=>Number(node.dataset.bookId))
         .filter(Number.isFinite)
     );
-    const seriesScrollPositions=new Map(
-      [...root.querySelectorAll('.audiobook-series-scroll[data-series-key]')]
-        .map(node=>[String(node.dataset.seriesKey||''),Number(node.scrollTop||0)])
-    );
+    const places=new Map(audioScrollers(root).map(list=>[list.key,audioScrollPlace(list)]));
     const books = audioState.books || [];
     const validIds=new Set(books.map(book=>Number(book.id)));
     [...audioSelection].forEach(id=>{if(!validIds.has(Number(id)))audioSelection.delete(id);});
-    const selectedCount=audioSelection.size;
     const seriesCounts=new Map();
     for(const book of books){const key=String(book.series_key||'').trim();if(key)seriesCounts.set(key,(seriesCounts.get(key)||0)+1);}
     const seriesOrder=new Map();let seriesOrderNext=0;
@@ -283,10 +304,7 @@
       return String(a.title||'').localeCompare(String(b.title||''),undefined,{numeric:true,sensitivity:'base'});
     });
     const renderBookCard=(book,grouped=false)=>{
-      const pct=book.duration?Math.min(100,book.position/book.duration*100):0;
-      const remaining=Math.max(0,Number(book.duration||0)-Number(book.position||0));
       const speed=Number(book.speed??audioSpeed(book.id));
-      const phoneSource=book.iphone_progress?.selected?.deviceId && book.iphone_progress.selected.deviceId!=='mac';
       const handoffControl='';
       // A short note at the end of the time line (details on hover): the choice is made on the iPhone.
       // Several iPhones/iPads can differ: one yellow mark per device (its name in the tooltip);
@@ -317,7 +335,7 @@
       const novelToFinish=linkedNovelToFinish(book);
       const novelTitle=novelToFinish?String(novelToFinish.title||'')+(Number(novelToFinish.volume||0)>0&&!/\d/.test(String(novelToFinish.title||''))?` · ${PudgeI18n.t('ui.volume',{volume:Number(novelToFinish.volume)})}`:''):'';
       const novelOffer=novelToFinish?`<div class="audiobook-ln-finish-offer"><span>${esc(PudgeI18n.t('media.linkedNovelNotFinished',{title:novelTitle}))}</span><button class="primary" data-media-action="finish-linked-ln" data-id="${Number(book.id)}" data-ln-id="${Number(novelToFinish.id)}">${PudgeI18n.t('media.markLinkedNovelFinished')}</button><button data-media-action="dismiss-linked-ln" data-id="${Number(book.id)}">${PudgeI18n.t('media.notNow')}</button></div>`:'';
-      return `<article class="audiobook-card ${book.playing?'playing':''} ${selected?'selected':''} ${book.finished?'finished':''}" data-audiobook-id="${Number(book.id)}"><div class="audiobook-main"><div class="audiobook-title-row"><strong title="${esc(String(book.title||''))}">${esc(displayTitle)}</strong>${finishedBadge}${copies}${book.metadata_pending?`<span class="audiobook-metadata-pending">${PudgeI18n.t('media.metadata')}</span>`:''}${book.tts_generated?`<span class="audiobook-tts-badge" title="${PudgeI18n.t('media.ttsGenerated')}" aria-label="${PudgeI18n.t('media.ttsGenerated')}">🤖</span>`:''}${book.playing?`<span class="audiobook-live"><i></i>${PudgeI18n.t('media.playing')}</span>`:''}</div><span data-audio-live-summary="${Number(book.id)}">${formatAudioTime(book.position)} / ${formatAudioTime(book.duration)} · ${Math.round(pct)}%${remaining>0?` · ${PudgeI18n.t('media.timeLeft',{time:formatAudioTime(remaining)})}`:''}${book.current_chapter?` · ${esc(book.current_chapter.title)}`:''}${book.multi_file?` · ${PudgeI18n.tn('media.fileCount',Number(book.file_count||0))}`:''}${syncConflict?` · ${syncConflict}`:''}</span><div class="audiobook-scrubber-shell" data-audio-timeline data-id="${book.id}" data-duration="${Math.max(1,Number(book.duration||1))}"><input class="audiobook-scrubber" type="range" min="0" max="${Math.max(1,Number(book.duration||1))}" step="1" value="${Number(book.position||0)}" data-audio-position data-id="${book.id}" aria-label="${PudgeI18n.t('media.position')}"><span class="audiobook-chapter-hover" aria-hidden="true"></span>${phoneMarker}</div>${novelOffer}</div>${audioPreparation(book.transcription||{})}<div class="audiobook-controls">${play}${handoffControl}<button data-media-action="seek-audio" data-id="${book.id}" data-seconds="-15">${PudgeI18n.t('sidebar.seekBackShort')}</button><button data-media-action="seek-audio" data-id="${book.id}" data-seconds="15">${PudgeI18n.t('sidebar.seekForwardShort')}</button><button data-media-action="bookmark-audio" data-id="${book.id}">${PudgeI18n.t('media.bookmark')}</button><label class="audiobook-speed"><span>${PudgeI18n.t('media.speed')}</span><select data-audio-speed data-id="${book.id}">${speeds}</select></label><label class="audiobook-speed"><span>${PudgeI18n.t('media.sleep')}</span><select data-audio-sleep data-id="${book.id}"><option value="off">—</option>${[15,30,45,60].map(minutes=>`<option value="${minutes}">${PudgeI18n.t('library.durationMinutes',{minutes})}</option>`).join('')}<option value="chapter">${PudgeI18n.t('media.endOfChapter')}</option></select></label><button data-media-action="finish-audio" data-id="${book.id}" data-finished="${book.finished?'0':'1'}">${book.finished?(PudgeI18n.t('media.markUnfinished')):(PudgeI18n.t('media.finish'))}</button><button class="danger-action" data-media-action="delete-audio" data-id="${book.id}">${PudgeI18n.t('media.remove')}</button></div>${bookmarks?`<div class="audiobook-bookmarks">${bookmarks}</div>`:''}${(book.chapters||[]).length?`<details class="audiobook-chapters" data-book-id="${Number(book.id)}" ${openChapterBooks.has(Number(book.id))?'open':''}><summary><span class="audiobook-chapters-label"><i>›</i>${PudgeI18n.t('media.chapters')}</span><b>${book.chapters.length}</b><span class="audiobook-chapters-open">${PudgeI18n.t('media.show')}</span><span class="audiobook-chapters-close">${PudgeI18n.t('media.hide')}</span></summary><div class="chapter-list">${(()=>{const states=audioChapterStates(book);return book.chapters.map((chapter,index,chapters)=>{const chapterStart=Math.max(0,Number(chapter.start||0)),chapterEnd=Math.max(chapterStart,Number(chapters[index+1]?.start??book.duration??chapterStart)),state=states[index]||{state:'ahead',share:0};return `<button data-media-action="play-audio" data-id="${book.id}" data-start="${chapterStart}" data-audio-chapter-start="${chapterStart}" data-audio-chapter-end="${chapterEnd}" data-chapter-state="${state.state}" style="--chapter-share:${chapterShare(state)}">${esc(chapter.title)}</button>`;}).join('');})()}</div></details>`:''}</article>`;
+      return `<article class="audiobook-card ${book.playing?'playing':''} ${selected?'selected':''} ${book.finished?'finished':''}" data-audiobook-id="${Number(book.id)}"><div class="audiobook-main"><div class="audiobook-title-row"><strong title="${esc(String(book.title||''))}">${esc(displayTitle)}</strong>${finishedBadge}${copies}${book.metadata_pending?`<span class="audiobook-metadata-pending">${PudgeI18n.t('media.metadata')}</span>`:''}${book.tts_generated?`<span class="audiobook-tts-badge" title="${PudgeI18n.t('media.ttsGenerated')}" aria-label="${PudgeI18n.t('media.ttsGenerated')}">🤖</span>`:''}${book.playing?`<span class="audiobook-live"><i></i>${PudgeI18n.t('media.playing')}</span>`:''}</div><span data-audio-live-summary="${Number(book.id)}">${esc(audioSummary(book))}${syncConflict?` · ${syncConflict}`:''}</span><div class="audiobook-scrubber-shell" data-audio-timeline data-id="${book.id}" data-duration="${Math.max(1,Number(book.duration||1))}"><input class="audiobook-scrubber" type="range" min="0" max="${Math.max(1,Number(book.duration||1))}" step="1" value="${Number(book.position||0)}" data-audio-position data-id="${book.id}" aria-label="${PudgeI18n.t('media.position')}"><span class="audiobook-chapter-hover" aria-hidden="true"></span>${phoneMarker}</div>${novelOffer}</div>${audioPreparation(book.transcription||{})}<div class="audiobook-controls">${play}${handoffControl}<button data-media-action="seek-audio" data-id="${book.id}" data-seconds="-15">${PudgeI18n.t('sidebar.seekBackShort')}</button><button data-media-action="seek-audio" data-id="${book.id}" data-seconds="15">${PudgeI18n.t('sidebar.seekForwardShort')}</button><button data-media-action="bookmark-audio" data-id="${book.id}">${PudgeI18n.t('media.bookmark')}</button><label class="audiobook-speed"><span>${PudgeI18n.t('media.speed')}</span><select data-audio-speed data-id="${book.id}">${speeds}</select></label><label class="audiobook-speed"><span>${PudgeI18n.t('media.sleep')}</span><select data-audio-sleep data-id="${book.id}"><option value="off">—</option>${[15,30,45,60].map(minutes=>`<option value="${minutes}">${PudgeI18n.t('library.durationMinutes',{minutes})}</option>`).join('')}<option value="chapter">${PudgeI18n.t('media.endOfChapter')}</option></select></label><button data-media-action="finish-audio" data-id="${book.id}" data-finished="${book.finished?'0':'1'}">${book.finished?(PudgeI18n.t('media.markUnfinished')):(PudgeI18n.t('media.finish'))}</button><button class="danger-action" data-media-action="delete-audio" data-id="${book.id}">${PudgeI18n.t('media.remove')}</button></div>${bookmarks?`<div class="audiobook-bookmarks">${bookmarks}</div>`:''}${(book.chapters||[]).length?`<details class="audiobook-chapters" data-book-id="${Number(book.id)}" ${openChapterBooks.has(Number(book.id))?'open':''}><summary><span class="audiobook-chapters-label"><i>›</i>${PudgeI18n.t('media.chapters')}</span><b>${book.chapters.length}</b><span class="audiobook-chapters-open">${PudgeI18n.t('media.show')}</span><span class="audiobook-chapters-close">${PudgeI18n.t('media.hide')}</span></summary><div class="chapter-list">${(()=>{const states=audioChapterStates(book);return book.chapters.map((chapter,index,chapters)=>{const chapterStart=Math.max(0,Number(chapter.start||0)),chapterEnd=Math.max(chapterStart,Number(chapters[index+1]?.start??book.duration??chapterStart)),state=states[index]||{state:'ahead',share:0};return `<button data-media-action="play-audio" data-id="${book.id}" data-start="${chapterStart}" data-audio-chapter-start="${chapterStart}" data-audio-chapter-end="${chapterEnd}" data-chapter-state="${state.state}" style="--chapter-share:${chapterShare(state)}">${esc(chapter.title)}</button>`;}).join('');})()}</div></details>`:''}</article>`;
     };
     const groups=[];
     for(const book of booksForRender){
@@ -341,12 +359,14 @@
     }).join('');
     root.innerHTML = `<button id="audiobookImport" hidden ${audioImportBusy?'disabled':''}>${PudgeI18n.t('media.import')}</button>${audioImportBusy?`<div class="audiobook-import-status"><span class="audiobook-pulse"></span>${PudgeI18n.t('media.readingAudiobookMetadata')}</div>`:''}<div class="audiobook-list">${libraryHtml}</div>${books.length?'':`<div class="empty">${PudgeI18n.t('media.singleAudioFilesAndFolders')}</div>`}`;
     [...root.querySelectorAll('.audiobook-controls')].forEach(controls=>{const card=controls.closest('.audiobook-card');const book=audiobookById(Number(card?.dataset.audiobookId));if(!book)return;const before=controls.querySelector('.danger-action');if(book.cover_url&&card){card.classList.add('has-cover');const cover=document.createElement(book.anilist_id?'button':'div');cover.className='audiobook-cover';cover.dataset.audioCoverId=String(book.id);if(book.anilist_id){cover.dataset.mediaAction='open-audio-cover';cover.dataset.url=String(book.anilist_site_url||`https://anilist.co/manga/${book.anilist_id}`);cover.title='AniList';}cover.innerHTML=`<img src="${esc(book.cover_url)}" alt="">`;card.prepend(cover);}const identity=document.createElement('button');identity.dataset.mediaAction='identify-audio';identity.dataset.id=String(book.id);identity.dataset.title=String(book.title||'');identity.textContent=book.anilist_id?(PudgeI18n.t('ui.changeAnilist')):'AniList';controls.insertBefore(identity,before);});
-    [...root.querySelectorAll('.audiobook-series-scroll[data-series-key]')].forEach(node=>{
-      const key=String(node.dataset.seriesKey||'');
-      if(seriesScrollPositions.has(key)){node.scrollTop=Number(seriesScrollPositions.get(key)||0);return;}
-      const targetId=Number(node.dataset.firstUnfinishedId||0),target=targetId?node.querySelector(`[data-audiobook-id="${targetId}"]`):null;
+    // The drop-downs first: a card is a little lower with them.
+    window.PudgeSelect?.scan?.(root);
+    for(const list of audioScrollers(root)){
+      const place=places.get(list.key),{node}=list;
+      if(place){scrollAudioBackTo(list,place);continue;}
+      const targetId=Number(node.dataset?.firstUnfinishedId||0),target=targetId?node.querySelector(`[data-audiobook-id="${targetId}"]`):null;
       if(target)node.scrollTop=Math.max(0,target.offsetTop-node.offsetTop-4);
-    });
+    }
     dropDetachedSidebarChapterHover();
   };
 
@@ -399,8 +419,7 @@
     const drawnIds=new Set([...(audioRoot?.querySelectorAll?.('.audiobook-card[data-audiobook-id]')||[])].map(card=>Number(card.dataset.audiobookId)));
     const cardsDrawn=drawnIds.size===(audioState.books||[]).length&&(audioState.books||[]).every(book=>drawnIds.has(Number(book.id)));
     if(audioControlMutation===0&&!focusedAudioControl&&!controlEngaged){
-      if(livePlayback&&cardsDrawn)updateAudioLiveFields();
-      else if(cardsDrawn&&audioRenderedSignature&&audioStructureSignature()===audioRenderedSignature&&updateAudioPreparationFields())updateAudioLiveFields();
+      if(cardsDrawn&&(livePlayback||(audioRenderedSignature&&audioStructureSignature()===audioRenderedSignature))){updateAudioPreparationFields();updateAudioLiveFields();}
       else if(!openAudioMenu)renderAudio();
     }
     window.updateCount?.();
@@ -1028,6 +1047,7 @@
   };
   const mangaOcrLabels = state => MANGA_OCR_LABELS[state] ? PudgeI18n.t(MANGA_OCR_LABELS[state]) : (state || '—');
 
+  let mangaOcrTimer = 0;
   const refreshMangaOcrStatus = async () => {
     const statusNode = $('mangaOcrStatus');
     if (!statusNode || !window.pywebview?.api?.manga_ocr_status) return null;
@@ -1065,7 +1085,9 @@
         block.dataset.settingsCategory = usable ? 'advanced' : 'essential';
         window.PudgeSettings?.refresh?.();
       }
-      if (status.running) setTimeout(() => void refreshMangaOcrStatus(), 1200);
+      // One chain of checks: every opening of Settings during an installation started another.
+      clearTimeout(mangaOcrTimer);
+      if (status.running) mangaOcrTimer = setTimeout(() => void refreshMangaOcrStatus(), 1200);
       return status;
     } catch (error) {
       const detail = $('mangaOcrDetail');

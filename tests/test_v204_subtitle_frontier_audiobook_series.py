@@ -78,7 +78,7 @@ def test_invalidated_missing_ready_forces_full_rebuild_even_with_same_candidates
     # Popen globally before bypassing that resource probe, the first captured
     # command is pmset rather than the Pudge prepare command.
     monkeypatch.setattr(manager.work_scheduler, "background_allowed", lambda **_kwargs: True)
-    monkeypatch.setattr("pudge.manager.subprocess.Popen", FakeProcess)
+    monkeypatch.setattr("pudge.prepare_worker.subprocess.Popen", FakeProcess)
     assert manager.process_subtitle_jobs(limit=1) == 1
     assert commands
     command = commands[0]

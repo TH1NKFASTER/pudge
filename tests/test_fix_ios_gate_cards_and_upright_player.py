@@ -65,6 +65,16 @@ def test_the_cards_show_the_answer_beside_the_word_in_landscape() -> None:
     ) in gate
 
 
+def test_words_written_alike_are_named_before_the_answer() -> None:
+    """The Mac's "Don't confuse with" and "Confusable readings" (sent by _gate_card, see
+    test_fix_dont_confuse_same_spelling.py) under the word; absent from an older Mac's answer."""
+    fields = _flat("ios/PudgeCore/Sources/PudgeCore/MediaContracts.swift", "public struct GateCard:")
+    assert "public let dontConfuse: [GateConfusable]?" in fields
+    assert "public let confusableReadings: [String]?" in fields
+    front = _flat(WATCH, "private func front(_ card: GateCard)", "private func answer(")
+    assert "confusables(card)" in front and "Don't confuse with" in front
+
+
 def test_the_previous_card_can_be_undone() -> None:
     gate = _flat(WATCH, "struct ReviewGateScreen: View {", '/// "Delete …?"')
     assert "if let last = graded.last { previous(last) }" in gate
@@ -89,7 +99,7 @@ def test_reviews_left_unfinished_are_asked_for_again() -> None:
     assert "guard media.app.macConnection != nil, unfinished || !media.app.macOffline else {" in start
     assert "guard reached || unfinished else {" in start
     assert "try await media.gateBegin(local.id, within: reached ? nil : 6)" in start
-    watch = _flat(WATCH, "func watch(_ item: EpisodeItem, media: MediaModel) {", "func downloadAndWatch(")
+    watch = _flat(WATCH, "func watch(_ item: EpisodeItem, media: MediaModel) {", "func streamNow(")
     assert "for attempt in 0..<2 {" in watch
 
 

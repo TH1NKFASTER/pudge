@@ -263,3 +263,33 @@ def test_an_edited_proxy_host_does_not_get_the_saved_password(api) -> None:
     edited = api._settings_payload()["proxy_url"].replace("127.0.0.1", "other.example")
     api.save_settings({"proxy_url": edited})
     assert api.config.nyaa.proxy_url == "socks5://alice@other.example:1080"
+
+
+def test_a_password_in_the_qbittorrent_address_is_masked_and_kept(api, monkeypatch) -> None:
+    from pudge import web_app
+
+    address = "https://carol:qbt-url-password-0123@qb.example:8443"
+    api.config.qbittorrent.base_url = address
+    form = api._settings_payload()
+    assert form["qbt_url"] == f"https://carol:{SECRET_MASK}@qb.example:8443"
+    seen = []
+
+    class Client:
+        def __init__(self, url, *_args, **_kwargs):
+            seen.append(url)
+            self.base_url = url
+
+        def version(self):
+            return "v5.0.0"
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(web_app, "QBittorrentClient", Client)
+    assert "qbt-url-password" not in str(api.test_qbittorrent({"qbt_url": form["qbt_url"]}))
+    api.test_qbittorrent({"qbt_url": f"https://carol:{SECRET_MASK}@other.example:8443"})
+    assert seen == [address, "https://carol@other.example:8443"]  # the saved one only for its own server
+    api.save_settings({"qbt_url": form["qbt_url"]})
+    assert api.config.qbittorrent.base_url == address
+    api.save_settings({"qbt_url": "http://127.0.0.1:8080/"})
+    assert api.config.qbittorrent.base_url == "http://127.0.0.1:8080"

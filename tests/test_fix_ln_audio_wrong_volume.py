@@ -90,7 +90,7 @@ def test_alignment_job_marks_audio_of_another_book(tmp_path, monkeypatch) -> Non
         "_load_transcript",
         lambda _audio_id: {"segments": [{"start": 0.0, "end": 2.0, "text": "狼と商人"}]},
     )
-    monkeypatch.setattr(audio, "_load_or_analyze_activity", lambda *_args, **_kwargs: ([], "test"))
+    monkeypatch.setattr(audio, "_activity_plan", lambda _audio_id: None)
     monkeypatch.setattr(audio, "_cached_chapter_start_reading_hints", lambda _ln_id: {})
     seen: list[dict] = []
 

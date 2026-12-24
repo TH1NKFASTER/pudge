@@ -35,6 +35,7 @@ from .media import (
     MediaProbeError,
     find_embedded_japanese_subtitles,
 )
+from .logging_utils import log_ignored
 
 
 VIDEO_EXTENSIONS = {
@@ -219,6 +220,7 @@ def _season_chain(db: Database | None, anime: LibraryAnime) -> list[tuple[int, s
         try:
             cached = db.relation_graph_for_media(int(anime.media_id))
         except Exception:  # noqa: BLE001 - no graph is the same as an unknown franchise
+            log_ignored()
             cached = None
         graph = cached.get("graph") if isinstance(cached, dict) else None
     links: dict[int, list[tuple[int, int]]] = {}
@@ -510,6 +512,7 @@ class _PudgeDownloads:
                         if text:
                             places.append((Path(text).expanduser(), int(download.media_id)))
             except Exception:  # noqa: BLE001 - a minimal database adapter: no downloads known
+                log_ignored()
                 places = []
             self._places = places
         return self._places
@@ -530,6 +533,7 @@ def _pudge_sidecar(db: Database, folder: Path, media_id: int, downloads: _PudgeD
         if str(db.get_state(extra_files.pudge_sidecar_state_key(folder), "") or "") == str(media_id):
             return True
     except Exception:  # noqa: BLE001 - a minimal database adapter
+        log_ignored()
         return False
     return downloads.inside(folder.resolve(), int(media_id))
 
@@ -555,6 +559,7 @@ def _record_pudge_sidecars_once(db: Database, root: Path) -> None:
                     recorded += 1
         db.set_state(done_key, str(recorded))
     except Exception:  # noqa: BLE001 - bookkeeping; the live check still applies
+        log_ignored()
         return
 
 

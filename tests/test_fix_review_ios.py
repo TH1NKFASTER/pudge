@@ -161,7 +161,7 @@ def test_a_pairing_link_asks_before_pairing() -> None:
 
 
 def test_deleting_a_download_keeps_what_the_mac_has_not_got() -> None:
-    episode = _swift(MEDIA, "func deleteEpisode(", "/// Downloads episodes one after another")
+    episode = _swift(MEDIA, "func deleteEpisode(", "/// A tap on Download")
     assert (
         "let files = unsent ? [videoURL(id), cuesURL(id)] : [videoURL(id), cuesURL(id), metaURL(id)]"
         in episode
@@ -228,20 +228,24 @@ def test_imports_check_the_format_first_and_clean_up_on_failure() -> None:
 
 
 def test_disconnecting_ends_the_background_download_session() -> None:
-    assert "func invalidate() { transfers.invalidateAndCancel() }" in _swift(TRANSFERS)
+    # Nothing starts in the session after that (an exception of URLSession's).
+    assert (
+        "func invalidate() { recordLock.withLock { stateLock.withLock { over = true } } "
+        "transfers.invalidateAndCancel() }"
+    ) in _swift(TRANSFERS)
     disconnect = _swift(MODEL, "func disconnect()", "func changeAddress(")
     assert "transferManager?.invalidate(); transferManager = nil" in disconnect
     configure = _swift(MODEL, "private func configure(", "func pair(")
-    assert "transferManager?.invalidate(); transferManager = try TransferManager(" in configure
+    assert "transferManager?.invalidate() let manager = try TransferManager(" in configure
 
 
-def test_an_episode_download_pauses_in_the_background_instead_of_being_cancelled() -> None:
+def test_an_episode_download_goes_on_with_ios_instead_of_being_cancelled() -> None:
+    # Cancelled at the end of the background time, what it had received was deleted.
     download = _swift(MEDIA, "func download(_ episode:", "private func preparedVideo(")
-    expiry = download[
-        download.index('beginBackgroundTask(withName: "Pudge video")') : download.index("defer {")
-    ]
+    assert 'let background = backgroundTime("Pudge video")' in download
+    expiry = _swift(MEDIA, "func backgroundTime(", "func endBackgroundTime(")
     assert "cancelDownload" not in expiry
-    assert "UIApplication.shared.endBackgroundTask(background.id)" in expiry
+    assert "UIApplication.shared.endBackgroundTask(box.id)" in expiry
 
 
 def test_rv_ios_background_time_and_image_cache_guards() -> None:
@@ -288,16 +292,13 @@ def test_rv2_replaced_mac_connections_close_once_unreferenced() -> None:
 
 
 def test_rv2_video_download_expiry_ends_its_task_synchronously() -> None:
-    download = _swift(MEDIA, "func download(_ episode:", "private func preparedVideo(")
-    expiry = download[
-        download.index('beginBackgroundTask(withName: "Pudge video")') : download.index("defer {")
-    ]
+    expiry = _swift(MEDIA, "func backgroundTime(", "func endBackgroundTime(")
     assert "MainActor.assumeIsolated {" in expiry
     assert "Task {" not in expiry
 
 
 def test_rv2_pictures_are_downsampled_off_the_main_thread() -> None:
-    helper = _swift(MEDIA, "enum DownsampledImage", "/// One (ranged) GET")
+    helper = _swift(MEDIA, "enum DownsampledImage", "struct VideoJob: Equatable")
     for option in (
         "kCGImageSourceCreateThumbnailFromImageAlways: true",
         "kCGImageSourceCreateThumbnailWithTransform: true",
@@ -359,7 +360,8 @@ def test_rv2_on_device_episodes_need_no_json_round_trip() -> None:
 
 def test_rv2_transfer_progress_reads_one_record() -> None:
     progress = _swift(TRANSFERS, "didWriteData bytesWritten", "func urlSessionDidFinishEvents")
-    assert "if var record = try? store.transfer(id) {" in progress
+    assert "guard var record = waiting(id) else { return }" in progress
+    assert "((try? store.transfer(id)) ?? nil)" in _swift(TRANSFERS, "func waiting(", "var routerBytes")
     assert "store.transfers()" not in progress
     assert 'query("SELECT body FROM transfers WHERE id=?", [id])' in _swift(STORE)
     assert "func testOneTransferIsReadById()" in source(CORE_TESTS)

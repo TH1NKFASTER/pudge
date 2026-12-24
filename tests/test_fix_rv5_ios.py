@@ -487,7 +487,7 @@ def test_the_requests_the_phone_sends_are_the_ones_the_mac_reads() -> None:
         },
         "MangaPositionRequest": {"page", "read", "observedAt", "sentAt", "readThrough"},
         "EpisodePositionRequest": {"seconds", "duration", "observedAt", "ranges", "sentAt"},
-        "EpisodeWatchedRequest": {"duration", "activeSeconds"},
+        "EpisodeWatchedRequest": {"duration", "activeSeconds", "observedAt", "sentAt"},
         "StudyActionRequest": {
             "action",
             "grade",
@@ -496,7 +496,11 @@ def test_the_requests_the_phone_sends_are_the_ones_the_mac_reads() -> None:
             "deckId",
             "sentence",
             "attemptId",
+            "surface",
+            "clip",
+            "recheck",
         },
+        "StudyClipRequest": {"wordId", "readingIndex", "clip"},
         "GateReviewRequest": {"wordId", "readingIndex", "grade", "attemptId"},
         "HandoffRequest": {"operationId", "assetId", "expectedRevision", "sourceSessionId", "targetReady"},
         "ActivityInterval": {
@@ -513,7 +517,7 @@ def test_the_requests_the_phone_sends_are_the_ones_the_mac_reads() -> None:
         },
         "DeviceInventory": {"idiom", "episodes", "lightNovels", "manga", "audiobooks"},
         "FinaleScoreRequest": {"score", "skip", "episode"},
-        "SubtitleDelayRequest": {"ms"},
+        "SubtitleDelayRequest": {"ms", "source"},
     }
     for name, fields in reads.items():
         assert set(TYPES[name]["fields"]) == fields, name
@@ -531,7 +535,10 @@ class _Mac:
 
 
 def test_every_capability_the_phone_asks_for_is_advertised() -> None:
+    from pudge.iphone_direct import DirectLink
+
     server = IPhoneHTTPServer(("127.0.0.1", 0), _Mac())
+    server.direct = DirectLink(server, None)  # a Mac with peer-to-peer Wi-Fi
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -594,7 +601,7 @@ def test_mark_light_novel_read_leaves_the_place_and_the_marker(tmp_path) -> None
         marker = conn.execute("SELECT 1 FROM ln_bookmarks WHERE book_id=6").fetchone()
     assert row[0] == 1 and int(row[1] or 0) == 0 and not row[2] and marker is None
     media = source(APP + "Features/Media/MediaModel.swift")
-    finish = media[media.index("func markNovelFinished(") : media.index("func liveRefreshLoop(")]
+    finish = media[media.index("func finishNovel(") : media.index("func liveRefreshLoop(")]
     assert (
         'if app.macSupports("ln-finish") { request.finishOnly = true } else { request.observedAt = 1 }'
         in finish
@@ -630,7 +637,7 @@ def test_restore_and_start_take_the_same_record_lock() -> None:
     restore = transfers[transfers.index("func restore()") : transfers.index("func updateConnection")]
     assert restore.index("self.recordLock.lock()") < restore.index('record.status = "paused"')
     assert restore.index('record.status = "paused"') < restore.index("self.recordLock.unlock()")
-    start = transfers[transfers.index("private func start(") : transfers.index("func pause(")]
+    start = transfers[transfers.index("private func start(") : transfers.index("func urlSession(")]
     assert start.index("recordLock.lock(); defer { recordLock.unlock() }") < start.index("stateLock.lock()")
 
 
@@ -640,7 +647,9 @@ def test_the_catalog_is_read_leniently_and_marks_every_listed_book() -> None:
     refresh = model[model.index("private func refreshOnce()") : model.index("private func noteSkipped(")]
     assert "store.remoteIds(serverId: catalog.serverId)" in refresh
     assert "for book in catalog.items where !marked.contains(book.id) { try store.markRemote(" in refresh
-    assert "catalog.skipped.isEmpty {" in refresh  # nothing retired while a book was left out
+    assert (
+        "catalog.skipped.isEmpty, justPrepared.isEmpty {" in refresh
+    )  # nothing retired while a book was left out
     # The capabilities come before the catalog route is chosen.
     assert refresh.index('connection.send("/api/v2/capabilities"') < refresh.index(
         'macSupports("lazy-catalog")'

@@ -88,10 +88,16 @@ def main() -> int:
     missing_info = sorted(required_info - info.keys())
     if missing_info:
         fail(f"Info.plist missing required keys: {missing_info}")
-    if "_pudge-audio._tcp" not in info.get("NSBonjourServices", []):
-        fail("Info.plist is missing the Pudge Bonjour service")
+    # The Mac on the network, and its listener past the router (iphone_direct.py).
+    if not {"_pudge-audio._tcp", "_pudge-direct._tcp"} <= set(info.get("NSBonjourServices", [])):
+        fail("Info.plist is missing a Pudge Bonjour service")
     if "audio" not in info.get("UIBackgroundModes", []):
         fail("Info.plist is missing background audio mode")
+    # Downloads that go on with another app in front (ContinuedDownloads, iOS 26).
+    if "processing" not in info.get("UIBackgroundModes", []) or (
+        "$(PRODUCT_BUNDLE_IDENTIFIER).downloads.*" not in info.get("BGTaskSchedulerPermittedIdentifiers", [])
+    ):
+        fail("Info.plist is missing the downloads' background task")
 
     signing_example = IOS / "Config" / "Signing.example.xcconfig"
     if not signing_example.is_file():

@@ -2,7 +2,7 @@
 
 * Switching Macs: a place carried from the old Mac was dropped when the new Mac listed the
   book only as "to be prepared" (a lazy catalog's pending books have no audio to match).
-  It waits now, and Prepare on Mac moves it to the book.
+  It waits now, and moves to the book once the Mac has prepared it.
 * Pausing during the first jump after Play (a new player starts at 0:00) saved 0:00 as the
   place, and Play went on from there. The place stays the jump's target; Play finishes it.
 * The app killed with a book loaded left its files marked as playing: "Free up space"
@@ -33,7 +33,7 @@ def _swift(path: str, start: str | None = None, end: str | None = None) -> str:
 def test_carried_places_wait_for_books_the_mac_has_not_prepared() -> None:
     move = _swift(MODEL, "private func moveCarriedPlaces(", "private func prefetchCovers(")
     assert "(catalog.pending ?? []).isEmpty { dropped = try store.dropCarried() }" in move
-    prepare = _swift(MODEL, "func prepareOnMac(", "/// Statistics: time read and watched here")
+    prepare = _swift(MODEL, "private func prepareWanted(", "/// Statistics: time read and watched here")
     assert "if try store.adoptCarried(manifest, deviceId: deviceId) {" in prepare
     assert prepare.index("try store.saveManifest(manifest)") < prepare.index("store.adoptCarried(manifest")
 
@@ -42,7 +42,7 @@ def test_a_pause_during_a_jump_keeps_the_jumps_target() -> None:
     pause = _swift(AUDIO, "    func pause(reason: String", "    private func reclaimSession()")
     assert "seeking = false; needsSeek = true }" in pause
     resume = pause[pause.index("func resume()") :]
-    assert "if needsSeek {" in resume and "try await self?.seek(target" in resume
+    assert "if needsSeek || over {" in resume and "try await self?.seek(target" in resume
     capture = _swift(AUDIO, "    private func capturePosition() {", "updatePosition(")
     assert "if needsSeek { return }" in capture
     assert "seeking = true; needsSeek = false" in _swift(AUDIO, "func seek(", "func jump(")

@@ -438,7 +438,7 @@ def test_manager_passes_the_span_and_stores_the_boundary(tmp_path: Path, monkeyp
                 "",
             )
 
-    monkeypatch.setattr("pudge.manager.subprocess.Popen", Prepare)
+    monkeypatch.setattr("pudge.prepare_worker.subprocess.Popen", Prepare)
     assert api.manager.process_subtitle_jobs(limit=1) == 1
     [command] = [command for command in prepare_commands if "--episode-hint" in command]
     assert command[command.index("--episode-hint") + 1] == "1"

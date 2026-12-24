@@ -32,6 +32,28 @@ def volume_usage(path: Path) -> tuple[int, int] | None:
     return None
 
 
+def available_bytes(path: Path) -> int | None:
+    """What a file written now can take on the volume holding ``path`` (None: not readable).
+
+    On macOS with what the system frees when it is needed (local snapshots, caches), which the
+    file system counts as used: without it a file that fits was refused on a full Mac."""
+    usage = volume_usage(path)
+    if usage is None:
+        return None
+    folder = next(
+        (item for item in (Path(path).expanduser(), *Path(path).expanduser().parents) if item.exists()), None
+    )
+    try:
+        from Foundation import NSURL, NSURLVolumeAvailableCapacityForImportantUsageKey as important
+
+        found, value, _error = NSURL.fileURLWithPath_(str(folder)).getResourceValue_forKey_error_(
+            None, important, None
+        )
+        return max(usage[1], int(value)) if found and value is not None else usage[1]
+    except (ImportError, AttributeError, TypeError, ValueError):
+        return usage[1]
+
+
 def free_space_reserve(total_bytes: int, configured_gb: float = 0.0) -> int:
     """Bytes kept free: the configured value, else max(20 GB, 5 % of the volume)."""
     if float(configured_gb or 0.0) > 0:

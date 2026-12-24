@@ -30,9 +30,28 @@ off its right clock in The Fable E1. The reference track is read line by line, w
 
 A TV file often marks no opening song: the opening is then the first long gap in the dialogue
 (``OPENING_GAP_*``; 103 s in Kami wa Game ni Ueteiru. E3, 114 s in Bukiyou na Senpai. E8).
+A music mark over the cold open's own music before its first line does not end it there
+(Black Clover 2nd Season E10: "♬～" from 0:02, the opening a 92 s gap after the block).
+
+Back on the source file's own clock (a TV cold open keeps its file times) the reference track
+is enough at a smaller shift: it has to read the block clearly better than every clock near
+the current one, not than every clock within ``REFERENCE_MIN_SHIFT_SECONDS`` (Black Clover 2nd
+Season E10: 2.1 s late, its transcript over the music no text at all, 1.75 s earlier the
+English track starts on 5 of the 9 lines instead of 1).
+
 Lines a shift put before the file start were written at its 0.1 s minimum, all on one instant
 (``CLAMPED_START_SECONDS``): they get their places back from the source file on the block's
-clock (``source_times``) before the block is tried at another one, or the block stays.
+clock (``source_times``) before the block is tried at another one, or the block stays. Lines the
+file's own author lost that way (``_unstacked``: at 0 s and running into the next line) go back
+to back before the next line, each as long as it is: Yojouhan Shinwa Taikei E6 has two of them
+in a file re-timed for that very release (its CRC in the name), the cold open 5.2 s early.
+
+A translation carries the spoken lines, not the gasps, laughs and cries between them
+(``_vocalization``: words of at most two kana once their marks are gone, ``はっ…``,
+``ハーッ…　ハーッ…``, ``ぐっ…``). The track's share is read on the spoken lines then, with the
+onsets on half the block: FX Senshi Kurumi-chan E12 (AT-X lines on a Crunchyroll file that
+opens on a 5 s notice card) had its cold open 5 s early, 7 of its 11 lines vocalizations;
+the English track was on all 3 of the spoken lines 5 s later, the onsets on 9 of the 11.
 """
 
 from __future__ import annotations
@@ -43,7 +62,7 @@ from collections.abc import Callable, Mapping, Sequence
 
 from .timeline_alignment import _MAX_TIMING_CUE_SECONDS, _music_mark_only
 
-VERSION = "cold-open-3"
+VERSION = "cold-open-7"
 MAX_BLOCK_START_SECONDS = 180.0
 MIN_LINES = 3
 MAX_LINES = 45
@@ -74,6 +93,11 @@ SOURCE_CLOCK_WINDOW_SECONDS = 1.0
 SOURCE_CLOCK_MIN_TEXT_GAIN = 0.3
 SOURCE_CLOCK_MIN_ONSET_SHARE = 0.35
 SOURCE_CLOCK_MIN_ONSET_GAIN = 1
+# There the reference track is enough with onsets on SOURCE_CLOCK_REFERENCE_MIN_ONSET_SHARE of
+# the lines, from MIN_SHIFT_SECONDS on, when it reads the block clearly better than every clock
+# near the current one (Black Clover 2nd Season E10: the cold open 2.1 s late over its music,
+# the transcript there no text at all; the English track 1 of 9 lines -> 5, onsets 0 -> 3).
+SOURCE_CLOCK_REFERENCE_MIN_ONSET_SHARE = 0.3
 # The file's lead against the reference track: lines outside the block with a reference line
 # start this near, at least REFERENCE_MIN_LEAD_LINES of them.
 REFERENCE_LEAD_WINDOW_SECONDS = 1.0
@@ -92,6 +116,25 @@ OPENING_GAP_MAX_SECONDS = 150.0
 CLAMPED_START_SECONDS = 0.1005
 
 Cue = tuple[float, float, str]
+
+
+# Marks around a vocalization: punctuation, the long vowel and small tsu, brackets, quotes.
+_VOCAL_MARKS = frozenset("…‥。、，．,.！？!?～〜ー―－-・っッ()（）「」『』《》〈〉【】[]\"'“”")
+
+
+def _kana(character: str) -> bool:
+    return "\u3041" <= character <= "\u309f" or "\u30a0" <= character <= "\u30ff"
+
+
+def _vocalization(text: str) -> bool:
+    """A gasp, a laugh or a cry (``はっ…``, ``ハハッ　ハハッ…``, ``ぐっ…　ぐっ…``): every word at most
+    two kana once its marks are gone. Translations leave these lines out."""
+    words = [
+        "".join(character for character in word if character not in _VOCAL_MARKS)
+        for word in str(text).replace("\u3000", " ").split()
+    ]
+    words = [word for word in words if word]
+    return bool(words) and all(len(word) <= 2 and all(_kana(c) for c in word) for word in words)
 
 
 def _song_line(cue: Cue) -> bool:
@@ -132,12 +175,16 @@ def _head_before_song(cues: Sequence[Cue]) -> tuple[list[int], int | None]:
 
 
 def _head_before_gap(cues: Sequence[Cue]) -> tuple[list[int], int | None]:
-    """The dialogue before the first gap of an opening's length; none when a song line comes
-    first (the song shape decides there)."""
+    """The dialogue before the first gap of an opening's length (music marks before its first
+    line skipped); none when a song line comes after a line (the song shape decides there)."""
     head: list[int] = []
     head_end = 0.0
     for index, (start, end, text) in enumerate(cues):
         if _song_line((start, end, text)):
+            if not head:
+                # A mark over the cold open's own music before its first line (Black Clover
+                # 2nd Season E10: "♬～" 0:02-0:12): the dialogue after it is still the block.
+                continue
             return [], None
         if head and OPENING_GAP_MIN_SECONDS <= start - head_end <= OPENING_GAP_MAX_SECONDS:
             return head, index
@@ -146,6 +193,24 @@ def _head_before_gap(cues: Sequence[Cue]) -> tuple[list[int], int | None]:
         head.append(index)
         head_end = max(head_end, end)
     return [], None
+
+
+def _unstacked(block: Sequence[Cue], cut: Sequence[bool]) -> list[Cue]:
+    """``block`` with the lines its file cut at 0 s (``cut``) back to back before the first line
+    that was not cut, when they run into it (a line that ends before it was not cut)."""
+    result = list(block)
+    limit = next((start for (start, _end, _text), lost in zip(block, cut) if not lost), None)
+    if limit is None:
+        return result
+    for position in reversed(range(len(block))):
+        start, end, line = block[position]
+        if not cut[position] or end <= limit:
+            continue
+        length = end - start
+        limit -= END_GAP_SECONDS
+        result[position] = (limit - length, limit, line)
+        limit -= length
+    return result
 
 
 def _placed_block(
@@ -164,14 +229,18 @@ def _placed_block(
         return None, len(clamped)
     delta = statistics.median(deltas)
     block: list[Cue] = []
+    cut: list[bool] = []
     for index in head:
         start, end, line = cues[index]
+        lost = False
         if index in clamped:
             source_start, source_end = (float(value) for value in times[index])
             if source_start + delta < CLAMPED_START_SECONDS:  # else the map put it there itself
                 start, end = source_start + delta, source_end + delta
+                lost = source_start <= CLAMPED_START_SECONDS
         block.append((start, end, line))
-    return block, len(clamped)
+        cut.append(lost)
+    return _unstacked(block, cut), len(clamped)
 
 
 def _source_shift(
@@ -269,10 +338,15 @@ def check_cold_open(
     # What the lines read now (clamped ones where they are), against the block moved whole.
     text_now, hits_now, reference_now = text(current), hits(current), reference_hits(current)
     lines = len(block)
+    # The lines a translation carries: the track's share is read on them (see above).
+    spoken = [cue for cue in block if not _vocalization(cue[2])]
+    share_lines: list[Cue] = spoken if spoken and len(spoken) < lines else list(block)
+    # Read on fewer lines, the onsets have to be on half the block (the gasps start on breath).
+    share_onsets = MIN_ONSET_SHARE * lines if len(share_lines) < lines else 0.0
 
-    def reference_near(shift: float) -> int:
+    def reference_near(shift: float, among: Sequence[Cue] | None = None) -> int:
         return max(
-            reference_hits(block, shift + near)
+            reference_hits(block if among is None else among, shift + near)
             for near in (-REFERENCE_NEAR_SECONDS, 0.0, REFERENCE_NEAR_SECONDS)
         )
 
@@ -289,6 +363,17 @@ def check_cold_open(
     limit = cues[following][0] + ORDER_TOLERANCE_SECONDS
     first_start = min(start for start, _end, _text in block)
     last_start = max(start for start, _end, _text in block)
+    # The best both witnesses read the block near its current clock: the file's own clock has
+    # to beat that (and only that: it is a clock the block had, not one a search found).
+    current_steps = int(round(MIN_SHIFT_SECONDS / SEARCH_STEP_SECONDS))
+    best_current = (
+        max(
+            hits(block, step * SEARCH_STEP_SECONDS) + reference_near(step * SEARCH_STEP_SECONDS)
+            for step in range(1 - current_steps, current_steps)
+        )
+        if reference_lead is not None
+        else 0
+    )
     best: tuple[tuple[int, float, int, int, float], float, float, int, int, str] | None = None
     source_shift = _source_shift(cues, head, source_times)
     search = TEXT_SEARCH_SECONDS
@@ -297,8 +382,11 @@ def check_cold_open(
     if source_shift is not None:
         search = max(search, min(REFERENCE_SEARCH_SECONDS, abs(source_shift) + SOURCE_CLOCK_WINDOW_SECONDS))
     steps = int(round(search / SEARCH_STEP_SECONDS))
-    for step in range(-steps, steps + 1):
-        shift = step * SEARCH_STEP_SECONDS
+    shifts = [step * SEARCH_STEP_SECONDS for step in range(-steps, steps + 1)]
+    if source_shift is not None and abs(source_shift) <= search:
+        # The file's own clock itself, not only the grid steps around it.
+        shifts.append(round(source_shift, 3))
+    for shift in shifts:
         if abs(shift) < MIN_SHIFT_SECONDS:
             continue
         if last_start + shift > limit or first_start + shift < 0.0:
@@ -311,6 +399,12 @@ def check_cold_open(
             continue
         value = text(block, shift)
         matched = reference_near(shift) if reference_lead is not None else 0
+        shared = (
+            matched
+            if len(share_lines) == lines
+            else (reference_near(shift, share_lines) if reference_lead is not None else 0)
+        )
+        share_ok = shared >= MIN_REFERENCE_SHARE * len(share_lines) and count >= share_onsets
         text_agrees = (
             text_score is not None
             and abs(shift) <= TEXT_SEARCH_SECONDS
@@ -329,9 +423,19 @@ def check_cold_open(
             and abs(shift) >= REFERENCE_MIN_SHIFT_SECONDS
             and count >= REFERENCE_MIN_ONSET_SHARE * lines
             and matched - reference_now >= MIN_REFERENCE_GAIN
-            and matched >= MIN_REFERENCE_SHARE * lines
+            and share_ok
             and (count - hits_now) + (matched - reference_now) >= MIN_COMBINED_GAIN_SHARE * lines
             and count + matched > best_here
+            and (text_score is None or value >= text_now - TEXT_TOLERANCE)
+        ) or (
+            reference_lead is not None
+            and on_source_clock
+            and count - hits_now >= SOURCE_CLOCK_MIN_ONSET_GAIN
+            and count >= SOURCE_CLOCK_REFERENCE_MIN_ONSET_SHARE * lines
+            and matched - reference_now >= MIN_REFERENCE_GAIN
+            and share_ok
+            and (count - hits_now) + (matched - reference_now) >= MIN_COMBINED_GAIN_SHARE * lines
+            and count + matched > best_current
             and (text_score is None or value >= text_now - TEXT_TOLERANCE)
         )
         if not (text_agrees or reference_agrees):
@@ -356,6 +460,7 @@ def check_cold_open(
             "head_kind": "song" if any(_song_line(cue) for cue in cues[head[-1] + 1 : following]) else "gap",
             "reference_hits": reference_now if reference_lead is not None else None,
             "reference_lead_seconds": round(reference_lead, 3) if reference_lead is not None else None,
+            "spoken_lines": len(spoken),
         }
     )
     if best is None:
@@ -366,6 +471,16 @@ def check_cold_open(
     for index, (start, end, line) in zip(head, block):
         cues[index] = (start + shift, end + shift, line)
     marks_moved = 0
+    # The music marks before the block's first line are its own music, on its clock: left
+    # where they were, one moved earlier ran over the first lines (Black Clover 2nd Season E10:
+    # "♬～" 0:04-0:14 over a line moved to 0:12).
+    for index in range(head[0]):
+        start, end, line = cues[index]
+        if not _song_line(cues[index]):
+            continue
+        new_start = max(0.0, start + shift)
+        cues[index] = (new_start, max(new_start + END_MIN_SECONDS, end + shift), line)
+        marks_moved += 1
     if shift > 0.0:
         # Moved later, the block's lines may run into what follows. A dialogue line after
         # the block ends them (the move limit checked only the block's last start). The

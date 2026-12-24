@@ -561,3 +561,19 @@ def test_copies_made_in_one_second_stay_newest_first_after_pruning(tmp_path: Pat
     made = [make_database_snapshot(live, "pre-restore", now=1_800_000_000.0) for _ in range(6)]
     copies = [Path(copy["path"]) for copy in list_database_snapshots(live)]
     assert copies == made[::-1][:3]
+
+
+def test_a_backup_file_holds_no_deleted_rows(tmp_path: Path) -> None:
+    database = _live(tmp_path)
+    with closing(sqlite3.connect(database)) as conn:
+        conn.execute("PRAGMA secure_delete=OFF")
+        rows = [(f"note:{index}", f"deleted-long-ago-{index:04d} " * 40) for index in range(300)]
+        conn.executemany("INSERT INTO state(key,value,updated_at) VALUES(?,?,0)", rows)
+        conn.commit()
+        conn.execute("DELETE FROM state WHERE key LIKE 'note:%'")
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    assert b"deleted-long-ago" in database.read_bytes()
+    archive = _backup(database, tmp_path / "backup.zip")
+    with zipfile.ZipFile(archive) as bundle:
+        assert not any(b"deleted-long-ago" in bundle.read(name) for name in bundle.namelist())

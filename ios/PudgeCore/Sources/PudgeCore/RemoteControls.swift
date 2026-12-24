@@ -15,8 +15,8 @@ public enum VideoNowPlaying {
     /// ±seconds of the lock screen's skip buttons: the double tap's step on the video.
     public static let skipSeconds: Int64 = VideoTaps.stepMs / 1000
 
-    /// The line under the anime's title.
-    public static func subtitle(number: Int) -> String { "Episode \(number)" }
+    /// The line under the anime's title; `label`: "7", or "1–2" for a file with two episodes.
+    public static func subtitle(label: String) -> String { "Episode " + label }
 
     /// A scrub on the lock screen (seconds) as a place in the episode (ms), within it.
     public static func scrubTarget(seconds: Double, durationMs: Int64) -> Int64 {

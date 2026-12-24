@@ -272,7 +272,8 @@ def test_cards_have_no_invented_lines():
         assert "Watched \\(" not in card and "subtitle:" not in card
         assert "now: now)" in card or "now: Date().timeIntervalSince1970)" in card
     assert (
-        "ready: group.episodes.filter { !$0.watched && !media.finishedHere($0) }.map(\\.number)" in grid_card
+        "ready: group.episodes.filter { !$0.watched && !media.finishedHere($0) }"
+        ".flatMap { Array($0.number...$0.lastNumber) }" in grid_card  # a file with two episodes: both
     )
     assert "movie: group.movie == true" in grid_card
     read = source(READ)

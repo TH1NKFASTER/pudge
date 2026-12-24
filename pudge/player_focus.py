@@ -22,6 +22,8 @@ import sys
 import time
 from typing import Any, Callable
 
+from .logging_utils import log_ignored
+
 # A keyboard event this recent made the activation: Cmd+Tab (Pudge is switched to when the
 # Command key goes up).
 KEYBOARD_SECONDS = 0.8
@@ -107,6 +109,7 @@ class PlayerFocus:
             try:
                 known = bool(self._is_descendant(int(pid), self.root_pid))
             except Exception:  # noqa: BLE001 - unknown ancestry: not Pudge's
+                log_ignored()
                 known = False
             self._players[int(pid)] = known
         return known
@@ -138,6 +141,7 @@ class PlayerFocus:
         try:
             keyboard_age, click_age = self._input_ages()
         except Exception:  # noqa: BLE001 - no input timing: leave the window in front
+            log_ignored()
             return False
         if click_age < CLICK_SECONDS or keyboard_age >= KEYBOARD_SECONDS:
             return False  # a click, a Dock click or a swipe: Pudge's window was meant
@@ -169,6 +173,7 @@ class PlayerFocus:
             moved = float(self._gesture_age())
             dock_app = bool(self._dock_app())
         except Exception:  # noqa: BLE001 - no input timing: leave the screen as it is
+            log_ignored()
             pressed, moved, dock_app = 0.0, 0.0, False
         # Closed in the video: a press just after the close is the closing gesture's. Closed
         # behind another app: there was none, and a key or click shortly before the close

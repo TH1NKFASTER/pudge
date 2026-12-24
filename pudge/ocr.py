@@ -372,6 +372,13 @@ def iter_pgs_compositions(path: Path) -> Iterable[tuple[float, Image.Image | Non
             current = None
 
 
+def _recognition_scale(size: tuple[int, int]) -> int:
+    """How much larger Vision gets a picture of text. A window of a Retina screen or a big display
+    has its letters large enough: twice as large it took four times as long for the same text."""
+    longest = max(size)
+    return 1 if longest >= 2000 else 2 if longest >= 900 else 3
+
+
 def _vision_recognize(image: Image.Image) -> str:
     if platform.system() != "Darwin":
         raise OCRUnavailableError("Apple Vision OCR is available only on macOS")
@@ -391,7 +398,7 @@ def _vision_recognize(image: Image.Image) -> str:
     try:
         with objc.autorelease_pool():
             cropped = image.crop(bbox)
-            scale = 2 if max(cropped.size) >= 900 else 3
+            scale = _recognition_scale(cropped.size)
             resized = cropped.resize(
                 (cropped.width * scale, cropped.height * scale),
                 Image.Resampling.LANCZOS,

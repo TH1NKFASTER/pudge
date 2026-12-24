@@ -1,9 +1,9 @@
 import Foundation
 
 /// The iPhone's own way to Jiten or jpdb, with the user's key kept on this device: a tapped
-/// word's meanings and state, and its grade, while the Mac cannot be reached. With the Mac
-/// everything goes through it (one rate limit, one word cache, the review counts before an
-/// episode); grades sent from here are reported to it when it answers again.
+/// word's meanings and state, its grade and adding it to a deck, while the Mac cannot be reached.
+/// With the Mac everything goes through it (one rate limit, one word cache, the review counts
+/// before an episode); what is sent from here is reported to it when it answers again.
 public enum DirectProvider: String, Codable, CaseIterable, Sendable {
     case jiten, jpdb
 
@@ -50,7 +50,7 @@ public enum DirectStudyError: Error, LocalizedError, Equatable {
     }
 }
 
-/// What became of a grade sent from this device.
+/// What became of a grade or an added word sent from this device.
 public enum DirectReviewOutcome: Equatable, Sendable {
     case confirmed
     /// Not sent (no connection, a rate limit): nothing changed, the same grade may go again.
@@ -66,7 +66,7 @@ public struct DirectWord {
     public let detail: WordDetail
     /// Raw states (Jiten's KnownStates, jpdb's card_state); nil when they could not be read.
     public let states: [String]?
-    /// In one of the user's decks (jpdb says; Jiten: unknown).
+    /// In one of the user's decks; nil when the provider did not say.
     public let inDeck: Bool?
 }
 
@@ -105,9 +105,78 @@ public enum DirectStudy {
         }
     }
 
-    /// Jiten's states of the word (jpdb's come with the word).
+    /// Jiten's states of the word and the user's decks it is in, as the Mac asks for them
+    /// (jpdb's come with the word).
     public static func jitenStateRequest(key: String, wordId: Int, readingIndex: Int) -> URLRequest {
-        request("\(jitenAPI)/vocabulary/\(wordId)/\(readingIndex)/known-state", method: "GET", provider: .jiten, key: key)
+        request("\(jitenAPI)/reader/lookup-vocabulary", method: "POST", provider: .jiten, key: key, body: ["words": [[wordId, readingIndex]]])
+    }
+
+    /// Adds the word to a deck with its sentence, as the Mac does (jpdb: "forq" without a deck; its
+    /// sentence is a request of its own).
+    public static func addRequest(_ provider: DirectProvider, key: String, wordId: Int, readingIndex: Int,
+                                  deckId: String, sentence: String, surface: String) -> URLRequest? {
+        switch provider {
+        case .jiten:
+            guard let deck = Int(deckId) else { return nil }
+            var body: [String: Any] = ["wordId": wordId, "readingIndex": readingIndex, "occurrences": 1, "source": "pudge"]
+            if let text = deckSentence(sentence, surface: surface) { body["sentence"] = text }
+            return request("\(jitenAPI)/srs/study-decks/\(deck)/words", method: "POST", provider: .jiten, key: key, body: body)
+        case .jpdb:
+            let deck: Any = Int(deckId) ?? (deckId.isEmpty ? "forq" : deckId)
+            return request("\(jpdbAPI)/deck/add-vocabulary", method: "POST", provider: .jpdb, key: key,
+                           body: ["id": deck, "vocabulary": [[wordId, readingIndex]], "ignore_unknown": true])
+        }
+    }
+
+    /// The sentence shown on the word's card: Jiten takes the word marked, jpdb the plain text.
+    /// nil: none to send (no sentence, or the word is not in it).
+    public static func sentenceRequest(_ provider: DirectProvider, key: String, wordId: Int, readingIndex: Int,
+                                       sentence: String, surface: String) -> URLRequest? {
+        switch provider {
+        case .jiten:
+            guard let marked = markedSentence(sentence, surface: surface) else { return nil }
+            return request("\(jitenAPI)/user/example-sentences/\(wordId)/\(readingIndex)", method: "POST", provider: .jiten, key: key,
+                           body: ["text": marked, "source": "Pudge"])
+        case .jpdb:
+            guard !sentence.isEmpty else { return nil }
+            return request("\(jpdbAPI)/set-card-sentence", method: "POST", provider: .jpdb, key: key,
+                           body: ["vid": wordId, "sid": readingIndex, "sentence": sentence])
+        }
+    }
+
+    // MARK: Sentences (pudge/light_novels.py jiten_deck_sentence, jiten_marked_sentence)
+
+    /// Jiten's limit of a card's sentence; it refuses a word whose sentence is longer.
+    public static let sentenceLimit = 150
+
+    static func deckSentence(_ sentence: String, surface: String) -> String? {
+        guard !sentence.isEmpty else { return nil }
+        if sentence.unicodeScalars.count <= sentenceLimit { return sentence }
+        if let marked = markedSentence(sentence, surface: surface) { return marked.replacingOccurrences(of: "**", with: "") }
+        return String(String.UnicodeScalarView(sentence.unicodeScalars.prefix(sentenceLimit)))
+    }
+
+    /// The sentence with the word marked (**word**), cut around it to the limit; nil when the word
+    /// is not in it (Jiten refuses a sentence without the mark).
+    static func markedSentence(_ sentence: String, surface: String) -> String? {
+        let text = sentence.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let word = surface.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        if text.contains("**") { return text.unicodeScalars.count <= sentenceLimit ? text : nil }
+        let room = sentenceLimit - 4 - word.unicodeScalars.count
+        guard !word.isEmpty, room >= 0, let found = text.range(of: word) else { return nil }
+        var before = Array(text[..<found.lowerBound].unicodeScalars), after = Array(text[found.upperBound...].unicodeScalars)
+        if before.count + after.count > room {
+            var keepBefore = min(before.count, room / 2)
+            let keepAfter = min(after.count, room - keepBefore)
+            keepBefore = min(before.count, room - keepAfter)
+            before = Array(before.suffix(keepBefore)); after = Array(after.prefix(keepAfter))
+        }
+        func string(_ scalars: [Unicode.Scalar]) -> String { String(String.UnicodeScalarView(scalars)) }
+        let lead = String(string(before).drop(while: \.isWhitespace))
+        var tail = string(after)
+        while tail.last?.isWhitespace == true { tail.removeLast() }
+        return "\(lead)**\(word)**\(tail)"
     }
 
     /// A grade: Jiten's rating 1-4 with the attempt as its request id (Jiten drops a repeat),
@@ -165,7 +234,7 @@ public enum DirectStudy {
     // MARK: Answers
 
     /// Jiten's WordDto as the Mac shows it to the phone (pudge/iphone_media.py `_word_view`).
-    public static func jitenWord(_ data: Data, wordId: Int, readingIndex: Int, surface: String, states: [String]?) throws -> WordDetail {
+    public static func jitenWord(_ data: Data, wordId: Int, readingIndex: Int, surface: String, states: [String]?, inDeck: Bool? = nil) throws -> WordDetail {
         guard var payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { throw DirectStudyError.invalid }
         for key in ["data", "word"] { if let inner = payload[key] as? [String: Any] { payload = inner } }
         var meanings: [String] = []
@@ -194,16 +263,25 @@ public enum DirectStudy {
         let spelling = (payload["spelling"] as? String) ?? (payload["wordTextPlain"] as? String) ?? surface
         let reading = rubyKana((payload["reading"] as? String) ?? readings.first ?? "")
         let known = states ?? []
-        let state = wordState(known, inDeck: nil)
+        let state = wordState(known, inDeck: inDeck)
         return WordDetail(wordId: wordId, readingIndex: readingIndex, spelling: spelling, reading: reading,
                           readings: Array(readings.prefix(6)), meanings: Array(meanings.filter { !$0.isEmpty }.prefix(12)),
                           state: code(state), stateLabel: state == "due" ? "Due" : jitenLabel(known),
-                          frequencyRank: frequencyRank(payload, readingIndex: readingIndex), inDeck: nil, complete: true)
+                          frequencyRank: frequencyRank(payload, readingIndex: readingIndex), inDeck: inDeck, complete: true)
     }
 
-    /// Jiten's known-state answer: KnownState values or names, as lowercase names.
-    public static func jitenStates(_ data: Data) -> [String]? {
-        guard let rows = (try? JSONSerialization.jsonObject(with: data)) as? [Any] else { return nil }
+    /// Jiten's answer about one word (reader/lookup-vocabulary): its states, and whether it is in
+    /// one of the user's decks (nil: Jiten did not say).
+    public static func jitenLookup(_ data: Data) -> (states: [String], inDeck: Bool?)? {
+        guard let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let rows = payload["result"] as? [Any], rows.count == 1, let states = jitenStates(rows[0]) else { return nil }
+        let decks = (payload["decks"] as? [Any]).flatMap { $0.count == 1 ? $0[0] as? [Any] : nil }
+        return (states, decks.map { !$0.isEmpty })
+    }
+
+    /// KnownState values or names, as lowercase names.
+    static func jitenStates(_ value: Any) -> [String]? {
+        guard let rows = value as? [Any] else { return nil }
         var result: [String] = []
         for value in rows {
             var name = ""
@@ -315,7 +393,9 @@ public enum DirectStudy {
 
     /// The word's new state row for every text on screen (`token_flags`): the reader's furigana
     /// and mark bits of the word are kept (they follow the Mac's settings), the rest is its state.
+    /// Without an answer about its decks (Jiten's known-state has none) what was known stays.
     public static func row(wordId: Int, readingIndex: Int, states: [String], inDeck: Bool?, provider: DirectProvider, keeping flags: Int) -> StudyStateRow {
+        let inDeck = inDeck ?? StudyToken(start: 0, end: 0, wordId: wordId, readingIndex: readingIndex, state: 0, flags: flags).inDeck
         let state = provider == .jpdb ? jpdbState(states, inDeck: inDeck ?? true) : wordState(states, inDeck: inDeck)
         let raw = Set(states.map { $0.lowercased() })
         let names = Set(states.map(canonical))
@@ -324,12 +404,26 @@ public enum DirectStudy {
         let jiten = jitenPriority.first { names.contains($0) }.flatMap { jitenOrder.firstIndex(of: $0) } ?? 0
         let readerIndex = ReaderLook.wordStates.firstIndex(of: state).map { $0 + 1 } ?? 0
         let mature = raw.isDisjoint(with: ["mature", "mastered", "never-forget", "known"]) ? 0 : 4
-        let value = (flags & 3) | mature | ((jiten + 1) << 3) | (readerIndex << 7)
+        let deck = inDeck.map { StudyToken.deckKnownFlag | ($0 ? StudyToken.inDeckFlag : 0) } ?? 0
+        let value = (flags & 3) | mature | ((jiten + 1) << 3) | (readerIndex << 7) | deck
         return StudyStateRow(wordId: wordId, readingIndex: readingIndex, state: code(state), flags: value)
     }
 }
 
-/// Lookups and grades with the user's key (tests pass their own session).
+extension URLError {
+    /// The request never reached a server: nothing was changed there.
+    public var nothingSent: Bool {
+        switch code {
+        case .notConnectedToInternet, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed, .dataNotAllowed,
+             .internationalRoamingOff, .callIsActive, .secureConnectionFailed, .appTransportSecurityRequiresSecureConnection:
+            return true
+        default:
+            return false
+        }
+    }
+}
+
+/// Lookups, grades and added words with the user's key (tests pass their own session).
 public struct DirectStudyClient {
     public let provider: DirectProvider
     let key: String
@@ -365,14 +459,40 @@ public struct DirectStudyClient {
             do { try Self.checked(response, provider: provider) }
             catch DirectStudyError.notFound { return DirectWord(detail: Self.missing(wordId, readingIndex, surface), states: nil, inDeck: nil) }
             // The state is a second request; without it the card still shows its meanings.
-            var states: [String]?
-            if let answer = try? await session.data(for: DirectStudy.jitenStateRequest(key: key, wordId: wordId, readingIndex: readingIndex)),
-               (try? Self.checked(answer.1, provider: provider)) != nil {
-                states = DirectStudy.jitenStates(answer.0)
-            }
-            let detail = try DirectStudy.jitenWord(data, wordId: wordId, readingIndex: readingIndex, surface: surface, states: states)
-            return DirectWord(detail: detail, states: states, inDeck: nil)
+            let known = await jitenState(wordId, readingIndex)
+            let detail = try DirectStudy.jitenWord(data, wordId: wordId, readingIndex: readingIndex, surface: surface,
+                                                   states: known?.states, inDeck: known?.inDeck)
+            return DirectWord(detail: detail, states: known?.states, inDeck: known?.inDeck)
         }
+    }
+
+    private func jitenState(_ wordId: Int, _ readingIndex: Int) async -> (states: [String], inDeck: Bool?)? {
+        guard let answer = try? await session.data(for: DirectStudy.jitenStateRequest(key: key, wordId: wordId, readingIndex: readingIndex)),
+              (try? Self.checked(answer.1, provider: provider)) != nil else { return nil }
+        return DirectStudy.jitenLookup(answer.0)
+    }
+
+    /// Whether the word is in one of the user's decks now (nil: no answer).
+    public func inDeck(_ wordId: Int, _ readingIndex: Int) async -> Bool? {
+        switch provider {
+        case .jiten: return await jitenState(wordId, readingIndex)?.inDeck
+        case .jpdb: return (try? await word(wordId, readingIndex, surface: ""))?.inDeck
+        }
+    }
+
+    /// Adds the word to a deck, once; then its sentence for the card, best effort (`cardSentence`:
+    /// Jiten keeps one with the word marked, as the Mac sends for manga and subtitle lines).
+    public func add(wordId: Int, readingIndex: Int, deckId: String, sentence: String, surface: String, cardSentence: Bool) async -> DirectReviewOutcome {
+        guard let request = DirectStudy.addRequest(provider, key: key, wordId: wordId, readingIndex: readingIndex,
+                                                   deckId: deckId, sentence: sentence, surface: surface) else {
+            return .failed("Choose a \(provider.title) deck first.")
+        }
+        let outcome = await send(request, what: "word")
+        if outcome == .confirmed, cardSentence || provider == .jpdb,
+           let extra = DirectStudy.sentenceRequest(provider, key: key, wordId: wordId, readingIndex: readingIndex, sentence: sentence, surface: surface) {
+            _ = await send(extra, what: "sentence")
+        }
+        return outcome
     }
 
     static func missing(_ wordId: Int, _ readingIndex: Int, _ surface: String) -> WordDetail {
@@ -384,20 +504,19 @@ public struct DirectStudyClient {
     /// dropped connection) is "unknown" and never retried by itself.
     public func review(wordId: Int, readingIndex: Int, grade: String, attemptId: String) async -> DirectReviewOutcome {
         guard let wire = DirectStudy.wire(grade, provider: provider) else { return .failed("\(provider.title) has no grade “\(grade)”.") }
-        let request = DirectStudy.reviewRequest(provider, key: key, wordId: wordId, readingIndex: readingIndex, wire: wire, attemptId: attemptId)
+        return await send(DirectStudy.reviewRequest(provider, key: key, wordId: wordId, readingIndex: readingIndex, wire: wire, attemptId: attemptId),
+                          what: "grade")
+    }
+
+    /// One change at the provider, sent once, and what became of it.
+    private func send(_ request: URLRequest, what: String) async -> DirectReviewOutcome {
         let response: URLResponse
         let body: Data
         do { (body, response) = try await session.data(for: request) }
-        catch let error as URLError {
-            switch error.code {
-            case .notConnectedToInternet, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed, .dataNotAllowed,
-                 .internationalRoamingOff, .callIsActive, .secureConnectionFailed, .appTransportSecurityRequiresSecureConnection:
-                return .notSent("No connection to \(provider.title): not sent. Try again when online.")
-            default:
-                return .unknown("No answer from \(provider.title). The grade may or may not be saved — check before trying again.")
-            }
+        catch let error as URLError where error.nothingSent {
+            return .notSent("No connection to \(provider.title): not sent. Try again when online.")
         } catch {
-            return .unknown("No answer from \(provider.title). The grade may or may not be saved — check before trying again.")
+            return .unknown("No answer from \(provider.title). The \(what) may or may not be saved — check before trying again.")
         }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         switch status {
@@ -405,14 +524,22 @@ public struct DirectStudyClient {
             // Jiten can say no in a 200 (the Mac counts that as refused, not as a grade).
             if let answer = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any],
                let refusal = answer["error_message"] as? String, !refusal.isEmpty {
-                return .failed("\(provider.title) refused the grade: \(refusal)")
+                return .failed("\(provider.title) refused the \(what): \(refusal)")
             }
             return .confirmed
-        case 408, 500...: return .unknown("\(provider.title) answered HTTP \(status). The grade may or may not be saved — check before trying again.")
+        case 408, 500...: return .unknown("\(provider.title) answered HTTP \(status). The \(what) may or may not be saved — check before trying again.")
         case 429: return .notSent("\(provider.title) asks to wait: not sent. Try again in a minute.")
         case 401, 403: return .failed(DirectStudyError.rejectedKey(provider).errorDescription ?? "")
-        default: return .failed("\(provider.title) refused the grade (HTTP \(status)).")
+        default: return .failed("\(provider.title) refused the \(what) (HTTP \(status)\(Self.reason(body).map { ": " + $0 } ?? "")).")
         }
+    }
+
+    /// Why a request was refused, when the answer says (a bare JSON string, or a problem's detail or title).
+    static func reason(_ body: Data) -> String? {
+        let value = try? JSONSerialization.jsonObject(with: body, options: [.fragmentsAllowed])
+        let row = value as? [String: Any]
+        let text = value as? String ?? row?["error_message"] as? String ?? row?["detail"] as? String ?? row?["title"] as? String
+        return text.flatMap { $0.isEmpty ? nil : String($0.prefix(200)) }
     }
 
     /// The key works (Settings → Check).

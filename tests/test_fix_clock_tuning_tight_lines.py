@@ -11,6 +11,8 @@ Invented timings only.
 
 from __future__ import annotations
 
+import random
+
 from pudge.subtitles.timeline_alignment import (
     _fine_tune_segment_offsets,
     _recheck_cold_start_after_tuning,
@@ -44,13 +46,20 @@ def test_a_clock_that_puts_far_more_lines_in_place_is_tuned() -> None:
     assert tuned[0]["offset_seconds"] == TRUE_CLOCK
 
 
-def test_losing_many_neighbours_still_refuses_the_move() -> None:
+def test_lines_that_lose_a_wrong_neighbour_do_not_hold_the_others() -> None:
     source, reference = _lines()
-    # Every 8th line only has the unrelated neighbour: one in eight lost at 1.5 s.
+    # Every 8th line only has the unrelated neighbour, within 1.5 s of the wrong clock alone: no
+    # reason to leave the other seven 0.65 s late.
     reference = sorted(onset + (2.3 if index % 8 == 7 else TRUE_CLOCK) for index, onset in enumerate(source))
     tuned, diagnostics = _fine_tune_segment_offsets([_segment(WINDOW_CLOCK)], [], source, reference)
-    assert diagnostics[0]["applied"] is False
+    assert diagnostics[0]["applied"] is True and diagnostics[0]["pass"] == "own_lines"
+    assert tuned[0]["offset_seconds"] == TRUE_CLOCK
+    # Where the lines share no clock, nothing moves.
+    rng = random.Random(3)
+    reference = sorted(onset + rng.uniform(-2.4, 2.4) for onset in source)
+    tuned, diagnostics = _fine_tune_segment_offsets([_segment(WINDOW_CLOCK)], [], source, reference)
     assert tuned[0]["offset_seconds"] == WINDOW_CLOCK
+    assert not any(row["applied"] for row in diagnostics)
 
 
 def test_the_cold_open_takes_the_tuned_clock_when_it_fits_its_lines() -> None:

@@ -42,3 +42,22 @@ def test_when_mpv_cannot_come_to_the_front_the_card_says_it_is_open(page) -> Non
     result = _click_running_card(page, False)
     assert result.value["toasts"] == ["Video is already open"]
     assert result.calls_of("play") == []
+
+
+def test_a_press_that_began_elsewhere_does_not_start_the_episode(page) -> None:
+    """Selecting text or dragging from beside a card and letting go over it played the episode."""
+    result = page.run(
+        """
+        renderCurrent();
+        const at = (selector, type) => __fire(selector, type, {button: 0, bubbles: true}, 'PointerEvent');
+        const plays = () => __apiCalls.filter(call => call.name === 'play').length;
+        await at('#pageTitle', 'pointerdown');
+        await at('[data-continue-card="1"] .airing-meta', 'pointerup'); await __tick(50);
+        const dragged = plays();
+        await at('[data-continue-card="1"]', 'pointerdown');
+        await at('[data-continue-card="1"] .airing-meta', 'pointerup'); await __tick(50);
+        return {dragged, clicked: plays()};
+        """,
+        state={"home": {"continue_watching": [CARD]}},
+    )
+    assert result.value == {"dragged": 0, "clicked": 1}

@@ -141,10 +141,11 @@ def test_the_subtitle_line_takes_touches_only_on_its_text() -> None:
 
 def test_phone_downloads_go_nearest_to_the_next_episode_first() -> None:
     media = _flat(MEDIA, "func downloadAll(_ items: [EpisodeItem]) {", "/// Live Jiten states")
-    assert "EpisodeDownloadOrder.arrange(waiting, mediaId: { $0.mediaId }, number: { $0.number }," in media
-    assert "let running = idle ? [] : [videoQueue[0]]" in media
+    assert "EpisodeDownloadOrder.arrange(others, mediaId: { $0.mediaId }, number: { $0.number }," in media
+    assert "running: line.first.map { videoJobs[$0.id] != nil } ?? false, tapped: chosen" in media
     # One at a time: the loop downloads the queue's first, then the next.
-    assert "while let next = videoQueue.first {" in media and "await download(next)" in media
+    assert "while queueLoop == loop, let next = videoQueue.first {" in media
+    assert "await download(next, quality: entry?.quality)" in media
     assert "EpisodeDownloadOrder.nextToWatch(watched)" in media
     assert "public enum EpisodeDownloadOrder {" in _flat(POLISH)
 

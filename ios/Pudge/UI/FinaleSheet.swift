@@ -45,7 +45,7 @@ final class AnimeFinaleModel: ObservableObject {
         guard let mediaId = item.mediaId, mediaId > 0, waiting[item.id] == nil else { return }
         let group = media.animeGroups.first { $0.mediaId == mediaId }
         let total = group?.total ?? media.macHomeCard(mediaId)?.total
-        guard let guess = AnimeFinaleRule.local(mediaId: mediaId, title: group?.title ?? item.title, number: item.number,
+        guard let guess = AnimeFinaleRule.local(mediaId: mediaId, title: group?.title ?? item.title, number: item.lastNumber,
                                                 total: total, movie: group?.movie) else { return }
         waiting[item.id] = guess
         AppLog.write("video", "episode \(item.id) ends \(mediaId) here (\(guess.kind)): the score wheel after the player")
@@ -66,7 +66,7 @@ final class AnimeFinaleModel: ObservableObject {
         let local = media.localEpisodes[id]
         let listed = media.episodes.first { $0.id == id }
         guard let mediaId = local?.mediaId ?? listed?.mediaId, mediaId > 0 else { return }
-        let number = local?.number ?? listed?.number ?? 0
+        let number = local?.lastNumber ?? listed?.lastNumber ?? 0
         let group = media.animeGroups.first { $0.mediaId == mediaId }
         let total = group?.total ?? media.macHomeCard(mediaId)?.total
         guard AnimeFinaleRule.local(mediaId: mediaId, title: group?.title ?? "", number: number,

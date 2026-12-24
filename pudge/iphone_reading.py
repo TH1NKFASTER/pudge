@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Any
 
 from .fsutil import remove_stale_temporaries, temporary_sibling
+from .logging_utils import log_ignored
 
 MAGIC = b"PUDGEPK1"
 FORMAT = 1
@@ -118,6 +119,9 @@ class ReadingPackages:
     """Background preparation of light-novel and manga packages for the phone."""
 
     KINDS = ("ln", "manga", "manga-ocr")
+    # Ends the revision of a package whose text could not be split into words now (Jiten or
+    # jpdb did not answer): the phone gets it as it is and asks again at its next update check.
+    NO_WORDS = "-nowords"
 
     def __init__(self, media: Any) -> None:
         self.media = media
@@ -137,6 +141,12 @@ class ReadingPackages:
         key = f"{kind}:{item}"
         prepared = self._prepared(key, revision)
         job = dict(self.jobs.get(key) or {})
+        if prepared is None and job.get("state") != "preparing":
+            # Its revision was not looked for: the finished package was reported as "idle", so the
+            # phone asked for it again for ever and the Mac packed the volume again every time.
+            prepared = self._prepared(key, revision + self.NO_WORDS)
+            if prepared:
+                revision += self.NO_WORDS
         if job.get("state") != "preparing" and job.get("revision") != revision:
             job = {}  # a finished job for an older version of the volume
         value: dict[str, Any] = {
@@ -222,6 +232,7 @@ class ReadingPackages:
                                 chunk,
                             ).fetchone()[0]
                 except Exception:  # noqa: BLE001 - no reader cache yet
+                    log_ignored()
                     parsed = 0
                 # The provider whose word IDs the volume carries (Jiten keeps its old revision).
                 provider = [] if namespace == "jiten" else [f"ns:{namespace}"]
@@ -256,6 +267,8 @@ class ReadingPackages:
         ocr = self.ocr_status(item)
         namespace = self.media._study_namespace()
         provider = [] if namespace == "jiten" else [f"ns:{namespace}"]
+        if not self._words_available():
+            provider = ["no-words"]  # set up later: another revision, the words then come along
         ocr_revision = digest("ocr", *ocr["fingerprint"], *provider, of="manga") if ocr["complete"] else ""
         revision = (
             (ocr_revision or digest("ocr-missing")) if kind == "manga-ocr" else digest(pages, ocr_revision)
@@ -266,6 +279,16 @@ class ReadingPackages:
             "ocrRevision": ocr_revision,
             "ocrComplete": ocr["complete"],
         }
+
+    def _words_available(self) -> bool:
+        """Jiten (its key) or jpdb is set up: without one no text is ever split into words."""
+        if self.media._study_namespace() != "jiten":
+            return True
+        try:
+            return bool(str(self.media.api.light_novels.settings().jiten_api_key or "").strip())
+        except Exception:  # noqa: BLE001 - no reader service yet
+            log_ignored()
+            return False
 
     # -------------------------------------------------------------------- OCR
     def ocr_status(self, item: int) -> dict[str, Any]:
@@ -282,7 +305,7 @@ class ReadingPackages:
             # The OCR's own generation/revision change when pages are redone or corrected.
             fingerprint = (*api.manga._ocr_context(item), done)
         except Exception:  # noqa: BLE001 - older OCR store: the page count is enough
-            pass
+            log_ignored()
         return {
             "complete": complete,
             "running": running,
@@ -423,7 +446,8 @@ class ReadingPackages:
             revisions = self.revisions(kind, item)
             revision = revisions["revision"]
             if description.pop("_withoutWords", False):
-                revision = f"{revision}-nowords"
+                revision += self.NO_WORDS
+                revisions["ocrRevision"] += self.NO_WORDS  # what the phone's update check compares
             description = {**{k: v for k, v in revisions.items() if k != "revision"}, **description}
             writer.add(
                 "package.json",
@@ -465,9 +489,14 @@ class ReadingPackages:
             }
 
     def _prune(self) -> None:
-        files = sorted(self.folder.glob("*.pudgepkg"), key=lambda path: path.stat().st_mtime, reverse=True)
-        for path in files[_KEEP:]:
-            if time.time() - path.stat().st_mtime > _KEEP_SECONDS:
+        # By its last use: one a phone downloads for hours (or goes on with after a cut) was as old
+        # as its packing, went when seven more were packed, and began again from another package.
+        used = {
+            path: max(path.stat().st_mtime, self.media.last_sent(path))
+            for path in self.folder.glob("*.pudgepkg")
+        }
+        for path in sorted(used, key=used.__getitem__, reverse=True)[_KEEP:]:
+            if time.time() - used[path] > _KEEP_SECONDS:
                 path.unlink(missing_ok=True)
         # Packages cut off by a quit or crash (a volume's package can be hundreds of MB):
         # the finished-package temporary and the data a writer was still collecting.
@@ -503,13 +532,14 @@ class ReadingPackages:
             try:
                 data, _kind = media.ln_image(name)
             except Exception:  # noqa: BLE001 - a missing illustration shows its placeholder
+                log_ignored()
                 continue
             writer.add(f"image-{name}", data)
             kept.append(name)
         try:
             writer.add("cover.jpg", media.cover("ln", book_id)[0])
         except Exception:  # noqa: BLE001 - no cover
-            pass
+            log_ignored()
         description = {"title": book["title"], "book": book, "item": item, "images": kept}
         if without_words:
             # The package is partial: once these chapters are parsed, the revision
@@ -569,6 +599,7 @@ class ReadingPackages:
                         with jiten_client.background_requests():
                             parse(digest)
                     except Exception:  # noqa: BLE001 - tried again after the next delay
+                        log_ignored()
                         left.append(digest)
                 pending = left
                 if not pending:
@@ -596,7 +627,7 @@ class ReadingPackages:
         try:
             writer.add("cover.jpg", media.cover("manga", book_id)[0])
         except Exception:  # noqa: BLE001 - no cover
-            pass
+            log_ignored()
         description: dict[str, Any] = {"title": item["title"], "item": item, "pages": names, "ocr": complete}
         if without_words:
             description["_withoutWords"] = True
@@ -610,7 +641,7 @@ class ReadingPackages:
             if spreads.get("alignment"):
                 description["alignment"] = spreads["alignment"]
         except Exception:  # noqa: BLE001 - the phone then reads the shapes from the files
-            pass
+            log_ignored()
         return description
 
     def _manga_ocr(self, book_id: int, writer: PackageWriter, progress: Any) -> dict[str, Any]:
@@ -624,8 +655,7 @@ class ReadingPackages:
 
     def _ocr_files(self, book_id: int, total: int, writer: PackageWriter, progress: Any) -> bool:
         """text-<n>.json for every page and parsed.json (each text box split into words once).
-        True when the text could not be split into words (the provider failed): the package
-        then carries another revision, so a later update check packs it again with words."""
+        True when the provider did not split the text into words now (``NO_WORDS``)."""
         media = self.media
         texts: list[str] = []
         seen: set[str] = set()
@@ -640,4 +670,4 @@ class ReadingPackages:
         views = media.parse_lines(texts)
         parsed = [{"text": text, "paragraphs": [view]} for text, view in zip(texts, views or [])]
         writer.add("parsed.json", _json({"items": parsed}))
-        return bool(texts) and views is None
+        return bool(texts) and views is None and self._words_available()

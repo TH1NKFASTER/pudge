@@ -142,7 +142,7 @@ def test_exact_numbered_episode_strong_clock_still_requires_very_high_activity(
 
     # Stop immediately after proving the strict shortcut did not activate.
     monkeypatch.setattr(
-        "pudge.syncing.prepare_speech_reference",
+        "pudge.syncing.optimize_subtitle",
         lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("no shortcut")),
     )
 

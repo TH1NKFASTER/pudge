@@ -208,8 +208,11 @@ def test_alignment_made_by_the_earlier_clock_is_rebuilt(
     assert audio.alignment_status(ln_id) == {"status": "not_prepared", "ready": False}
     assert not current_path.exists()
 
-    # The same alignment without that revision mark is adopted (copied to the current path).
+    # Nor is one without a mark, older still. One of the present clock under another name (the
+    # EPUB was read again) is adopted, copied to the current path.
     _cache(audio, audio_id, chapters, old_path, None)
+    assert audio.alignment_status(ln_id)["ready"] is False
+    _cache(audio, audio_id, chapters, old_path, audiobooks._READING_AUDIO_ALIGNMENT_REVISION)
     status = audio.alignment_status(ln_id)
     assert status["ready"] is True and status["matched_chapters"] == 2
     assert current_path.is_file()

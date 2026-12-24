@@ -107,9 +107,9 @@ def subtitle_library(tmp_path, monkeypatch):
     import subprocess
     from types import SimpleNamespace
 
-    import pudge.manager as manager_module
+    from pudge import prepare_worker
 
     monkeypatch.setattr(
-        manager_module, "subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": Preparation})
+        prepare_worker, "subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": Preparation})
     )
     return manager, video, commands

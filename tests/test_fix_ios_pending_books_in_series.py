@@ -31,8 +31,13 @@ def test_pending_volumes_are_grouped_with_their_series() -> None:
         not in screen
     )
     series = _between(library, "struct BookSeriesScreen: View", "enum BookCoverImages")
+    # In the series' own order: volume 2 stands between 1 and 3 also while it is only on the Mac.
     assert (
-        "ForEach(pending) { item in PendingBookCard(model: model, item: item, inSeries: true, width: layout.card) }"
+        "return (books.map(Volume.book) + pending.map(Volume.pending)).sorted { $0.place < $1.place }"
+        in series
+    )
+    assert (
+        "case .pending(let item): PendingBookCard(model: model, item: item, inSeries: true, width: layout.card)"
         in series
     )
     card = _between(library, "struct BookSeriesCard: View", "struct PendingSeriesCard: View")
@@ -41,7 +46,7 @@ def test_pending_volumes_are_grouped_with_their_series() -> None:
 
 def test_a_pending_book_shows_its_volume_first_and_its_cover() -> None:
     library = source(LIBRARY)
-    card = _between(library, "struct PendingBookCard: View", "struct PendingBookCover: View")
+    card = _between(library, "struct PendingBookCard: View", "struct PendingBookScreen: View")
     assert '"Vol. \\($0) · \\(item.seriesTitle ?? item.title)"' in card and '"Volume \\($0)"' in card
     assert (
         "PendingBookCover(store: model.store, cover: item.cover, generation: model.coverGeneration)" in card

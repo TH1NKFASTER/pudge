@@ -67,13 +67,34 @@ class _Service:
 
 
 class _UnreadablePath:
-    """A verified resource whose file the system no longer lets Pudge open."""
+    """A verified resource whose file the system no longer lets Pudge read (``opens``: from the
+    first byte on, or not even open)."""
 
-    def stat(self):
-        return SimpleNamespace(st_size=4096)
+    def __init__(self, path, *, opens: bool) -> None:
+        path.write_bytes(b"x" * 4096)
+        self.path, self.opens = path, opens
 
     def open(self, mode="r"):
-        raise PermissionError(errno.EACCES, "Permission denied", "/Volumes/Library/episode.mp4")
+        if not self.opens:
+            raise PermissionError(errno.EACCES, "Permission denied", "/Volumes/Library/episode.mp4")
+        handle = self.path.open(mode)
+
+        def refuse(_count):
+            raise PermissionError(errno.EPERM, "Operation not permitted", "/Volumes/Library/episode.mp4")
+
+        return _Handle(handle, refuse)
+
+
+class _Handle:
+    def __init__(self, handle, read) -> None:
+        self.handle, self.read = handle, read
+        self.fileno, self.seek = handle.fileno, handle.seek
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.handle.close()
 
 
 @pytest.fixture
@@ -133,8 +154,14 @@ def test_a_resource_the_mac_may_not_read_is_answered_503(serve) -> None:
     assert body == {"error": "Storage or network unavailable"}
 
 
-def test_a_refused_file_after_its_headers_adds_no_second_answer(serve) -> None:
-    server = serve(_Service(resource=_UnreadablePath()))
+def test_a_file_that_does_not_open_is_an_error_not_a_broken_download(serve, tmp_path) -> None:
+    server = serve(_Service(resource=_UnreadablePath(tmp_path / "episode.mp4", opens=False)))
+    status, body = _get(server, f"/api/v2/resources/{RESOURCE}/content?sha256={SHA}")
+    assert (status, body) == (503, {"error": "Storage or network unavailable"})
+
+
+def test_a_refused_file_after_its_headers_adds_no_second_answer(serve, tmp_path) -> None:
+    server = serve(_Service(resource=_UnreadablePath(tmp_path / "episode.mp4", opens=True)))
     with socket.create_connection(("127.0.0.1", server.server_port), timeout=10) as client:
         client.sendall(
             (

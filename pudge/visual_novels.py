@@ -19,6 +19,7 @@ from PIL import Image, ImageOps, ImageStat
 
 from .ocr import _vision_recognize
 from .i18n import err
+from .logging_utils import log_ignored
 
 
 # PyObjC resolves Quartz functions lazily on first use, and two threads resolving the same
@@ -34,6 +35,7 @@ def _quartz_function(quartz: Any, name: str) -> Any:
             try:
                 return getattr(quartz, name, None)
             except Exception:  # noqa: BLE001 - a lookup race or a missing symbol: try once more, then none
+                log_ignored()
                 continue
     return None
 
@@ -70,6 +72,7 @@ def _property(obj: Any, name: str, default: Any = None) -> Any:
         value = getattr(obj, name)
         return value() if callable(value) else value
     except Exception:
+        log_ignored()
         return default
 
 
@@ -82,6 +85,7 @@ def _rect(frame: Any) -> tuple[float, float, float, float]:
             float(frame.size.height),
         )
     except Exception:
+        log_ignored()
         return (0.0, 0.0, 0.0, 0.0)
 
 
@@ -180,6 +184,7 @@ class VisualNovelService:
         try:
             return bool(preflight())
         except Exception:
+            log_ignored()
             return None
 
     @staticmethod
@@ -189,6 +194,7 @@ class VisualNovelService:
         try:
             description = error.localizedDescription()
         except Exception:
+            log_ignored()
             description = ""
         return str(description or error).strip()
 
@@ -202,6 +208,7 @@ class VisualNovelService:
         try:
             raw_code = int(error.code())
         except Exception:
+            log_ignored()
             try:
                 raw_code = int(getattr(error, "code", None))
             except (TypeError, ValueError):
@@ -485,6 +492,7 @@ class VisualNovelService:
             try:
                 paused = bool(pause[1]())
             except Exception:
+                log_ignored()
                 paused = False
         with self._lock:
             if generation == self._generation:
@@ -607,6 +615,7 @@ class VisualNovelService:
                 value = getattr(error, name, None)
                 return value() if callable(value) else value
             except Exception:
+                log_ignored()
                 return None
 
         identity = {"pid": os.getpid(), "executable": sys.executable, "bundle_id": ""}
@@ -620,7 +629,7 @@ class VisualNovelService:
             executable_url = NSRunningApplication.currentApplication().executableURL()
             identity["native_executable"] = str(executable_url.path() or "") if executable_url else ""
         except Exception:
-            pass
+            log_ignored()
         diagnostic = {
             "phase": phase,
             "domain": str(field("domain") or ""),
@@ -702,6 +711,7 @@ class VisualNovelService:
             try:
                 candidate_id = int(window.windowID())
             except Exception:
+                log_ignored()
                 continue
             if candidate_id == int(window_id):
                 target = window
@@ -774,6 +784,7 @@ class VisualNovelService:
                     selected = window
                     break
             except Exception:
+                log_ignored()
                 continue
         if selected is None:
             raise VisualNovelError(err("vn.windowGone"), code="window_unavailable")
@@ -835,6 +846,7 @@ class VisualNovelService:
         try:
             counts = dict(stream_source.frame_counts()) if stream_source is not None else {}
         except Exception:
+            log_ignored()
             counts = {}
         with self._lock:
             if generation == self._generation:
@@ -929,6 +941,7 @@ class VisualNovelService:
         try:
             point_scale = max(1.0, float(scale_getter())) if scale_getter is not None else 1.0
         except Exception:
+            log_ignored()
             point_scale = 1.0
         width = max(1, int(round(float(frame.size.width) * point_scale)))
         height = max(1, int(round(float(frame.size.height) * point_scale)))

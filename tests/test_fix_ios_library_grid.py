@@ -84,7 +84,7 @@ def test_anime_cards_keep_every_row_action() -> None:
     for action in (
         "launcher.start(local, media: media)",  # play / continue a downloaded episode
         "launcher.watch(item, media: media)",  # watch from the Mac
-        "Task { await media.download(item) }",
+        "media.downloadNext(item)",
         "media.cancelDownload(item.id)",
         "media.cancelStream(item.id)",
         "media.downloadAll(missing)",

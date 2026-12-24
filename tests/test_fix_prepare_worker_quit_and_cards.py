@@ -24,10 +24,10 @@ import pytest
 from pudge import cli
 from pudge.config import AppConfig
 from pudge.filename import parse_anime_filename
-from pudge.manager import SUBTITLE_RETRY_EXHAUSTED
 from pudge.manager_models import LibraryAnime, LibraryEpisode
 from pudge.process_cleanup import OwnedProcessTree
 from pudge.providers.jimaku import JimakuClient
+from pudge.subtitle_retry import RETRY_EXHAUSTED
 import test_fix_subtitle_job_retries as retries
 from test_fix_subtitle_job_retries import _due_again, _episode, _job, _run
 
@@ -99,7 +99,7 @@ def test_agent_stopped_by_launchd_stops_the_prepare_worker_group(tmp_path: Path)
         f"""
         import subprocess, sys
         from pathlib import Path
-        import pudge.manager as manager_module
+        from pudge import prepare_worker
         from pudge.agent import _exit_on_sigterm
         from pudge.config import AppConfig
         from pudge.manager import AnimeManager
@@ -124,7 +124,7 @@ def test_agent_stopped_by_launchd_stops_the_prepare_worker_group(tmp_path: Path)
         def popen(command, **kwargs):  # the real worker, as a long sleep with a child
             return real([sys.executable, "-c", {WORKER!r}, {str(pid_file)!r}], **kwargs)
 
-        manager_module.subprocess.Popen = popen
+        prepare_worker.subprocess.Popen = popen
         _exit_on_sigterm()
         manager.process_subtitle_jobs(limit=1, wait_for_slot=True)
         """
@@ -193,10 +193,10 @@ def test_the_keeps_failing_card_shows_although_another_file_comes_first(tmp_path
     with db.connect() as conn:
         conn.execute(
             "UPDATE subtitle_jobs SET state='needs_action',action_code=? WHERE video_path=?",
-            (SUBTITLE_RETRY_EXHAUSTED, str(failing)),
+            (RETRY_EXHAUSTED, str(failing)),
         )
     [card] = api.get_state()["home"]["needs_action"]
-    assert card["action_code"] == SUBTITLE_RETRY_EXHAUSTED and card["local"]["video_path"] == str(failing)
+    assert card["action_code"] == RETRY_EXHAUSTED and card["local"]["video_path"] == str(failing)
 
 
 def _ttl_for(monkeypatch, tmp_path: Path, status: str | None) -> float:
@@ -241,7 +241,7 @@ def test_the_manager_passes_the_airing_status(tmp_path: Path, api, child, monkey
     child.result = (4, "PREPARE_STATUS=waiting_subtitles\n", "")
     commands: list[list[str]] = []
     monkeypatch.setattr(
-        "pudge.manager.subprocess.Popen",
+        "pudge.prepare_worker.subprocess.Popen",
         lambda command, **kwargs: commands.append(command) or child(command, **kwargs),
     )
     _run(api, video)

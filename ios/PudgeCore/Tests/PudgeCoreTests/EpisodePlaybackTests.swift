@@ -23,6 +23,13 @@ final class EpisodePlaybackTests: XCTestCase {
         XCTAssertEqual(EpisodeCopies.unique([one, three]).map(\.id), [194659, 194661])
     }
 
+    func testEpisodesOfOtherTitlesAreNoCopies() throws {
+        let one = try item(1, number: 6), copy = try item(2, number: 6), other = try item(3, number: 6, mediaId: 5)
+        let untitled = try item(4, number: 6, mediaId: 0), next = try item(5, number: 7)
+        XCTAssertEqual(EpisodeCopies.uniqueByTitle([one, copy, other, untitled, next, other]).map(\.id), [1, 3, 4, 5])
+        XCTAssertEqual(EpisodeCopies.unique([one, copy, other]).map(\.id), [1], "the episodes of one title")
+    }
+
     func testASecondDownloadOfTheSameEpisodeIsFound() throws {
         let batch = try item(194660, number: 2)
         XCTAssertEqual(EpisodeCopies.otherCopy(of: batch, among: [(id: 194491, mediaId: 99426, number: 2)]), 194491)
@@ -69,6 +76,43 @@ final class EpisodePlaybackTests: XCTestCase {
         // Kept on the device (offline).
         let saved = try! JSONDecoder().decode(SubtitleDelays.self, from: JSONEncoder().encode(delays))
         XCTAssertEqual(saved, delays)
+    }
+
+    func testTimingKeepsTheSubtitleItWasSetFor() throws {
+        XCTAssertNil(try item(1, number: 1).subtitleSource)
+        XCTAssertEqual(try item(1, number: 1, extra: #", "subtitleSource": "3f9a01c2d4e5b6a7""#).subtitleSource, "3f9a01c2d4e5b6a7")
+        var delays = SubtitleDelays()
+        XCTAssertTrue(delays.set(-900, for: 4, source: "3f9a01c2d4e5b6a7"))
+        XCTAssertEqual(delays.unsent.map(\.source), ["3f9a01c2d4e5b6a7"])
+        // Refused by the Mac (its subtitle was replaced): kept here, not sent again.
+        delays.sent(-900, for: 4)
+        XCTAssertTrue(delays.unsent.isEmpty)
+        XCTAssertEqual(delays.ms(4), -900)
+        // A timing kept by an earlier version (no subtitle) still reads, and is sent without one.
+        let earlier = #"{"entries": {"5": {"ms": 1200, "unsent": true}}}"#
+        let decoded = try JSONDecoder().decode(SubtitleDelays.self, from: Data(earlier.utf8))
+        XCTAssertEqual(decoded.unsent.map(\.ms), [1200])
+        XCTAssertEqual(decoded.unsent.map(\.source), [nil])
+    }
+
+    func testTheEndOfAShortEpisodeIsNotItsSecondMinute() {
+        let normal: Int64 = 24 * 60_000, short: Int64 = 3 * 60_000
+        XCTAssertFalse(EpisodeEnd.reached(positionMs: normal - 121_000, durationMs: normal))
+        XCTAssertTrue(EpisodeEnd.reached(positionMs: normal - 120_000, durationMs: normal))
+        // Seen as watched from its second minute on, a one-minute one from the start.
+        XCTAssertFalse(EpisodeEnd.reached(positionMs: 65_000, durationMs: short))
+        XCTAssertTrue(EpisodeEnd.reached(positionMs: 153_000, durationMs: short))
+        XCTAssertFalse(EpisodeEnd.reached(positionMs: 0, durationMs: 90_000))
+        XCTAssertFalse(EpisodeEnd.reached(positionMs: 0, durationMs: 0))
+    }
+
+    func testAFileWithTwoEpisodesIsNamedByBoth() throws {
+        let json = #"{"id":7,"mediaId":3,"number":1,"numberEnd":2,"title":"T","episodeTitle":"","watched":false,"position":0,"duration":2880,"prepared":true,"preparing":false}"#
+        let both = try JSONDecoder().decode(EpisodeItem.self, from: Data(json.utf8))
+        XCTAssertEqual(both.label, "1–2"); XCTAssertEqual(both.lastNumber, 2)
+        let one = EpisodeItem(id: 1, mediaId: 3, number: 4, title: "T", episodeTitle: "", watched: false, position: 0,
+                              duration: 1440, prepared: true, preparing: false)
+        XCTAssertEqual(one.label, "4"); XCTAssertEqual(one.lastNumber, 4)
     }
 
     func testSkipButtonLikeMpv() {

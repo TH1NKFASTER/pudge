@@ -8,6 +8,7 @@ from typing import Any
 
 from .database import Database
 from .media import TEXT_CODECS, find_embedded_japanese_subtitles, probe_media
+from .logging_utils import log_ignored
 
 _IMAGE_SUBTITLE_SUFFIXES = {".sup", ".pgs"}
 
@@ -77,7 +78,7 @@ def _probe_embedded(
                 if codec in TEXT_CODECS or allow_bitmap:
                     return sid, int(row["index"]), codec
         except Exception:
-            pass
+            log_ignored()
 
         # Library playback historically treats the DB mpv sid as authoritative
         # when the user explicitly allows image subtitles. Do not make that path
@@ -95,6 +96,7 @@ def _probe_embedded(
             verbose=False,
         )
     except Exception:
+        log_ignored()
         candidates = []
     candidate = next((item for item in candidates if item.codec in TEXT_CODECS), None)
     if candidate is None:
@@ -118,6 +120,7 @@ def _explicit_subtitle_rebuild_active(database: Database, video_path: Path) -> b
             if str(get_state(prefix + digest, "") or "").strip() == "1":
                 return True
         except Exception:
+            log_ignored()
             continue
     return False
 
@@ -157,7 +160,7 @@ def resolve_episode_subtitle(
             if isinstance(exact, dict):
                 histories.append(exact)
         except Exception:
-            pass
+            log_ignored()
         try:
             fallback = database.latest_selected_subtitle_for_media_or_filename(
                 video_path=video,
@@ -167,7 +170,7 @@ def resolve_episode_subtitle(
             if isinstance(fallback, dict) and fallback not in histories:
                 histories.append(fallback)
         except Exception:
-            pass
+            log_ignored()
 
     for history in histories:
         for value in _history_candidates(history):

@@ -84,10 +84,17 @@ def test_drifting_clock_is_not_moved_by_one_half() -> None:
     # cutting left in one piece): the halves want 0.25 and 0.45 s, one shift fits neither.
     source = _onsets()
     tuned, rows = _precise(
+        [{"offset_seconds": 0.2, "support": 20}], [], source, [v * 1.0004 + 0.15 for v in source]
+    )
+    assert tuned[0]["offset_seconds"] == 0.2
+    assert rows and rows[0]["applied"] is False, rows
+    # A clock most of these lines are nowhere near goes to their middle: 0.2 s off at both ends
+    # instead of 0.55 s at one.
+    tuned, rows = _precise(
         [{"offset_seconds": 0.0, "support": 20}], [], source, [v * 1.0004 + 0.15 for v in source]
     )
-    assert tuned[0]["offset_seconds"] == 0.0
-    assert rows and rows[0]["applied"] is False, rows
+    assert rows[0]["applied"] is False and rows[-1]["by"] == "own_lines"
+    assert abs(float(tuned[0]["offset_seconds"]) - 0.35) <= 0.05, rows
 
 
 def test_votes_from_one_half_alone_cannot_move_the_clock() -> None:

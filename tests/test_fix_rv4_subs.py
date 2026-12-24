@@ -112,12 +112,11 @@ def test_the_last_resort_speech_clock_gets_a_webvtt_file_as_srt(tmp_path: Path, 
 
     monkeypatch.setattr(syncing, "_last_resort_stt_clock", last_resort)
     rejected = {"reason": "alass_unsupported_format", "sync_was_successful": False}
-    assert (
-        syncing.rescue_single_candidate(
-            tmp_path / "video.mkv", _candidate(vtt), rejected, tmp_path / "cache", SyncConfig()
-        )
-        is None
+    monkeypatch.setattr(syncing, "_optimize_candidates_unguarded", lambda *a, **k: (None, None, rejected))
+    outcome = syncing.optimize_candidates(
+        tmp_path / "video.mkv", [_candidate(vtt)], tmp_path / "cache", SyncConfig()
     )
+    assert outcome[:2] == (None, None)
     assert [path.suffix for path in seen] == [".srt"]
 
 

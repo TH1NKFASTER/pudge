@@ -13,6 +13,20 @@ import socket
 import httpx
 
 
+# Ports of the user's own Pudge on the machine that runs the tests: aria2's RPC. Tests with the
+# default port reached it with a token of their own; aria2 answers a wrong token late on purpose
+# and spun one core at 100 % meanwhile, for as long as the suite ran (the suite slowed down too).
+# Refused as on a machine without aria2; fake aria2 servers of tests listen on ports of their own.
+HOST_SERVICE_PORTS = frozenset({6801})
+
+
+def _host_service(address) -> bool:
+    try:
+        return int(address[1]) in HOST_SERVICE_PORTS
+    except (TypeError, ValueError, IndexError):
+        return False
+
+
 def _local(host) -> bool:
     if host is None or host in ("", "localhost", b"localhost"):
         return True
@@ -41,13 +55,23 @@ def install(module=socket) -> None:
 
         setattr(module, name, lookup)
 
+    # An HTTP server of a test asks for the name of its address when it starts (Pudge's own do not):
+    # on GitHub's Macs, whose DNS does not answer, 35 seconds for the first one of every test file.
+    module.getfqdn = lambda name="": name or "localhost"
+
     for name in ("connect", "connect_ex", "sendto"):
         original = getattr(module.socket, name)
 
-        def send(self, *args, _original=original, **kwargs):
+        def send(self, *args, _original=original, _name=name, **kwargs):
             if self.family != module.AF_UNIX:
                 address = args[-1]
                 require_local(address[0])
+                if _name != "sendto" and _host_service(address):
+                    if _name == "connect_ex":
+                        return errno.ECONNREFUSED
+                    raise ConnectionRefusedError(
+                        errno.ECONNREFUSED, "The services of the user's own Pudge are not for tests"
+                    )
             return _original(self, *args, **kwargs)
 
         setattr(module.socket, name, send)

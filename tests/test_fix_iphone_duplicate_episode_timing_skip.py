@@ -135,6 +135,7 @@ def test_mpv_delay_on_the_cleaned_copy_reaches_the_phone(service, tmp_path):
         sub_delay=-0.7,
         subtitle=str(cleaned),
         cache_dir=tmp_path / "cache",
+        sub_delay_changed=True,
     )
     items = service.media.episodes()["items"]
     assert [(item["id"], item["subtitleDelayMs"]) for item in items] == [(episode, -700)]
@@ -145,7 +146,15 @@ def test_mpv_delay_without_cache_dir_stays_mpv_only(service, tmp_path):
     service.api = _api(tmp_path)
     video = (tmp_path / "show" / "01.mkv").resolve()
     cleaned, _ = clean_srt_for_playback(tmp_path / "show" / "01.ja.srt", tmp_path / "cache")
-    save_playback(service.db, video, position=10, duration=1400, sub_delay=0.5, subtitle=str(cleaned))
+    save_playback(
+        service.db,
+        video,
+        position=10,
+        duration=1400,
+        sub_delay=0.5,
+        subtitle=str(cleaned),
+        sub_delay_changed=True,
+    )
     assert service.media.episodes()["items"][0]["subtitleDelayMs"] == 0
     assert remembered_subtitle_delay(service.db, video, subtitle=cleaned) == 0.5
 

@@ -1814,6 +1814,28 @@ def test_exact_jimaku_timing_consensus_accepts_three_strong_independent_files(tm
     assert payload["reason"] == "exact_jimaku_timing_consensus"
 
 
+def test_a_worse_copy_of_a_text_does_not_take_its_voice(tmp_path: Path):
+    from pudge.syncing import _exact_jimaku_timing_consensus
+
+    items = []
+    # The first file has the text of the second one and does not count itself.
+    for index, (text, activity) in enumerate(
+        ((1, 0.40), (1, 0.93), (2, 0.91), (3, 0.89), (3, 0.88)), start=1
+    ):
+        path = tmp_path / f"source-{index}.srt"
+        path.write_text(f"1\n00:00:01,000 --> 00:00:02,000\n日本語{text}\n", encoding="utf-8")
+        details = {"episode_match": "exact", "entry_anilist_match": True}
+        candidate = SubtitleCandidate(path, "jimaku", 100.0 - index, path.name, details=details)
+        clock = {"available": True, "weighted": activity}
+        structure = {"reason": "ok", "retained_ratio": 1.0}
+        items.append(((1.0, activity, 1.0, candidate.score), candidate, path, {}, clock, structure))
+
+    selected, payload = _exact_jimaku_timing_consensus(items)
+
+    assert selected is not None and selected[1].name == "source-2.srt"
+    assert (payload["qualified_candidates"], payload["duplicate_sources"]) == (3, 1)
+
+
 def test_exact_jimaku_timing_consensus_stays_strict_for_ambiguous_files(tmp_path: Path):
     from pudge.syncing import _exact_jimaku_timing_consensus
 

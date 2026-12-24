@@ -1,8 +1,9 @@
 """Smaller copies of an episode for the phone ("like YouTube": keep more episodes on the device).
 
 - "smaller" (720p HEVC ~1.4 Mbit/s, AAC 96k) and "saver" (540p, ~0.75 Mbit/s, AAC 64k) are
-  re-encodes: VideoToolbox HEVC on the Mac (its H.264 when the GPU has no HEVC encoder),
-  libx265 elsewhere; the Japanese audio track is kept, the moov atom is in front;
+  re-encodes: VideoToolbox HEVC on the Mac, in 10 bits with speed first, else in 8 bits as
+  before (its H.264 when the GPU has no HEVC encoder), libx265 elsewhere; the Japanese audio
+  track is kept, the moov atom is in front;
 - each quality is cached separately (its own key and prepared row); the original's key is
   the one of before (copies prepared earlier stay valid);
 - the phone asks with ``quality`` (query or body); an older phone (nothing) gets the original;
@@ -77,12 +78,12 @@ def test_the_smaller_copy_is_a_hardware_hevc_reencode_on_the_mac(tmp_path, monke
     )
     (argv,) = json.loads(log.read_text())
     joined = " ".join(argv)
-    assert "-c:v hevc_videotoolbox" in joined and "-tag:v hvc1" in joined
-    assert "-b:v 1400k" in joined
+    assert "-c:v hevc_videotoolbox -prio_speed 1 -profile:v main10 -pix_fmt p010le" in joined
+    assert "-b:v 1400k" in joined and "-tag:v hvc1" in joined
     assert "scale=-2:'2*trunc(min(720,ih)/2)'" in argv  # even height (REVIEW: odd heights failed)
     # The Japanese track (index 1), re-encoded small; no subtitles, moov first.
     assert argv[argv.index("-map", argv.index("-map") + 1) + 1] == "0:1"
-    assert "-c:a aac -b:a 96k -ac 2" in joined
+    assert "-c:a aac_at -aac_at_quality 0 -b:a 96k -ac 2" in joined
     assert argv[argv.index("-movflags") + 1] == "+faststart"
     # Timing as the source's: nothing that seeks or shifts.
     assert not {"-ss", "-itsoffset", "-output_ts_offset", "-t"} & set(argv)
@@ -96,11 +97,13 @@ def test_a_mac_without_an_hevc_encoder_falls_back_to_videotoolbox_h264(tmp_path,
         _source(tmp_path), tmp_path / "video", ffmpeg=str(ffmpeg), ffprobe=str(probe), quality="saver"
     )
     calls = json.loads(log.read_text())
-    assert len(calls) == 2
-    assert "hevc_videotoolbox" in calls[0]
-    second = " ".join(calls[1])
-    assert "-c:v h264_videotoolbox" in second and "-tag:v avc1" in second
-    assert "scale=-2:'2*trunc(min(540,ih)/2)'" in calls[1] and "-b:a 64k" in second
+    assert len(calls) == 3
+    # Fast in 10 bits, then in 8 bits (in software too), as before.
+    assert "-prio_speed" in calls[0] and "hevc_videotoolbox" in calls[0]
+    assert "-c:v hevc_videotoolbox -allow_sw 1" in " ".join(calls[1]) and "-prio_speed" not in calls[1]
+    last = " ".join(calls[2])
+    assert "-c:v h264_videotoolbox" in last and "-tag:v avc1" in last
+    assert "scale=-2:'2*trunc(min(540,ih)/2)'" in calls[2] and "-c:a aac -b:a 64k" in last
     assert result["path"].is_file()
     assert not list((tmp_path / "video").glob("*.part.mp4"))
 
@@ -146,12 +149,12 @@ def test_sizes_are_estimated_from_bit_rate_and_duration() -> None:
     saver = video_quality_bytes("saver", minutes24, source_bytes=source, source_kbps=8300)
     assert 250_000_000 <= smaller <= 300_000_000
     assert 130_000_000 <= saver <= 160_000_000
-    # The original copies the video: about the source's size; re-encoded: 3.5 Mbit/s.
+    # The original copies the video: about the source's size; re-encoded: 2.5 Mbit/s.
     assert video_quality_bytes("original", minutes24, source_bytes=source) == source
     assert (
-        600_000_000
+        450_000_000
         < video_quality_bytes("original", minutes24, source_bytes=source, copies_video=False)
-        < 700_000_000
+        < 520_000_000
     )
     # A small source is never made bigger: its bit rate is followed.
     small = video_quality_bytes("smaller", minutes24, source_bytes=120_000_000, source_kbps=660)

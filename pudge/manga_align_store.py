@@ -16,13 +16,13 @@ import json
 import logging
 import threading
 import time
-import zipfile
 from pathlib import Path
 from typing import Any, Callable
 
 from PIL import Image, ImageOps
 
 from . import manga_align
+from .archive_limits import open_archive
 from .fsutil import atomic_write_text
 from .manga_spreads import spread_table
 
@@ -69,7 +69,7 @@ class AlignmentStore:
                 except OSError:
                     out.append(f"{name}:missing")
             return out
-        with zipfile.ZipFile(path) as archive:
+        with open_archive(path) as archive:
             for name in pages:
                 try:
                     info = archive.getinfo(name)

@@ -143,7 +143,9 @@ def test_the_phone_asks_again_after_network_changes_and_tries_the_known_addresse
     )
     assert "Task { await self.rememberVerified(numbers) } return" in found
     assert "let checked = await self.verified(numbers, by: client)" in found
-    assert "MacAddresses.remember(checked + [saved.baseURL], in: self.paired?.knownAddresses ?? [])" in found
+    assert "MacAddresses.remember(checked + [saved.baseURL], in: now.knownAddresses ?? [])" in found
+    # Another Mac paired while this one was asked: the old address does not come back.
+    assert "guard let now = self.paired, now.samePairing(as: saved) else { client.close(); return }" in found
     assert "for candidate in [address] + numbers {" in found
     remember = _swift(MODEL, "private func rememberVerified(", "private func startChecksOver()")
     assert "let good = await verified(new, by: connection)" in remember

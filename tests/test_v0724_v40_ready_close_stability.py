@@ -238,9 +238,11 @@ def _prepare_with_cached_ocr(tmp_path: Path, monkeypatch, *flags: str):
         ),
     )
     monkeypatch.setattr(
-        cli, "_sync_one", lambda _video, subtitle, *a, **k: (subtitle, {"sync_was_successful": True})
+        cli, "_align_image", lambda _video, subtitle, *a, **k: (subtitle, {"sync_was_successful": True})
     )
-    monkeypatch.setattr(cli, "subtitle_quality_accepted", lambda *a, **k: (False, "low_confidence"))
+    monkeypatch.setattr(
+        cli, "optimize_candidates", lambda *a, **k: (None, None, {"reason": "low_confidence"})
+    )
     monkeypatch.setattr(
         cli,
         "image_subtitle_to_srt",

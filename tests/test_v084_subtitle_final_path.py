@@ -40,7 +40,7 @@ def _worker_output(monkeypatch, stdout: str) -> None:
 
     # Only the manager's subprocess module (other threads keep the real Popen).
     monkeypatch.setattr(
-        "pudge.manager.subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": FakeProcess})
+        "pudge.prepare_worker.subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": FakeProcess})
     )
 
 

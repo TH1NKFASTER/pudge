@@ -6,7 +6,8 @@ premiere at most 30 days ago; other pre-existing released entries are not.
 
 Phases: "waiting" (seen while unreleased, premiere not known yet), "armed"
 (searched with backoff), "found" (offer card), "ignored" (already released when
-first seen, dismissed, or left Planning during a search).
+first seen, dismissed, or left Planning during a search). Episode 1 is never
+searched before the premiere.
 """
 
 from __future__ import annotations
@@ -35,6 +36,11 @@ _MOVIE_REVIEW_MAX_AGE_SECONDS = 180 * 24 * 60 * 60
 # (added on the AniList site or phone, Pudge opened days later) is still searched when the
 # premiere is this recent; older ones stay grandfathered (a first start offers no backlog).
 _PLANNED_BEFORE_PREMIERE_MAX_AGE_SECONDS = 30 * 24 * 60 * 60
+# Earlier than this before the premiere estimate episode 1 cannot be out (a date-only
+# premiere is noon UTC and may be a day late). A release "found" then is another entry's:
+# Kusuriya no Hitorigoto 3rd Season Part 2, April 2027, was offered in December from the
+# first part's episode 1.
+_EARLY_RELEASE_SECONDS = 36 * 60 * 60
 
 
 def _first_airing_candidate(anime: LibraryAnime) -> tuple[float | None, str]:
@@ -79,6 +85,42 @@ def _first_airing_at(anime: LibraryAnime) -> float | None:
     return _first_airing_candidate(anime)[0]
 
 
+def _premiere(anime: LibraryAnime, state: dict[str, Any]) -> tuple[float | None, str]:
+    """The premiere an armed or found entry is searched for.
+
+    AniList can stop exposing episode #1 after the premiere: a persisted exact or
+    recovered clock stays unless current metadata provides another reliable one.
+    """
+    first_airing, airing_source = _first_airing_candidate(anime)
+    if state.get("phase") in {"armed", "found"} and airing_source not in _RELIABLE_AIRING_SOURCES:
+        try:
+            return float(state["airing_at"]), str(state.get("airing_source") or "persisted")
+        except (KeyError, TypeError, ValueError):
+            pass
+    return first_airing, airing_source
+
+
+def _first_check(first_airing: float, current: float) -> float:
+    """When episode 1 is searched first: 15 minutes after the premiere, now for a past one."""
+    return max(first_airing + 15 * 60, current)
+
+
+def _before_premiere(first_airing: float | None, current: float) -> bool:
+    """Too early for episode 1 to be out."""
+    return first_airing is not None and current < first_airing - _EARLY_RELEASE_SECONDS
+
+
+def _found_before_premiere(anime: LibraryAnime, state: dict[str, Any]) -> bool:
+    """An offer found before the premiere: another entry's release, not this one's episode 1."""
+    if state.get("phase") != "found":
+        return False
+    try:
+        found_at = float(state["found_at"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return _before_premiere(_premiere(anime, state)[0], found_at)
+
+
 def _dismissed(db: Any, media_id: int) -> bool:
     return db.get_state(f"{_PREFIX}dismissed:{int(media_id)}", "") == "1"
 
@@ -89,7 +131,7 @@ def _arm_state(first_airing: float, airing_source: str, current: float) -> dict[
         "airing_at": first_airing,
         "airing_source": airing_source,
         # A premiere already in the past is searched right away.
-        "next_check": max(first_airing + 15 * 60, current),
+        "next_check": _first_check(first_airing, current),
         "attempts": 0,
         "search_revision": _SEARCH_REVISION,
     }
@@ -141,8 +183,9 @@ def discovery_work_due(db: Any, *, now: float | None = None) -> bool:
 
     True when an entry was never seen and has a known premiere (it may need
     arming), a waiting entry's premiere became known, an old ignored movie can be
-    reviewed, or an armed entry's next search is due. Ignored, found and undated
-    entries do not wake the agent (the next regular run records undated ones).
+    reviewed, an offer was found before the premiere (it is armed again), or an
+    armed entry's next search is due. Ignored, other found and undated entries do
+    not wake the agent (the next regular run records undated ones).
     """
     current = time.time() if now is None else float(now)
     for anime in db.anime_list(("PLANNING",)):
@@ -152,6 +195,8 @@ def discovery_work_due(db: Any, *, now: float | None = None) -> bool:
                 return True
             continue
         if _movie_review_due(db, anime, state) or _planned_review_due(db, anime, state, current):
+            return True
+        if _found_before_premiere(anime, state):
             return True
         if state.get("phase") == "armed":
             try:
@@ -209,6 +254,8 @@ class PlannedReleaseDiscovery:
             state = self._state(anime.media_id)
             if state.get("phase") != "found" or _dismissed(self.db, anime.media_id):
                 continue
+            if _found_before_premiere(anime, state):
+                continue  # another entry's release: the next tick searches from the premiere again
             if self._has_local_episodes(anime.media_id):
                 continue  # downloaded or dropped meanwhile: it is in the library already
             result.append(
@@ -260,18 +307,8 @@ class PlannedReleaseDiscovery:
             try:
                 planned = self.db.anime_list(("PLANNING",))
                 for anime in planned:
-                    first_airing, airing_source = _first_airing_candidate(anime)
                     state = self._state(anime.media_id)
-                    if state.get("phase") == "armed" and airing_source not in _RELIABLE_AIRING_SOURCES:
-                        # AniList can stop exposing episode #1 after the premiere.
-                        # Keep a persisted exact/recovered clock unless current
-                        # metadata can provide another reliable timestamp.
-                        try:
-                            first_airing = float(state["airing_at"])
-                        except (KeyError, TypeError, ValueError):
-                            pass
-                        else:
-                            airing_source = str(state.get("airing_source") or "persisted")
+                    first_airing, airing_source = _premiere(anime, state)
                     media_status = str(anime.media_status or "").upper()
                     if not state:
                         if first_airing is None:
@@ -358,6 +395,23 @@ class PlannedReleaseDiscovery:
                             anime.list_added_at,
                             first_airing,
                         )
+                    elif first_airing is not None and _found_before_premiere(anime, state):
+                        # Found before the premiere: another entry's release. Search from the premiere.
+                        kept = {
+                            key: state[key]
+                            for key in ("seen_unreleased_at", "search_aliases")
+                            if key in state
+                        }
+                        state = {**_arm_state(float(first_airing), airing_source, current), **kept}
+                        self._save(anime.media_id, state)
+                        armed += 1
+                        self.manager.logger.info(
+                            "UPDATE step=planning.release_discovery media_id=%s reason=found_before_premiere "
+                            "airing_at=%s source=%s",
+                            anime.media_id,
+                            first_airing,
+                            airing_source,
+                        )
                     if state.get("phase") != "armed" or first_airing is None:
                         continue
                     if self._has_local_episodes(anime.media_id):
@@ -400,7 +454,7 @@ class PlannedReleaseDiscovery:
                         state["search_revision"] = _SEARCH_REVISION
                         if had_failed_attempts:
                             state["attempts"] = 0
-                            state["next_check"] = current
+                            state["next_check"] = _first_check(first_airing, current)
                         self._save(anime.media_id, state)
                         if had_failed_attempts:
                             self.manager.logger.info(
@@ -430,7 +484,8 @@ class PlannedReleaseDiscovery:
                                 previous_aliases = state.get("search_aliases")
                                 state["search_aliases"] = search_aliases
                                 state["attempts"] = 0
-                                state["next_check"] = current
+                                # Searched again at once, but never before the premiere.
+                                state["next_check"] = _first_check(first_airing, current)
                                 self._save(anime.media_id, state)
                                 self.manager.logger.info(
                                     "UPDATE step=planning.release_discovery media_id=%s "
@@ -439,6 +494,13 @@ class PlannedReleaseDiscovery:
                                     previous_aliases,
                                     search_aliases,
                                 )
+                    if _before_premiere(first_airing, current):
+                        # An alias change of an older version searched months early: not before the premiere.
+                        due = first_airing + 15 * 60
+                        if float(state.get("next_check", 0)) < due:
+                            state["next_check"] = due
+                            self._save(anime.media_id, state)
+                        continue
                     if no_source or searched >= max_searches or current < float(state.get("next_check", 0)):
                         continue
                     searched += 1

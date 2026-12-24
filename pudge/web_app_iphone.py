@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from .i18n import err
+from .logging_utils import log_ignored
 
 # APIs that advertise the phone server over Bonjour (dns-sd processes + a 30 s re-check).
 _IPHONE_BONJOUR_OWNERS: "weakref.WeakSet[Any]" = weakref.WeakSet()
@@ -43,7 +44,7 @@ def stop_iphone_bonjour_everywhere() -> None:
         try:
             owner._stop_iphone_bonjour()
         except Exception:  # noqa: BLE001 - best effort at teardown
-            pass
+            log_ignored()
 
 
 class IPhoneApiMixin:
@@ -116,11 +117,13 @@ class IPhoneApiMixin:
                     self.logger.info("EVENT iphone.mac_places_reconciled books=%s", moved)
             except Exception as exc:  # noqa: BLE001 - the phone server starts anyway
                 self.logger.warning("FAIL step=iphone.reconcile_mac_places error=%r", str(exc)[:300])
+        service.activity.logger = self.logger
         server, thread, pin = start_iphone_server(service)
         service.audiobooks = self.audiobooks
         service.api = self
         self.audiobooks.mobile_progress = service
         self._iphone_service = service
+        service.media.ahead.start()
         if self.manager.db.get_state("iphone.listening_backfill.v1") != "1":
 
             def backfill() -> None:
@@ -173,6 +176,7 @@ class IPhoneApiMixin:
         try:
             needs = dict(service.bonjour_needs())
         except Exception:  # noqa: BLE001 - an unreadable library advertises nothing
+            log_ignored()
             needs = {}
         private, legacy = bool(needs.get("private")), bool(needs.get("legacy"))
         interfaces = iphone_network.lan_interfaces() if private or legacy else []
@@ -288,6 +292,9 @@ class IPhoneApiMixin:
         service = getattr(self, "_iphone_service", None)
         if service is not None and service.http_server is server:
             service.http_server = None
+        if service is not None:
+            service.activity.close()
+            service.media.ahead.stop()
         self._stop_iphone_bonjour()
         self._iphone_server = None
         self._iphone_invitation = None

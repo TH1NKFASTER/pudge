@@ -66,7 +66,7 @@ def test_app_root_typesets_japanese_for_every_screen_sheet_and_cover():
 def test_coretext_strings_and_furigana_are_japanese():
     text = source(TEXT)
     attributed = _between(
-        text, "private func attributed(outline: Bool = false) -> NSAttributedString {", "\n    }\n"
+        text, "private func attributed(_ pass: Pass = .fill) -> NSAttributedString {", "\n    }\n"
     )
     assert "JapaneseType.tag(result)" in attributed
     ruby = _between(attributed, "let attributes: [String: Any] = [", "]")

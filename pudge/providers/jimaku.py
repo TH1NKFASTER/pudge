@@ -23,6 +23,7 @@ from ..archive_limits import (
     ArchiveBudget,
     ArchiveTooLargeError,
     extract_member,
+    open_archive,
     run_extraction,
 )
 from ..filename import normalize_title, parse_anime_filename, release_tokens, title_similarity
@@ -857,6 +858,25 @@ class JimakuClient:
             return None
         return offset
 
+    @staticmethod
+    def _own_season_numbers(files: list[JimakuFile], episode: int, aliases: set[int]) -> set[str]:
+        """Files "S02E13" that are episode 13 of a season numbered from 1, asked for its episode 1
+        (episode 13 of the whole series: an alias). Told by the entry's other files: every number
+        from the episode asked for up to that one is there ("S02E01", "S02E02" ... "S02E13"). With
+        a gap between ("S02E05" and "S02E17") the second is another uploader's whole-series number."""
+        numbered = {
+            item.url: int(parsed.episode)
+            for item in files
+            if (parsed := parse_anime_filename(item.name)).season is not None and parsed.episode is not None
+        }
+        there = set(numbered.values())
+        own = {
+            alias
+            for alias in aliases
+            if alias > episode and all(number in there for number in range(episode, alias + 1))
+        }
+        return {url for url, number in numbered.items() if number in own}
+
     def _files_for_episode_unchecked(
         self,
         entry_id: int,
@@ -884,6 +904,8 @@ class JimakuClient:
             )
             return unfiltered
 
+        others = JimakuClient._own_season_numbers(unfiltered, int(episode), aliases)
+        unfiltered = [item for item in unfiltered if item.url not in others]
         local: dict[str, JimakuFile] = {}
         unknown: dict[str, JimakuFile] = {}
         exact = 0
@@ -916,7 +938,7 @@ class JimakuClient:
             if alias == int(episode):
                 continue
             for item in self.files(entry_id, alias):
-                if all(existing.url != item.url for existing in filtered):
+                if item.url not in others and all(existing.url != item.url for existing in filtered):
                     filtered.append(item)
         merged: dict[str, JimakuFile] = {item.url: item for item in filtered}
         for item in local.values():
@@ -1211,7 +1233,7 @@ def _extract_archive_all(
         aliases.add(int(identity.episode))
     extracted: list[tuple[Path, str, float]] = []
     try:
-        with zipfile.ZipFile(path) as zf:
+        with open_archive(path) as zf:
             budget = ArchiveBudget(SUBTITLE_ARCHIVE_LIMIT)
             # Unpacked members belong to this exact archive: a replaced archive unpacks anew.
             archive_size, archive_mtime_ns = _archive_signature(path)
@@ -1242,7 +1264,14 @@ def _extract_archive_all(
                 output = output_dir / f"{digest}_{_safe_name(Path(name).name)}"
                 if not output.exists() or output.stat().st_size == 0:
                     # Members were read whole: a tiny archive could unpack to gigabytes.
-                    extract_member(zf, name, output, limit=_subtitle_member_limit(name), budget=budget)
+                    try:
+                        extract_member(zf, name, output, limit=_subtitle_member_limit(name), budget=budget)
+                    except (zipfile.BadZipFile, RuntimeError) as exc:
+                        # A damaged (or password-protected) file costs itself, not the others.
+                        configure_logging().warning(
+                            "SKIP step=jimaku.archive_member path=%s name=%r error=%r", path, name, str(exc)
+                        )
+                        continue
                 suffix = output.suffix.casefold()
                 if suffix in IMAGE_SUBTITLE_EXTENSIONS or is_japanese_subtitle(output):
                     extracted.append((output, name, score))

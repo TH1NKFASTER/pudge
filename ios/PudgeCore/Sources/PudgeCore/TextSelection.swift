@@ -192,15 +192,23 @@ public enum TextUnits {
         let units = Array(text.utf16)
         guard !units.isEmpty else { return nil }
         let at = min(max(0, offset), units.count - 1)
-        var low = 0, high = units.count, index = 0
+        return sentences(units).first { $0.contains(at) }.flatMap { trimmed(units, $0) }
+    }
+
+    /// Every sentence of a text in order, with the spaces around them: together the whole text.
+    public static func sentences(_ text: String) -> [Range<Int>] { sentences(Array(text.utf16)) }
+
+    private static func sentences(_ units: [UInt16]) -> [Range<Int>] {
+        var result: [Range<Int>] = [], low = 0, index = 0
         while index < units.count {
             guard stops.contains(units[index]) else { index += 1; continue }
             var next = index + 1
             while next < units.count, stops.contains(units[next]) || closers.contains(units[next]) { next += 1 }
-            if next <= at { low = next } else { high = next; break }
-            index = next
+            result.append(low..<next)
+            low = next; index = next
         }
-        return trimmed(units, low..<high)
+        if low < units.count { result.append(low..<units.count) }
+        return result
     }
 
     /// The whole text without the spaces around it.

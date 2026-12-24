@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 
 from .light_novels import LightNovelService
 from .subtitle_formats import parse_srt
+from .logging_utils import log_ignored
 
 # Japanese lines before a cue that the translation sees, in the player and the prewarm.
 HISTORY_CUES = 16
@@ -114,6 +115,7 @@ class SubtitleStudyApi:
                 else False
             )
         except Exception:
+            log_ignored()
             return False
 
     def prewarm_file(
@@ -275,6 +277,7 @@ class SubtitleStudyApi:
                     text, subtitle_context(cues, index), media_id=self.media_id, google_fallback=False
                 )
             except Exception:
+                log_ignored()
                 failures += 1
                 if failures >= 3:
                     stop = "failures"

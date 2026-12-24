@@ -35,6 +35,9 @@ def _observer_type():
 
 
 class WindowPickerSession:
+    # The session that switched macOS's one shared picker on (main thread only).
+    _presented: WindowPickerSession | None = None
+
     def __init__(self) -> None:
         self._done = threading.Event()
         self._lock = threading.RLock()
@@ -69,6 +72,7 @@ class WindowPickerSession:
                 configuration.setExcludedBundleIDs_(["com.pudge.app", "com.anime-mpv.app"])
                 picker.setDefaultConfiguration_(configuration)
                 picker.addObserver_(observer)
+                WindowPickerSession._presented = self
                 picker.setActive_(True)
             picker.presentPickerUsingContentStyle_(SCK.SCShareableContentStyleWindow)
         except Exception as exc:
@@ -127,6 +131,9 @@ class WindowPickerSession:
                 try:
                     picker.removeObserver_(observer)
                 finally:
-                    picker.setActive_(False)
+                    # Not when another choice was opened meanwhile: it went away under the user.
+                    if WindowPickerSession._presented is self:
+                        WindowPickerSession._presented = None
+                        picker.setActive_(False)
 
             AppHelper.callAfter(cleanup)

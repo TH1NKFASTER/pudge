@@ -56,6 +56,11 @@ final class GradedWordsTests: XCTestCase {
         XCTAssertEqual(WordStateLabel.text(state: 2, macLabel: "Mature", fallback: fallback), "Due")
         XCTAssertEqual(WordStateLabel.text(state: 3, macLabel: "Mastered", fallback: fallback), "Mastered")
         XCTAssertEqual(WordStateLabel.text(state: 3, macLabel: "", fallback: fallback), "Known")
+        // A new word says whether it is still to add.
+        XCTAssertEqual(WordStateLabel.text(state: 0, macLabel: "New", inDeck: false, fallback: fallback), "Not in a deck")
+        XCTAssertEqual(WordStateLabel.text(state: 0, macLabel: "", inDeck: true, fallback: { _ in "New" }), "New · in a deck")
+        XCTAssertEqual(WordStateLabel.text(state: 0, macLabel: "New", inDeck: nil, fallback: fallback), "New")
+        XCTAssertEqual(WordStateLabel.text(state: 3, macLabel: "Mature", inDeck: true, fallback: fallback), "Mature")
     }
 
     func testTheMacsGradeAnswerCarriesTheNewState() throws {

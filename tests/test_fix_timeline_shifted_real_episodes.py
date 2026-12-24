@@ -5,8 +5,9 @@ The cut search was widened past windows next to a cut (for a staircase -19 -> -1
 cold open by a chance crossover: the episode then needed the Japanese speech check and was not
 Ready without it. With Dorohedoro E05 shifted by -42.23 s the cut moved from 63.8 s to 221 s
 (50 more lines 20 s off). The widened range is now used past a staircase, or past other windows
-only when the usual range finds no crossover. Expected values are those of
-timeline-v6.22-bridged-singleton-tail.
+only when the usual range finds no crossover. The cuts are those of
+timeline-v6.22-bridged-singleton-tail; the cold open's clock is the one its own lines are on
+(timeline-v6.30: -31.88 s in the file as it is, whatever the shift does to the window grid).
 
 A weak one-window tail is no longer a reason to reject before the tail guards run; when a guard
 then drops it without the ending's lines fitting the kept clock, the map goes to the speech
@@ -28,8 +29,8 @@ from tests.synthetic_timeline import align_cues, cues_off, evaluate, real_fixtur
     ("shift", "expected"),
     [
         (-20.0, [(0.0, -12.0), (233.935, -21.75)]),
-        (-15.36, [(0.0, -16.0), (238.575, -26.5)]),
-        (2.91, [(0.0, -34.0), (256.845, -44.75)]),
+        (-15.36, [(0.0, -16.52), (238.575, -26.5)]),
+        (2.91, [(0.0, -34.79), (256.845, -44.75)]),
     ],
 )
 def test_shifted_rezero_keeps_its_opening_cut_without_a_speech_check(

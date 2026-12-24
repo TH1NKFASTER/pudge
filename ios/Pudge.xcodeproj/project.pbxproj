@@ -64,6 +64,56 @@
 			"isa" = "PBXBuildFile";
 			"fileRef" = "2620A7555BB4C03B54E49B7B";
 		};
+		"8FB17228A56618F04A568E7E" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "Pudge/Features/Transfers/DirectAudio.swift";
+			"sourceTree" = "<group>";
+		};
+		"4E2DB0E38DD7137234A6A4DC" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "8FB17228A56618F04A568E7E";
+		};
+		"C63A5FC26276D05B213D1104" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "Pudge/Features/Transfers/DirectLane.swift";
+			"sourceTree" = "<group>";
+		};
+		"7CD4A4590153BFCA7EC0DD6F" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "C63A5FC26276D05B213D1104";
+		};
+		"1C2A7B0E7E36F306EC71364B" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "Pudge/Features/Transfers/FileTransfer.swift";
+			"sourceTree" = "<group>";
+		};
+		"E8CDEF4C3ADC41547F2D2188" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "1C2A7B0E7E36F306EC71364B";
+		};
+		"163C3511D4D66CD5D65A224C" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "Pudge/Features/Transfers/BackgroundTransfers.swift";
+			"sourceTree" = "<group>";
+		};
+		"2D929A814D27C624FC4A21C1" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "163C3511D4D66CD5D65A224C";
+		};
+		"BCECAB707E8EBCA3450F8589" = {
+			"isa" = "PBXFileReference";
+			"lastKnownFileType" = "sourcecode.swift";
+			"path" = "Pudge/Features/Transfers/ContinuedDownloads.swift";
+			"sourceTree" = "<group>";
+		};
+		"B1CEABB8F546ECEA4D5AD758" = {
+			"isa" = "PBXBuildFile";
+			"fileRef" = "BCECAB707E8EBCA3450F8589";
+		};
 		"35FA71EF9CFE0A96D9B93502" = {
 			"isa" = "PBXFileReference";
 			"lastKnownFileType" = "sourcecode.swift";
@@ -238,6 +288,11 @@
 				"94F927AD8ECCB5403D65C276",
 				"87E3A3203EC3C1B109A22112",
 				"BAB698F5E1F45D9BD9EDE4E2",
+				"2D929A814D27C624FC4A21C1",
+				"E8CDEF4C3ADC41547F2D2188",
+				"7CD4A4590153BFCA7EC0DD6F",
+				"4E2DB0E38DD7137234A6A4DC",
+				"B1CEABB8F546ECEA4D5AD758",
 				"0B677C4A027B572A803275BE",
 				"3391EEB88F9F2BE6B11DEB96",
 				"BEE3B791C1EE2C4F86D9ACD6",
@@ -308,7 +363,7 @@
 				"INFOPLIST_FILE" = "Pudge/Info.plist";
 				"ASSETCATALOG_COMPILER_APPICON_NAME" = "AppIcon";
 				"CURRENT_PROJECT_VERSION" = "1";
-				"MARKETING_VERSION" = "0.8.2";
+				"MARKETING_VERSION" = "0.8.3";
 				"LD_RUNPATH_SEARCH_PATHS" = "$(inherited) @executable_path/Frameworks";
 				"ENABLE_TESTABILITY" = "YES";
 				"ENABLE_USER_SCRIPT_SANDBOXING" = "NO";
@@ -332,7 +387,7 @@
 				"INFOPLIST_FILE" = "Pudge/Info.plist";
 				"ASSETCATALOG_COMPILER_APPICON_NAME" = "AppIcon";
 				"CURRENT_PROJECT_VERSION" = "1";
-				"MARKETING_VERSION" = "0.8.2";
+				"MARKETING_VERSION" = "0.8.3";
 				"LD_RUNPATH_SEARCH_PATHS" = "$(inherited) @executable_path/Frameworks";
 				"ENABLE_TESTABILITY" = "YES";
 				"ENABLE_USER_SCRIPT_SANDBOXING" = "NO";
@@ -620,6 +675,11 @@
 				"004582A66D9774B8D05E32E0",
 				"F31591243F97A1067F842534",
 				"2620A7555BB4C03B54E49B7B",
+				"163C3511D4D66CD5D65A224C",
+				"1C2A7B0E7E36F306EC71364B",
+				"C63A5FC26276D05B213D1104",
+				"8FB17228A56618F04A568E7E",
+				"BCECAB707E8EBCA3450F8589",
 				"35FA71EF9CFE0A96D9B93502",
 				"1E016D5E07279555C7637920",
 				"C7D50B2784386896E7713D79",

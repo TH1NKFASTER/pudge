@@ -35,6 +35,7 @@ from typing import Any, Callable, Iterator
 from . import audio_timeline
 from .database import Database
 from .i18n import err
+from .logging_utils import log_ignored
 
 _TIMELINE_VERSION = re.compile(r"\btimeline-v(\d+)\.(\d+)")
 
@@ -455,6 +456,7 @@ def _late_audio_track(manager: Any) -> Callable[[Selection], bool]:
             index, _details = _select_japanese_audio_stream(video, ffprobe)
             found = audio_timeline.timeline(video, ffprobe)
         except Exception:  # noqa: BLE001 - an unreadable file is not rebuilt for this
+            log_ignored()
             return False
         if found is None:
             return False
@@ -494,6 +496,7 @@ def _audio_gap_track(manager: Any) -> Callable[[Selection], bool]:
                 return False
             gaps = audio_timeline.inner_gaps(video, ffprobe, index=index)
         except Exception:  # noqa: BLE001 - an unreadable file is not rebuilt for this
+            log_ignored()
             return False
         return bool(gaps)
 
@@ -599,7 +602,9 @@ def _staircase_map_unchecked(selection: Selection) -> bool:
     alignment = selection.alignment
     if not alignment or "staircase_speech_check" in alignment:
         return False
-    if not str(alignment.get("engine") or "").startswith("alass"):
+    # "embedded-reference+alass": chosen among several files (or by its exact Jimaku entry), where
+    # such a map was not checked until generation 2.
+    if not str(alignment.get("engine") or "").startswith(("alass", "embedded-reference+alass")):
         return False
     language = str(alignment.get("timing_reference_language") or "").casefold()
     if not alignment.get("timing_reference") or language in {"", "ja", "jp", "jpn"}:
@@ -857,6 +862,7 @@ RULES: tuple[SelectionRebuild, ...] = (
         "generation",
         scope="unwatched",
         state_key="subtitle_staircase_speech_generation",
+        generation="2",
         available=_stt_available,
         summary="Subtitles: checking clocks a few seconds apart against the Japanese speech: {n}",
     ),

@@ -9,10 +9,7 @@ import json
 import os
 import re
 import shutil
-import signal
 import sqlite3
-import subprocess
-import sys
 import threading
 import time
 from contextlib import contextmanager, nullcontext
@@ -27,12 +24,10 @@ from rapidfuzz import fuzz
 if TYPE_CHECKING:
     from .providers.seadex import SeaDexRecommendation
 from .anilist_tracking import (
-    flush_pending_progress,
-    flush_pending_scores,
-    flush_pending_statuses,
-    pending_progress_by_media,
+    flush_pending,
     pending_scores,
     pending_statuses,
+    queued_changes,
 )
 from . import disk_space
 from .fsutil import atomic_write_bytes
@@ -43,6 +38,7 @@ from .cache_registry import CacheRegistry
 from .config import AppConfig
 from .branding import APP_SLUG, LEGACY_APP_NAMES, LEGACY_APP_SLUGS
 from .database import (
+    SINGLE_UNIT_EPISODE_SQL,
     EXTRA_FILE_ACTION_CODES,
     STATE_PREFIX_SQL,
     Database,
@@ -73,7 +69,6 @@ from .library import (
     user_episode_identity,
     user_identity_state_key,
 )
-from .runtime import python_executable
 from .download_intents import DownloadIntentStore, UnconfirmedCandidatesError
 from .download_priority import download_order
 from .queued_releases import QueuedReleaseStore
@@ -86,20 +81,20 @@ from .episode_numbering import (
     match_release_episode,
     is_split_stage,
 )
-from . import extra_files
+from . import extra_files, gone_episodes
 from .release_parser import double_episode_span, parse_release_name
 from .episode_state import single_unit_title, watched_by_anilist_progress
 from .presentation_state import derive_episode_presentation, download_complete
 from .work_scheduler import WorkPriority, WorkScheduler
 from .torrent_admission import TorrentAdmission
-from .logging_utils import configure_logging, timed_step
+from .logging_utils import configure_logging, log_ignored, timed_step
 from .maintenance_lock import maintenance_lock
-from .manager_models import DownloadItem, LibraryAnime, LibraryEpisode, NyaaRelease
+from .manager_models import DownloadItem, LibraryAnime, LibraryEpisode, NyaaRelease, file_of_episode
 from .planned_release_discovery import PlannedReleaseDiscovery
 from .manager_services import ReleaseTelemetryService
 from .notifications import send_native_notification
 from .i18n import err, message as i18n_message, t
-from .pipeline_cache import invalidate_final_pipeline_result
+from .pipeline_cache import evaluation_key, invalidate_final_pipeline_result, subtitle_engine_version
 from .providers.anilist import (
     ANILIST_USER_AGENT,
     AniListClient,
@@ -139,19 +134,11 @@ from .relation_graphs import (
     next_relation_refresh_at,
     relation_retry_at,
 )
-from .subtitles.jobs import read_job_report
-from .subtitles.selection import upgrade_is_better
+from . import subtitle_retry
+from .subtitle_job import SubtitleJob, wait_detail as subtitle_wait_detail
 from .subtitle_formats import subtitle_has_genuine_overlaps
 from . import subtitle_migrations
-from .debug_snapshot import (
-    append_debug_trace,
-    prune_subtitle_debug,
-    record_video_selection_debug,
-    subtitle_debug_paths,
-    write_prepare_debug_result,
-)
-from .energy_diagnostics import EnergyDiagnosticsMonitor
-from .process_priority import mark_background
+from .debug_snapshot import record_video_selection_debug
 
 
 LogFn = Callable[[str], None]
@@ -240,218 +227,6 @@ class NotEnoughDiskSpaceError(ManagerError):
     """A download that would eat into the free-space reserve of the library volume."""
 
 
-def _process_rss_mb(pid: int) -> float | None:
-    """Return resident memory for one child process using the native ps tool."""
-    try:
-        completed = subprocess.run(
-            ["ps", "-o", "rss=", "-p", str(int(pid))],
-            text=True,
-            capture_output=True,
-            timeout=2,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError, TypeError, ValueError):
-        return None
-    if completed.returncode != 0:
-        return None
-    try:
-        rss_kb = float((completed.stdout or "").strip().splitlines()[0])
-    except (IndexError, TypeError, ValueError):
-        return None
-    return max(0.0, rss_kb / 1024.0)
-
-
-_NETWORK_RETRY_MARKERS = (
-    "httpx.connecterror",
-    "httpx.connecttimeout",
-    "httpx.readtimeout",
-    "httpx.writetimeout",
-    "httpx.pooltimeout",
-    "httpx.remoteprotocolerror",
-    "httpcore.connecterror",
-    "httpcore.connecttimeout",
-    "httpcore.readtimeout",
-    "httpcore.writetimeout",
-    "httpcore.pooltimeout",
-    "httpcore.remoteprotocolerror",
-    "temporary failure in name resolution",
-    "name or service not known",
-    "nodename nor servname provided",
-    "network is unreachable",
-    "connection refused",
-    "connection reset by peer",
-    "server disconnected",
-    "dns lookup",
-)
-
-
-def _subtitle_retry_is_rate_limit(detail: str) -> bool:
-    lowered = str(detail or "").casefold()
-    return bool(
-        "jimaku rate limited" in lowered
-        or "429 too many requests" in lowered
-        or re.search(r"\b429\b.*\btoo many requests\b", lowered)
-    )
-
-
-def _subtitle_retry_is_network_error(detail: str) -> bool:
-    """Return whether preparation failed because an external service was unreachable.
-
-    A bare ``timeout`` is intentionally not enough: local ALASS/ffsubsync/OCR
-    timeouts must continue using the user-selected subtitle interval.
-    """
-    lowered = str(detail or "").casefold()
-    if _subtitle_retry_is_rate_limit(lowered):
-        return True
-    if any(marker in lowered for marker in _NETWORK_RETRY_MARKERS):
-        return True
-    return bool(
-        re.search(
-            r"\bhttp(?: status)?[ :=]+(?:408|429|5\d\d)\b",
-            lowered,
-        )
-    )
-
-
-_DETERMINISTIC_VALIDATION_MARKERS = (
-    "all subtitle candidates failed synchronization/validation",
-    "too_many_large_jumps",
-    "full_range_oscillation",
-    "no_stable_offset_cluster",
-    "timeline_validation_failed",
-    "timeline_segment_support_too_low",
-    "timeline_unstable_segments",
-    "timeline_weak_path",
-)
-
-# "Nothing on Jimaku yet" is waiting for an upload, not a failure that repeats.
-_SUBTITLES_NOT_FOUND_MARKERS = (
-    "jimaku: no matching anime found",
-    "jimaku: no sufficiently confident file found",
-    "japanese subtitles not found yet",
-    "subtitles not found yet",
-)
-
-# The same failure this many times in a row (a 20-minute timeout, one error) ends the
-# automatic retries: the job asks the person (Action required) instead.
-SUBTITLE_FAILURE_STREAK_CAP = 5
-SUBTITLE_RETRY_EXHAUSTED = "subtitle_retry_exhausted"
-
-
-def _subtitle_failure_signature(detail: str, prepare_status: str = "") -> str:
-    """Name a failed preparation so equal failures in a row can be counted."""
-    lowered = str(detail or "").casefold()
-    if prepare_status == "waiting_subtitles" or any(
-        marker in lowered for marker in _SUBTITLES_NOT_FOUND_MARKERS
-    ):
-        return "not_found"
-    if any(marker in lowered for marker in _DETERMINISTIC_VALIDATION_MARKERS):
-        return "validation"
-    lines = [line.strip() for line in lowered.splitlines() if line.strip()]
-    last = re.sub(r"\d+", "#", lines[-1] if lines else "")[:240]
-    return "error:" + hashlib.sha1(last.encode("utf-8")).hexdigest()[:12]
-
-
-def _jimaku_lookup_incomplete(detail: str) -> bool:
-    """The Jimaku lookup stopped on an error (unreachable, rate limited): it kept only the
-    candidates found before, so its result says nothing final about the episode."""
-    lowered = str(detail or "").casefold()
-    return "jimaku api error" in lowered or _subtitle_retry_is_rate_limit(lowered)
-
-
-def _upgrade_request_priority(request: dict[str, Any], default: int) -> int:
-    """Queue priority stored with an upgrade check or rebuild, ``default`` without one."""
-    try:
-        return max(0, int(request.get("requeue_priority", default)))
-    except (TypeError, ValueError):
-        return default
-
-
-def _subtitle_failure_backoff_seconds(*, poll_minutes: float, streak: int) -> float:
-    """The configured interval, doubled for each identical failure before, at most a day."""
-    configured = max(60.0, float(poll_minutes) * 60.0)
-    return min(24 * 3600.0, configured * (2 ** max(0, min(int(streak) - 1, 16))))
-
-
-_REAL_POPEN = subprocess.Popen
-
-
-def _signal_prepare_child(process: Any, sig: int, *, fallback: bool = True) -> None:
-    """Signal a prepare worker together with what it started (ffmpeg, alass, its pool).
-
-    The worker runs in its own process group (``start_new_session``), so the group
-    id is its pid. Stand-ins without a real process get terminate()/kill().
-    """
-    pid = getattr(process, "pid", None)
-    if isinstance(process, _REAL_POPEN) and isinstance(pid, int) and pid > 0 and pid != os.getpgrp():
-        try:
-            os.killpg(pid, sig)
-            return
-        except OSError:
-            pass
-    if not fallback:
-        return
-    if sig == signal.SIGKILL:
-        process.kill()
-    else:
-        process.terminate()
-
-
-def _stop_prepare_child(process: Any) -> None:
-    """SIGTERM to the worker's group, SIGKILL after 5 s; then nothing of it is left."""
-    _signal_prepare_child(process, signal.SIGTERM)
-    try:
-        process.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        _signal_prepare_child(process, signal.SIGKILL)
-        process.wait(timeout=5)
-    else:
-        # The worker stopped; a child of it that ignored SIGTERM must not run on.
-        _signal_prepare_child(process, signal.SIGKILL, fallback=False)
-
-
-def _subtitle_retry_delay_seconds(
-    *,
-    poll_minutes: float,
-    attempts: int,
-    detail: str,
-) -> float:
-    """Use the configured interval unless this is a network/service failure."""
-    configured = max(1.0, float(poll_minutes) * 60.0)
-    deterministic_validation = any(
-        marker in str(detail or "").casefold() for marker in _DETERMINISTIC_VALIDATION_MARKERS
-    )
-    if deterministic_validation:
-        return max(configured, 6 * 3600.0)
-    if _subtitle_retry_is_rate_limit(detail):
-        return configured
-    if not _subtitle_retry_is_network_error(detail):
-        return configured
-    if int(attempts) <= 12:
-        return configured
-    if int(attempts) <= 36:
-        return max(configured, 3600.0)
-    return max(configured, 6 * 3600.0)
-
-
-def _subtitle_source_retry_delay_seconds(
-    *,
-    poll_minutes: float,
-    media_status: str | None,
-    minimum_seconds: float = 5 * 60.0,
-) -> float:
-    """Poll airing titles promptly, but stop hammering finished archives.
-
-    A finished show's Jimaku candidate set normally changes rarely.  Airing
-    titles, unknown metadata, and not-yet-released titles retain the configured
-    short poll so a newly published subtitle is still discovered promptly.
-    """
-    configured = max(float(minimum_seconds), float(poll_minutes) * 60.0)
-    if str(media_status or "").strip().upper() == "FINISHED":
-        return max(configured, 24 * 3600.0)
-    return configured
-
-
 _PREPARATION_DETAIL_EN_REPLACEMENTS = (
     (
         "AniList: обновление прогресса отключено для этого запуска",
@@ -511,11 +286,13 @@ def _localize_preparation_detail(detail: str, *, language: str) -> str:
     return text
 
 
-def _subtitle_upgrade_backoff_hours(completed_checks: int) -> float:
+def _subtitle_upgrade_backoff_hours(completed_checks: int, *, finished: bool = False) -> float:
+    """Hours until a Ready episode is looked at again for better subtitles; ``finished``: the
+    title ended, its Jimaku files hardly change any more."""
     checks = max(0, int(completed_checks))
     if checks <= 1:
         return 6.0
-    return min(24.0, 6.0 * (2 ** (checks - 1)))
+    return min(72.0 if finished else 24.0, 6.0 * (2 ** min(checks - 1, 8)))
 
 
 _ARIA2_METADATA_RE = re.compile(r"[0-9a-f]{40}\.torrent")
@@ -610,6 +387,14 @@ class AniListSyncResult(list):
         self.used_cache = bool(used_cache)
         self.warning = str(warning or "")
         self.error = str(error or "")
+
+
+def _file_written_at(path: Path) -> int:
+    """When a file was last written (0 when it cannot be read)."""
+    try:
+        return int(Path(path).stat().st_mtime)
+    except OSError:
+        return 0
 
 
 class AnimeManager:
@@ -720,7 +505,7 @@ class AnimeManager:
         if not anime.episodes or anime.episodes < 1:
             return False
         ready_numbers = {
-            int(item.episode) for item in episodes if item.episode is not None and item.state in ready_states
+            number for item in episodes if item.state in ready_states for number in item.held_episodes
         }
         return all(number in ready_numbers for number in range(1, int(anime.episodes) + 1))
 
@@ -733,7 +518,7 @@ class AnimeManager:
         current = self.db.episode_by_path(video)
         if current is None or current.media_id is None or current.media_episode is None:
             return
-        next_number = int(current.media_episode) + 1
+        next_number = int(current.last_episode or current.media_episode) + 1
         ready = next(
             (
                 row
@@ -905,9 +690,9 @@ class AnimeManager:
             try:
                 # Watched episodes that could not reach AniList earlier go
                 # first, so the refreshed list already contains them.
-                flush_pending_statuses(self.db, client, self.logger)
-                flush_pending_scores(self.db, client, self.logger)
-                flush_pending_progress(self.db, client, self.config, self.logger)
+                flush_pending(self.db, client, self.config, self.logger)
+            except AniListError:
+                log_ignored()  # said by the change that could not be sent: it waits
             except Exception as exc:  # noqa: BLE001 - the list refresh still runs
                 self.logger.warning("FAIL step=anilist.pending_progress error=%r", exc)
             # Episodes watched (mpv, iPhone) while the list is on its way are not in it.
@@ -961,34 +746,26 @@ class AnimeManager:
         finally:
             client.close()
 
-        # A status set in the window that AniList has not received yet stays local.
+        # What AniList has not received yet (a status chosen, an episode watched while it was away)
+        # stays local, and so does an episode counted here after the list was requested (the
+        # iPhone's or mpv's watch reached AniList meanwhile): the older list would take it back.
         unsent = pending_statuses(self.db)
-        for item in items:
-            if int(item.media_id) in unsent:
-                item.status = unsent[int(item.media_id)]
+        laid_over = queued_changes(self.db, self.config, self.db.episodes_watched_since(list_requested_at))
         unsent_scores = pending_scores(self.db)
         for item in items:
+            item.status, item.progress = laid_over(
+                int(item.media_id), item.status, int(item.progress or 0), item.episodes
+            )
             if int(item.media_id) in unsent_scores:
                 item.user_score = unsent_scores[int(item.media_id)]
-        # So does an episode watched while AniList refused it: without this the
-        # older AniList progress would put the watched episode back to ready.
-        unsent_progress = pending_progress_by_media(self.db)
-        # An episode counted here after the list was requested (the iPhone's or mpv's
-        # watch reached AniList meanwhile): the older list would take it back to ready.
-        for media_id, number in self.db.episodes_watched_since(list_requested_at).items():
-            if number > unsent_progress.get(media_id, 0):
-                unsent_progress[media_id] = number
-        for item in items:
-            queued = unsent_progress.get(int(item.media_id), 0)
-            if queued > int(item.progress or 0):
-                item.progress = queued
         for media_id, entry in other_entries.items():
-            if int(media_id) in unsent:
-                # Titles outside Watching/Planning keep an unsent status too.
-                entry["status"] = unsent[int(media_id)]
-            queued = unsent_progress.get(int(media_id), 0)
-            if queued > int(entry.get("progress") or 0):
-                entry["progress"] = queued
+            # Titles outside Watching/Planning keep their unsent changes too.
+            entry["status"], entry["progress"] = laid_over(
+                int(media_id),
+                str(entry.get("status") or ""),
+                int(entry.get("progress") or 0),
+                entry.get("episodes"),
+            )
         list_entries = {
             int(item.media_id): {
                 "status": str(item.status or "").upper(),
@@ -1366,6 +1143,7 @@ class AnimeManager:
         try:
             return sorted(int(anime.media_id) for anime in self.db.anime_list() if not anime.titles)
         except Exception:  # noqa: BLE001 - unknown: the worker sends every entry's media
+            log_ignored()
             return None
 
     @staticmethod
@@ -2131,7 +1909,8 @@ class AnimeManager:
             release_episode=item.release_episode,
             is_batch=False,
             added_on=item.added_on,
-            completed_on=item.completed_on or int(time.time()),
+            # Not known: when the file was last written, not "now" (which moved on every sync).
+            completed_on=item.completed_on or _file_written_at(content) or int(time.time()),
             raw=raw,
         )
 
@@ -2699,7 +2478,7 @@ class AnimeManager:
                         str(item.video_path),
                     )
                     continue
-                self.db.delete_episode_record(item.video_path)
+                self.db.delete_episode_record(item.video_path, mistaken=True)
                 forgotten += 1
                 self.logger.info(
                     "RESULT step=library.isolated_episode action=forget media_id=%s episode=%s state=%s "
@@ -3025,6 +2804,7 @@ class AnimeManager:
             and not (forget_due_at and now >= forget_due_at)
         )
         if cache_hit:
+            self._number_one_part_files()
             items = self._cached_library_items()
             self.logger.info(
                 "CACHE step=library.scan_fingerprint age_s=%.1f files=%s rows=%s",
@@ -3193,7 +2973,7 @@ class AnimeManager:
                 stale.media_id,
                 stale.state,
             )
-            self.db.delete_episode_record(stale.video_path)
+            self.db.delete_episode_record(stale.video_path, mistaken=True)
 
         # Detach obviously impossible historical watched-folder matches without
         # contacting AniList. This is intentionally stronger than the network
@@ -3234,7 +3014,7 @@ class AnimeManager:
                 stale.media_id,
                 strict,
             )
-            self.db.delete_episode_record(resolved)
+            self.db.delete_episode_record(resolved, mistaken=True)
 
         client: AniListClient | None = None
         resolver_cache: dict[tuple[str, int | None, int | None, int | None], LibraryAnime | None] = {}
@@ -3557,7 +3337,7 @@ class AnimeManager:
                         stale.media_id,
                         stale.state,
                     )
-                    self.db.delete_episode_record(resolved)
+                    self.db.delete_episode_record(resolved, mistaken=True)
         finally:
             if client is not None:
                 client.close()
@@ -3574,6 +3354,7 @@ class AnimeManager:
                 repaired_completed,
             )
 
+        self._number_one_part_files()
         # A special or OVA the scan split into its own entry: its cover and AniList page
         # now, not after the next AniList refresh (Baccano! Bangai-hen).
         try:
@@ -3584,6 +3365,31 @@ class AnimeManager:
         self.db.set_state("library_scanned_at", str(time.time()))
         self.log(f"Library: videos found: {len(items)}")
         return items
+
+    def _number_one_part_files(self) -> int:
+        """The file of a one-part OVA, special or ONA is its episode 1, whatever its name.
+
+        Without the number it was no episode of its title: Home offered its download beside the
+        ready file, and the automatic search fetched another copy. Never an extra beside it (an
+        NCOP, one the person decides on), and no guess between two files.
+        """
+        numbered = 0
+        for media_id, videos in self.db.unnumbered_one_part_files().items():
+            files = [
+                video
+                for video in videos
+                if not parse_release_name(video.name).extra
+                and not self._extra_file_kept(video)
+                and not self._downloaded_extra_file_kind(video, media_id, None)
+            ]
+            if len(files) != 1:
+                continue
+            self.db.number_episode(files[0], 1)
+            numbered += 1
+            self.logger.info(
+                "REPAIR step=library.one_part_number media_id=%s video=%r", media_id, str(files[0])
+            )
+        return numbered
 
     # Feed clients outlive a Settings change: they read the address on use.
     def _weekly_rss_url(self) -> str:
@@ -3917,6 +3723,17 @@ class AnimeManager:
                 return None
         return number
 
+    @staticmethod
+    def _download_own_media_episode(item: Any) -> int | None:
+        """The episode a single-episode download was made for (its saved metadata)."""
+        for value in (getattr(item, "media_episode", None), getattr(item, "episode", None)):
+            if value is not None:
+                try:
+                    return int(value)
+                except (TypeError, ValueError):
+                    return None
+        return None
+
     def _download_name_media_episode(
         self, anime: LibraryAnime | None, item: Any, release_number: int | None, path: Path, requested: int
     ) -> int | None:
@@ -4069,7 +3886,44 @@ class AnimeManager:
         Part of the maintenance pass (inside the maintenance lock): it waits for the whole
         foreground session, a paused player too. See ``run_paused_intro_detection``.
         """
-        return int(self._intro_detection_pass(paused_ok=False).get("analysed") or 0)
+        signature = self._intro_library_signature()
+        try:
+            idle = json.loads(self.db.get_state(self.INTRO_IDLE_KEY, "") or "{}")
+            rested = time.time() - float(idle.get("at") or 0.0)
+            if idle.get("signature") == signature and 0 <= rested < self.INTRO_IDLE_SECONDS:
+                return 0
+        except (AttributeError, TypeError, ValueError):
+            pass
+        result = self._intro_detection_pass(paused_ok=False)
+        if result.get("status") == "idle":
+            self.db.set_state(
+                self.INTRO_IDLE_KEY, json.dumps({"signature": signature, "at": time.time()}, sort_keys=True)
+            )
+        return int(result.get("analysed") or 0)
+
+    # A pass with nothing to do rests this long, or until the library changes: the background
+    # agent started a Python worker for it every few minutes (2-3 s of CPU, 120 times a day).
+    INTRO_IDLE_SECONDS = 3600.0
+    INTRO_IDLE_KEY = "intro_pass_idle"
+
+    def _intro_library_signature(self) -> str:
+        """The files and titles an OP/ED pass looks at, read without numpy or FFmpeg."""
+        files: list[tuple[Any, ...]] = []
+        for item in self.db.episodes():
+            try:
+                stat = Path(item.video_path).stat()
+            except OSError:
+                continue
+            files.append((item.media_id, item.episode, str(item.video_path), stat.st_size, stat.st_mtime_ns))
+        titles = {row[0] for row in files}
+        shows = [
+            (anime.media_id, anime.status, anime.episodes, anime.format)
+            for anime in self.db.anime_list()
+            if anime.media_id in titles
+        ]
+        waiting = [str(path) for path in self.incomplete_download_paths()]
+        content = json.dumps([sorted(files, key=str), sorted(shows, key=str), sorted(waiting)], default=str)
+        return hashlib.sha1(content.encode("utf-8", "replace")).hexdigest()
 
     INTRO_REQUEST_RETRY_SECONDS = 30.0
     INTRO_REQUEST_MAX_SECONDS = 30 * 60.0
@@ -6415,6 +6269,7 @@ class AnimeManager:
                 self._subtitle_upgrade_state_key(value),
                 self._subtitle_upgrade_checked_key(value),
                 self._subtitle_upgrade_attempts_key(value),
+                self._subtitle_upgrade_evaluated_key(value),
                 self._manual_subtitle_state_key(value),
                 self._debug_force_subtitle_state_key(value),
                 self._subtitle_candidate_fingerprint_state_key(value),
@@ -7146,6 +7001,7 @@ class AnimeManager:
                 if known_offline(hash_):
                     return False
             except Exception:  # noqa: BLE001 - unknown means keep
+                log_ignored()
                 return False
         self.logger.info(
             "RELEASE step=download.unconfirmed_candidate media_id=%s episode=%s hash=%s backend=%s "
@@ -7602,7 +7458,17 @@ class AnimeManager:
                     snapshot=latest_snapshots.get(torrent_hash.casefold()),
                     elapsed_seconds=time.monotonic() - started_at,
                 )
+            keep_stalled = ""
             if stale_existing_hash and stale_existing_hash.casefold() != winner_hash.casefold():
+                keep_stalled = self._stalled_download_keep_reason(client, stale_existing_hash)
+            if keep_stalled:
+                self.logger.info(
+                    "KEEP step=torrent.race_replace_stalled old_hash=%s winner_hash=%s reason=%s",
+                    stale_existing_hash,
+                    winner_hash,
+                    keep_stalled,
+                )
+            elif stale_existing_hash and stale_existing_hash.casefold() != winner_hash.casefold():
                 try:
                     self._delete_confirmed_torrent(client, stale_existing_hash, delete_files=True)
                     delete_records = getattr(self.db, "delete_torrent_records", None)
@@ -7698,7 +7564,10 @@ class AnimeManager:
                 client, anime, episode=episode, batch=batch
             )
             if existing_request is not None:
-                snapshot = client.torrent_status(existing_request.torrent_hash)
+                # Asked strictly: qBittorrent not answering is not a stalled download. The soft
+                # status took a failed request for "no data moving", and the download (under 1 %)
+                # was deleted with its files once another release won. Raises: the race waits.
+                snapshot = self._strict_torrent_status(client, existing_request.torrent_hash)
                 # A pack that may hold this one episode is the pack's request, not a stalled
                 # copy of this one: it is never deleted to get the episode (add_release keeps
                 # it as the episode's download too), alive or not.
@@ -8030,6 +7899,20 @@ class AnimeManager:
             return False
         return 0 <= (datetime.date.today() - finished).days <= days
 
+    def _subtitle_age_days(
+        self, video: Path, anime: LibraryAnime | None, episode: int | None
+    ) -> float | None:
+        """Days since the episode came out (a finished title), else since its file came here
+        (None: not known, a file of the person's own)."""
+        if anime is not None and str(anime.media_status or "").strip().upper() == "FINISHED":
+            return subtitle_retry.finished_episode_days(anime, episode)
+        with self.db.connect() as conn:
+            row = conn.execute(
+                "SELECT downloaded_at FROM episodes WHERE video_path=?", (str(video),)
+            ).fetchone()
+        arrived = float(row["downloaded_at"] or 0.0) if row is not None else 0.0
+        return max(0.0, (time.time() - arrived) / 86400.0) if arrived > 0 else None
+
     ANILIST_STALE_SYNC_SECONDS = 24 * 3600.0
 
     def _anilist_sync_stale(self, *, now: float | None = None) -> bool:
@@ -8092,6 +7975,7 @@ class AnimeManager:
         try:
             return not check()
         except Exception:  # noqa: BLE001 - a broken check never cancels
+            log_ignored()
             return False
 
     def _log_release_search_cancelled(self, step: str, **fields: Any) -> None:
@@ -8677,6 +8561,7 @@ class AnimeManager:
             "episode-not-specified",
             "episode-pack",
             "ambiguous-episode-mismatch",
+            "earlier-part",
         }
         if blocked_reasons.intersection(item.reasons):
             return False
@@ -8712,13 +8597,18 @@ class AnimeManager:
 
     @staticmethod
     def _release_double_span(item: NyaaRelease) -> tuple[int, int] | None:
-        for reason in item.reasons:
+        for reason in getattr(item, "reasons", None) or ():
             text = str(reason)
             if text.startswith("double-episode="):
                 first, _, last = text.split("=", 1)[1].partition("-")
                 if first.isdigit() and last.isdigit():
                     return int(first), int(last)
         return None
+
+    @classmethod
+    def two_episode_releases(cls, releases: Iterable[NyaaRelease]) -> list[NyaaRelease]:
+        """The releases with two episodes in one file ("01-02"), offered for the first one."""
+        return [item for item in releases if cls._release_double_span(item) is not None]
 
     def _release_first_seen(self, item: NyaaRelease) -> float:
         """When the release appeared: its publish time, else when Pudge first saw it."""
@@ -8809,6 +8699,7 @@ class AnimeManager:
             "episode-not-specified",
             "episode-pack",
             "ambiguous-episode-mismatch",
+            "earlier-part",
         }
         if blocked_reasons.intersection(item.reasons):
             return False
@@ -9128,6 +9019,8 @@ class AnimeManager:
                     item.episode,
                     str(item.video_path),
                 )
+                continue
+            if self._being_watched(item.video_path, item.playback_updated_at):
                 continue
             candidates.append(item)
         candidates.sort(key=lambda item: (item.watched_at or 0.0, str(item.video_path)))
@@ -9537,6 +9430,61 @@ class AnimeManager:
         old_last, new_last = old.last_episode, new.last_episode
         return old_last is None or new_last is None or int(old_last) <= int(new_last)
 
+    # mpv saves its place every few seconds and a phone every 15: one this young is being watched.
+    BEING_WATCHED_SECONDS = 10 * 60.0
+
+    def _being_watched(self, video: Path, playback_updated_at: float | None) -> bool:
+        """Open in mpv (paused too), or watched on a phone minutes ago. The file and its row stay
+        until the watch is over: without the row the rest of it was not counted anywhere."""
+        if playback_updated_at and time.time() - float(playback_updated_at) < self.BEING_WATCHED_SECONDS:
+            return True
+        current = self.work_scheduler.foreground_video()
+        if current is None:
+            return False
+        try:
+            return current == video or current.resolve() == video.expanduser().resolve()
+        except (OSError, RuntimeError):
+            return False
+
+    def _watched_during_upgrade(self, job: Any, old_episode: LibraryEpisode | None) -> bool:
+        """The episode was watched in the copy being upgraded after the upgrade had started (one
+        watched before was given a better copy to be watched again)."""
+        if old_episode is not None:
+            state, watched_at = old_episode.state, old_episode.watched_at
+        else:
+            gone = gone_episodes.of_torrent(self.db, str(job["old_torrent_hash"] or "")) or {}
+            state, watched_at = gone.get("state"), gone.get("watched_at")
+        return state == "watched" and float(watched_at or 0.0) >= float(job["created_at"] or 0.0)
+
+    def _give_up_upgrade(self, clients: list[Any], job: Any, new_episode: LibraryEpisode | None) -> None:
+        """Remove a better copy that is not ready yet: its episode was watched meanwhile. Kept,
+        it became a "ready" copy of a watched episode that nothing deleted."""
+        new_hash = str(job["new_info_hash"] or "").lower()
+        try:
+            if new_episode is None:  # still downloading
+                for client in clients:
+                    if self._strict_torrent_status(client, new_hash) is not None:
+                        client.delete(new_hash, delete_files=True)
+            else:
+                video = new_episode.video_path
+                self._retire_torrent_file(clients, new_hash, video, self.db.download_by_hash(new_hash))
+                video.unlink(missing_ok=True)
+                if new_episode.subtitle_path is not None:
+                    new_episode.subtitle_path.unlink(missing_ok=True)
+        except (QBittorrentError, ManagerError, OSError) as exc:
+            self.logger.warning("RETRY step=nyaa.upgrade_cancel hash=%s error=%r", new_hash, str(exc)[:300])
+            return
+        self.db.delete_torrent_records(new_hash)
+        self.db.cancel_upgrade(new_hash)
+        if new_episode is not None:
+            self._forget_video_state([new_episode.video_path])
+        self.logger.info(
+            "DONE step=nyaa.upgrade_cancel reason=watched media_id=%s episode=%s new_hash=%s",
+            job["media_id"],
+            job["episode"],
+            new_hash,
+        )
+
     def finalize_ready_upgrades(self) -> int:
         """Replace old managed files only after the new episode is fully ready."""
         jobs = self.db.pending_upgrades()
@@ -9552,13 +9500,33 @@ class AnimeManager:
                 episode = int(job["episode"])
                 new_episode = self.db.episode_for_torrent(media_id, episode, new_hash)
                 old_episode = self.db.episode_for_torrent(media_id, episode, old_hash)
+                watched = self._watched_during_upgrade(job, old_episode)
+                if watched and not self._upgrade_replacement_ready(new_episode):
+                    self._give_up_upgrade(clients, job, new_episode)
+                    continue
                 if not self._upgrade_may_replace(new_episode, old_episode):
                     continue
+                if watched and old_episode is None:
+                    # The watched copy is deleted already: the better one follows it.
+                    self.db.schedule_cleanup(
+                        new_episode.video_path,
+                        self.config.agent.delete_after_watched_hours,
+                        media_id=media_id,
+                        episode=episode,
+                    )
                 old_video = (
                     old_episode.video_path
                     if old_episode is not None and old_episode.video_path != new_episode.video_path
                     else None
                 )
+                if old_video is not None and self._being_watched(old_video, old_episode.playback_updated_at):
+                    self.logger.info(
+                        "SKIP step=nyaa.upgrade_replace reason=being_watched media_id=%s episode=%s video=%r",
+                        media_id,
+                        episode,
+                        str(old_video),
+                    )
+                    continue
                 try:
                     # A batch's old copy: only that file goes, never the batch's other
                     # episodes with the torrent (Ansatsu Kyoushitsu).
@@ -9580,6 +9548,9 @@ class AnimeManager:
                             old_episode.subtitle_path.unlink(missing_ok=True)
                         if old_video is not None:
                             old_video.unlink(missing_ok=True)
+                            gone_episodes.hand_over(
+                                self.db, old_video, new_episode.video_path, since=job["created_at"]
+                            )
                             if not removed:
                                 self.db.delete_episode_record(old_video)
                 except OSError as exc:
@@ -9596,6 +9567,8 @@ class AnimeManager:
                     continue
                 if removed:
                     self.db.delete_torrent_records(old_hash)
+                if old_video is not None:
+                    self._forget_video_state([old_video])
                 self.db.complete_upgrade(new_hash)
                 self.logger.info(
                     "DONE step=nyaa.upgrade_replace media_id=%s episode=%s old_hash=%s new_hash=%s old_score=%.1f new_score=%.1f old_torrent_removed=%s",
@@ -9630,19 +9603,18 @@ class AnimeManager:
                 continue
             groups.setdefault((item.media_id, item.episode), []).append(item)
 
-        pending_by_key = {
-            (int(job["media_id"]), int(job["episode"])): str(job["new_info_hash"] or "").lower()
-            for job in self.db.pending_upgrades()
-        }
+        jobs = {(int(job["media_id"]), int(job["episode"])): job for job in self.db.pending_upgrades()}
 
-        plans: list[tuple[LibraryEpisode, list[LibraryEpisode]]] = []
+        # The copy that stays, the ones that go, and when the upgrade to it was started.
+        plans: list[tuple[LibraryEpisode, list[LibraryEpisode], float | None]] = []
         for key, items in groups.items():
             hashes = {item.torrent_hash.lower() for item in items}
             if len(hashes) < 2:
                 continue
 
             winner: LibraryEpisode | None = None
-            pending_hash = pending_by_key.get(key, "")
+            job = jobs.get(key)
+            pending_hash = str(job["new_info_hash"] or "").lower() if job is not None else ""
             if pending_hash:
                 winner = next(
                     (item for item in items if item.torrent_hash.lower() == pending_hash),
@@ -9690,9 +9662,12 @@ class AnimeManager:
                 download = self.db.download_by_hash(loser.torrent_hash)
                 if download is not None and download.is_batch:
                     continue
+                if self._being_watched(loser.video_path, loser.playback_updated_at):
+                    continue
                 safe_losers.append(loser)
             if safe_losers:
-                plans.append((winner, safe_losers))
+                upgraded = pending_hash and winner.torrent_hash.lower() == pending_hash
+                plans.append((winner, safe_losers, job["created_at"] if upgraded else None))
 
         if not plans:
             return 0
@@ -9700,7 +9675,7 @@ class AnimeManager:
         removed = 0
         clients = self._replacement_clients()
         try:
-            for winner, losers in plans:
+            for winner, losers, upgrade_since in plans:
                 for loser in losers:
                     old_hash = loser.torrent_hash.lower()
                     old_video = loser.video_path if loser.video_path != winner.video_path else None
@@ -9730,10 +9705,14 @@ class AnimeManager:
                         )
                         self.log(f"Duplicate #{winner.episode}: the old file could not be deleted: {exc}")
                         continue
+                    if old_video is not None:
+                        gone_episodes.hand_over(self.db, old_video, winner.video_path, since=upgrade_since)
                     if torrent_removed:
                         self.db.delete_torrent_records(old_hash)
                     elif old_video is not None:
                         self.db.delete_episode_record(old_video)
+                    if old_video is not None:
+                        self._forget_video_state([old_video])
                     self.logger.info(
                         "DONE step=nyaa.duplicate_replace media_id=%s episode=%s old_hash=%s new_hash=%s old_torrent_removed=%s",
                         winner.media_id,
@@ -10066,6 +10045,7 @@ class AnimeManager:
         try:
             current = list(anime_list(("CURRENT",)))
         except Exception:
+            log_ignored()
             return 0
         for anime in current:
             released = anime.released_episodes
@@ -10076,6 +10056,7 @@ class AnimeManager:
                 try:
                     intent = intents.get(int(anime.media_id), int(episode), False)
                 except Exception:
+                    log_ignored()
                     intent = None
                 if not isinstance(intent, dict) or str(intent.get("state") or "").casefold() != "complete":
                     continue
@@ -10085,6 +10066,7 @@ class AnimeManager:
                     if bool(has_episode(int(anime.media_id), int(episode))):
                         continue
                 except Exception:
+                    log_ignored()
                     continue
                 intents.clear(int(anime.media_id), int(episode), False)
                 repaired += 1
@@ -10151,6 +10133,7 @@ class AnimeManager:
         try:
             return bool(check()) if callable(check) else False
         except Exception:  # noqa: BLE001 - unknown means "report the error"
+            log_ignored()
             return False
 
     def _stop_aria2_when_idle(self, client: Any) -> bool:
@@ -10162,6 +10145,7 @@ class AnimeManager:
         try:
             idle = bool(is_idle())
         except Exception:  # noqa: BLE001 - a failed probe is not idleness
+            log_ignored()
             idle = False
         now = time.monotonic()
         if not idle:
@@ -10829,6 +10813,25 @@ class AnimeManager:
                     or str(existing.torrent_hash or "").casefold() == item.torrent_hash.casefold()
                 )
             )
+            if (
+                not identity_matches
+                and media_number is None
+                and not item.is_batch
+                and existing is not None
+                and item.media_episode is not None
+                and existing.media_id == expected_media
+                and existing_episode == int(item.media_episode)
+                and (release_number is None or existing.release_episode == int(release_number))
+                and str(existing.torrent_hash or "").casefold() == str(item.torrent_hash or "").casefold()
+            ):
+                # The file's number is not proven here (an absolute 179 of a season of unknown
+                # length, no network), and its row already has this very download's own episode
+                # (written from the download by the repair of completed downloads): that row
+                # stands. Registered as a file of no episode, its subtitles were queued for
+                # "episode 179" and the repair wrote episode 9 back, about once a minute; and its
+                # Watched mark did not hold (Black Clover 2nd Season E9 was never deleted).
+                media_number = existing_episode
+                identity_matches = True
             # Ready/Watched is terminal only for the *same managed episode*. A
             # path row left behind with an old/absolute identity must not block
             # the authoritative torrent metadata from repairing season-local
@@ -10924,7 +10927,7 @@ class AnimeManager:
         try:
             return self._cached_embedded_subtitle_details(video)
         except Exception:  # noqa: BLE001 - a failed probe is never cached: checked as before
-            pass
+            log_ignored()
         source, path = japanese_subtitle_source(
             video,
             ffprobe=self.config.tools.ffprobe,
@@ -10972,6 +10975,45 @@ class AnimeManager:
     @staticmethod
     def _subtitle_upgrade_attempts_key(video: Path) -> str:
         return "subtitle_upgrade_checks:" + hashlib.sha1(str(video.resolve()).encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _subtitle_upgrade_evaluated_key(video: Path) -> str:
+        return "subtitle_upgrade_evaluated:" + hashlib.sha1(str(video.resolve()).encode("utf-8")).hexdigest()
+
+    def _evaluated_candidate_set(self, video: Path) -> str:
+        """The candidate set an upgrade check of this video already compared with the same
+        settings and engine ("" when none): the same files would give the same choice."""
+        try:
+            stored = json.loads(self.db.get_state(self._subtitle_upgrade_evaluated_key(video), "") or "{}")
+            if stored.get("engine") == evaluation_key(video, self.config):
+                return str(stored.get("candidates") or "")
+        except (AttributeError, OSError, TypeError, ValueError):
+            pass
+        return ""
+
+    SUBTITLE_ENGINE_KEY = "subtitle_engine"
+
+    def _subtitle_engine_since(self, now: float) -> float:
+        """When the present versions of the alignment first ran here. What was checked before that
+        is checked again soon: subtitles prepared by an old version were left as they were."""
+        engine = subtitle_engine_version()
+        try:
+            stored = json.loads(self.db.get_state(self.SUBTITLE_ENGINE_KEY, "") or "{}")
+            if stored.get("engine") == engine:
+                return min(now, float(stored.get("since") or 0.0))
+        except (AttributeError, TypeError, ValueError):
+            pass
+        self.db.set_state(
+            self.SUBTITLE_ENGINE_KEY, json.dumps({"engine": engine, "since": now}, sort_keys=True)
+        )
+        return now
+
+    def _remember_evaluated_candidates(self, video: Path, fingerprint: str) -> None:
+        try:
+            value = {"candidates": fingerprint, "engine": evaluation_key(video, self.config)}
+        except OSError:
+            return
+        self.db.set_state(self._subtitle_upgrade_evaluated_key(video), json.dumps(value, sort_keys=True))
 
     def _is_legacy_ocr_prepared_subtitle(self, item: LibraryEpisode) -> bool:
         """Recognize OCR results created before subtitle provenance was stored in DB."""
@@ -11202,7 +11244,7 @@ class AnimeManager:
                 item.video_path,
                 item.media_id,
                 item.episode,
-                priority=_upgrade_request_priority(request, 0 if request.get("rebuild_rule") else 120),
+                priority=subtitle_retry.request_priority(request, 0 if request.get("rebuild_rule") else 120),
                 error=str(request.get("requeue_reason") or err("jobs.checkingUpgrade")),
             )
         return restored
@@ -11256,10 +11298,11 @@ class AnimeManager:
                     item.media_id,
                     item.episode,
                     priority=80,
-                    delay_seconds=_subtitle_source_retry_delay_seconds(
+                    delay_seconds=subtitle_retry.source_retry_delay_seconds(
                         poll_minutes=self.config.agent.subtitle_poll_minutes,
                         media_status=(anime.media_status if anime is not None else None),
                         minimum_seconds=60.0,
+                        days=self._subtitle_age_days(item.video_path, anime, item.media_episode),
                     ),
                     error=err("manager.ocrTimingNeedsReview"),
                 )
@@ -11447,14 +11490,37 @@ class AnimeManager:
             return 0
         now = time.time()
         scheduled = 0
+        media_finished: dict[int | None, bool] = {}
+        engine_since = self._subtitle_engine_since(now)
+        # What is being watched comes first: a pass takes two episodes of the whole library.
+        watching = {anime.media_id for anime in self.db.anime_list(("CURRENT", "REPEATING"))}
         episodes = sorted(
             self.db.episodes(),
-            key=lambda item: (item.playback_updated_at or 0.0, str(item.video_path)),
+            key=lambda item: (
+                item.media_id not in watching,
+                item.playback_updated_at or 0.0,
+                str(item.video_path),
+            ),
         )
         for item in episodes:
             if not self.japanese_subtitles_required(item.media_id):
                 continue
-            if item.state == "watched" or not item.video_path.is_file():
+            if not item.video_path.is_file():
+                continue
+            if item.state != "ready":
+                # Unsynced subtitles, or OCR text, an episode plays until it has better ones are
+                # no selection to compare with: the check that found none made them Ready. Its
+                # own job looks for better ones, at once when the user asks.
+                if force and checks_left > 0 and item.state in {"couldnt_sync", "waiting_text_subtitles"}:
+                    self.db.queue_subtitle_job(
+                        item.video_path,
+                        item.media_id,
+                        item.episode,
+                        priority=180,
+                        error=err("jobs.checkingUpgrade"),
+                    )
+                    checks_left -= 1
+                    scheduled += 1
                 continue
             if item.subtitle_path is None and item.embedded_subtitle_id is None:
                 continue
@@ -11547,7 +11613,18 @@ class AnimeManager:
                 completed_checks = max(0, int(self.db.get_state(attempts_key, "0") or 0))
             except ValueError:
                 completed_checks = 0
-            cooldown = _subtitle_upgrade_backoff_hours(completed_checks) * 3600.0
+            if item.media_id not in media_finished:
+                anime = self.db.get_anime(item.media_id) if item.media_id is not None else None
+                ended = subtitle_retry.days_since(anime.end_date) if anime is not None else None
+                media_finished[item.media_id] = str(
+                    getattr(anime, "media_status", "") or ""
+                ).strip().upper() == "FINISHED" and (ended is None or ended > 45)
+            if last_checked < engine_since:
+                completed_checks = 0
+            cooldown = (
+                _subtitle_upgrade_backoff_hours(completed_checks, finished=media_finished[item.media_id])
+                * 3600.0
+            )
             if not force and last_checked and now - last_checked < cooldown:
                 continue
             request = {
@@ -11619,6 +11696,7 @@ class AnimeManager:
         try:
             item = self.db.episode_by_path(video)
         except Exception:
+            log_ignored()
             return False
         if (
             item is None
@@ -11634,6 +11712,7 @@ class AnimeManager:
                 episode=item.media_episode if item.media_episode is not None else item.episode,
             )
         except Exception:
+            log_ignored()
             return False
         if not isinstance(history, dict):
             return False
@@ -11970,6 +12049,18 @@ class AnimeManager:
             else self._media_episode_from_release(anime, release_number, release_name=str(resolved))
         )
 
+        current = self.db.episode_by_path(resolved)
+        if (
+            current is not None
+            and current.media_id == item.media_id
+            and (current.media_episode if current.media_episode is not None else current.episode)
+            == media_number
+            and (release_number is None or current.release_episode == release_number)
+        ):
+            # The row already says what the download says: written again, a Ready episode
+            # went back to Waiting and its subtitles were prepared once more on every poll.
+            return
+
         subtitle_source, subtitle_path = japanese_subtitle_source(
             resolved,
             ffprobe=self.config.tools.ffprobe,
@@ -12071,6 +12162,49 @@ class AnimeManager:
                 reported.add(key)
                 self._reported_download_owner_conflicts = reported
         return True
+
+    def _release_owner_of_file(self, item, path: Path, downloads) -> Any | None:
+        """Another complete single-episode download of the same title made for this file's own
+        release, when ``item`` was made for another one.
+
+        "[SubsPlease] Show - 179" is the download of 179's: a stale record of episode 2 (its own
+        file deleted after watching) that took the one file left in the folder for its payload
+        fought the download of 179 for that file's row on every poll. Same release, or a file
+        without a number: no other owner (a better release of the same episode replaces it).
+        """
+        if getattr(item, "is_batch", False) or item.media_id is None or item.release_episode is None:
+            return None
+        parsed = parse_anime_filename(path).episode
+        if parsed is None or int(parsed) == int(item.release_episode):
+            return None
+        own = str(item.torrent_hash or "").strip().casefold()
+        resolved = path.resolve()
+        for other in downloads:
+            if str(other.torrent_hash or "").strip().casefold() == own or getattr(other, "is_batch", False):
+                continue
+            if other.media_id != item.media_id or other.release_episode is None:
+                continue
+            if int(other.release_episode) != int(parsed) or not self._download_is_complete(other):
+                continue
+            content = self._download_content_path(other)
+            if content is not None and content.resolve() == resolved:
+                return other
+        return None
+
+    def _forget_stale_download(self, item, path: Path, owner) -> None:
+        """A finished download whose only file is another download's release: its own payload is
+        gone (deleted after watching). The record goes (the torrent list showed it Finished for
+        good); no file is touched."""
+        self.logger.info(
+            "CLEANUP step=download.stale_record hash=%s media_id=%s episode=%s release=%s file=%r owner=%s files_kept=true",
+            item.torrent_hash,
+            item.media_id,
+            item.media_episode,
+            item.release_episode,
+            str(path),
+            owner.torrent_hash,
+        )
+        self.db.delete_download_record(item.torrent_hash)
 
     def _row_owned_by_other_title(self, item, path: Path) -> bool:
         row = self.db.episode_by_path(path.resolve())
@@ -12184,6 +12318,13 @@ class AnimeManager:
             candidate_files = files_by_hash.get(item.torrent_hash)
             if candidate_files is None:
                 candidate_files = self._completed_download_video_files(item, walk_save_path=not from_poll)
+            if not candidate_files and content.is_file():
+                # Its payload is another download's release (its own file is gone): a stale
+                # record, Finished in the torrent list for good.
+                owner = self._release_owner_of_file(item, content, downloads)
+                if owner is not None:
+                    self._forget_stale_download(item, content, owner)
+                    continue
             if scan_roots is None:
                 scan_roots = self._library_scan_roots()
             # Preparation drops the row of a file aria2 has not finished: restoring it
@@ -12230,6 +12371,13 @@ class AnimeManager:
                 release_number = identity.episode or item.release_episode
                 download_anime = self.db.get_anime(item.media_id) if item.media_id else None
                 expected = self._download_file_media_episode(download_anime, item, release_number, path)
+                if expected is None and not item.is_batch:
+                    # A number the mapping cannot place here (an absolute 179 of a season of
+                    # unknown length, no network): a single-episode download's own episode is
+                    # the row the repair below writes. Unplaced, the row never matched: every
+                    # poll repaired it, reset it to Waiting and prepared its subtitles again
+                    # (Black Clover 2nd Season E9: about 200 times a day).
+                    expected = self._download_own_media_episode(item)
                 if item.is_batch and self._extra_file_kind(download_anime, path.name):
                     release_number = expected = None  # as registered (an extra file)
                 actual = row.media_episode if row.media_episode is not None else row.episode
@@ -12374,11 +12522,7 @@ class AnimeManager:
         self.reconcile_prepared_subtitle_rows(int(media_id))
         self.reconcile_completed_download_rows(int(media_id), episode)
         local_items = self.db.episodes(int(media_id))
-        selected_for_request = (
-            next((item for item in local_items if item.episode == int(episode)), None)
-            if episode is not None
-            else None
-        )
+        selected_for_request = file_of_episode(local_items, episode) if episode is not None else None
         if selected_for_request is None and self.downloads_configured():
             try:
                 self.sync_downloads()
@@ -12394,7 +12538,7 @@ class AnimeManager:
             local_items = self.db.episodes(int(media_id))
         selected = None
         if episode is not None:
-            selected = next((item for item in local_items if item.episode == int(episode)), None)
+            selected = file_of_episode(local_items, episode)
         if selected is None and local_items and episode is None:
             selected = next(
                 (item for item in local_items if item.state not in {"watched", "ready"}),
@@ -12870,12 +13014,14 @@ class AnimeManager:
         try:
             item = self.db.episode_by_path(video)
         except Exception:
+            log_ignored()
             return None
         if item is None or item.subtitle_path is not None or item.embedded_subtitle_id is not None:
             return None
         try:
             history = self.db.latest_selected_subtitle(video)
         except Exception:
+            log_ignored()
             return None
         if not isinstance(history, dict):
             return None
@@ -12986,74 +13132,6 @@ class AnimeManager:
     def _subtitle_failure_streak_state_key(cls, video: Path) -> str:
         return cls._subtitle_candidate_fingerprint_state_key(video) + ":failure_streak"
 
-    def _count_subtitle_failure(
-        self,
-        video: Path,
-        signature: str,
-        *,
-        generation: int | None = None,
-        owner_token: str | None = None,
-    ) -> int:
-        """Count this failure; return how many identical ones came in a row."""
-        key = self._subtitle_failure_streak_state_key(video)
-        try:
-            previous = json.loads(self.db.get_state(key, "") or "{}")
-        except (TypeError, ValueError, json.JSONDecodeError):
-            previous = {}
-        if not isinstance(previous, dict) or previous.get("signature") != signature:
-            previous = {}
-        try:
-            streak = max(0, int(previous.get("count") or 0)) + 1
-        except (TypeError, ValueError):
-            streak = 1
-        self.db.set_state_if_subtitle_job_owned(
-            key,
-            json.dumps({"signature": signature, "count": streak}),
-            video_path=video,
-            generation=generation,
-            owner_token=owner_token,
-        )
-        return streak
-
-    def _retry_unfinished_subtitle_run(
-        self,
-        video: Path,
-        detail: str,
-        *,
-        signature: str,
-        generation: int | None = None,
-        owner_token: str | None = None,
-    ) -> None:
-        """A run that ended without a verdict (20-minute timeout, the worker failed to start).
-
-        The episode keeps its playable fallback. Each identical failure in a row doubles
-        the wait; after ``SUBTITLE_FAILURE_STREAK_CAP`` of them the job waits for the
-        person (Action required) instead of burning another 20 minutes.
-        """
-        owner_kwargs = {"generation": generation, "owner_token": owner_token}
-        streak = self._count_subtitle_failure(video, signature, **owner_kwargs)
-        delay = _subtitle_failure_backoff_seconds(
-            poll_minutes=self.config.agent.subtitle_poll_minutes, streak=streak
-        )
-        exhausted = streak >= SUBTITLE_FAILURE_STREAK_CAP
-        self.db.reschedule_subtitle_job(
-            video,
-            detail,
-            delay,
-            count_attempt=True,
-            action_code=SUBTITLE_RETRY_EXHAUSTED if exhausted else "",
-            **owner_kwargs,
-        )
-        self.logger.info(
-            "RETRY step=subtitle.prepare reason=%s video=%s streak=%s delay_s=%s exhausted=%s detail=%r",
-            signature,
-            video.name,
-            streak,
-            0 if exhausted else int(delay),
-            exhausted,
-            str(detail)[-300:],
-        )
-
     def process_subtitle_jobs(
         self,
         limit: int = 4,
@@ -13083,1591 +13161,28 @@ class AnimeManager:
         if not preferred_paths and jobs:
             jobs = self._throttle_sync_update_requeues(jobs)
 
-        def scheduler_wait_detail(reason: str) -> str:
-            return {
-                "energy_saving": err("jobs.pausedEnergySaving"),
-                "thermal": err("jobs.pausedThermal"),
-                "foreground": err("jobs.foregroundPlayback"),
-            }.get(str(reason), err("jobs.backgroundDeferred"))
-
-        def requeue_unstarted(start_index: int, reason: str = "foreground") -> None:
-            # Never tried: no attempt is counted and the priority stays.
-            for queued in jobs[start_index:]:
-                queued_video = Path(str(queued["video_path"]))
-                self.db.reschedule_subtitle_job(
-                    queued_video,
-                    scheduler_wait_detail(reason),
-                    60,
-                    generation=int(queued["generation"] or 0),
-                    owner_token=str(queued["owner_token"] or ""),
-                )
-
-        # A job someone waits for ("fresh subtitles", a retry) runs at USER priority:
-        # only playback in the foreground stops it, not energy saving.
-        job_priority = WorkPriority.USER if wait_for_slot else WorkPriority.BACKGROUND
-
-        for job_index, job in enumerate(jobs):
-            video = Path(str(job["video_path"]))
-            media_id = int(job["media_id"]) if job["media_id"] is not None else None
-            episode = int(job["episode"]) if job["episode"] is not None else None
-            job_generation = int(job["generation"] or 0)
-            job_owner_token = str(job["owner_token"] or "")
-            owner_kwargs = {
-                "generation": job_generation,
-                "owner_token": job_owner_token,
-            }
-
-            def job_still_owned() -> bool:
-                return self.db.subtitle_job_owned(video, job_generation, job_owner_token)
-
-            if media_id is not None and not self.japanese_subtitles_required(media_id):
-                self.db.delete_subtitle_job(video, **owner_kwargs)
-                self.logger.info(
-                    "SKIP step=subtitle.prepare reason=japanese_subtitles_optional media_id=%s episode=%s video=%s",
-                    media_id,
-                    episode,
-                    video.name,
-                )
-                continue
-            if not wait_for_slot:
-                block_reason = self.work_scheduler.background_wait_reason()
-                if block_reason is not None:
-                    self.db.reschedule_subtitle_job(
-                        video, scheduler_wait_detail(block_reason), 60, **owner_kwargs
-                    )
-                    self.logger.info(
-                        "RETRY step=subtitle.prepare reason=%s media_id=%s episode=%s video=%s delay_s=60",
-                        block_reason,
-                        job["media_id"],
-                        job["episode"],
-                        video.name,
-                    )
-                    requeue_unstarted(job_index + 1, block_reason)
-                    break
-            if not video.is_file() and self._missing_video_was_watched(video, media_id, episode):
-                # Cleanup deleted a watched episode: nothing will ever need its subtitles.
-                self.db.delete_subtitle_job(video, **owner_kwargs)
-                self.logger.info(
-                    "SKIP step=subtitle.prepare reason=watched_video_gone media_id=%s episode=%s video=%s",
-                    media_id,
-                    episode,
-                    video.name,
-                )
-                continue
-            if not video.is_file():
-                self.logger.info(
-                    "RETRY step=subtitle.prepare reason=video_missing media_id=%s episode=%s video=%s delay_s=%s",
-                    job["media_id"],
-                    job["episode"],
-                    video.name,
-                    15 * 60,
-                )
-                self.db.postpone_subtitle_job(
-                    video, err("jobs.videoNotAvailableYet"), 15 * 60, **owner_kwargs
-                )
-                continue
-            incomplete_roots = self.incomplete_download_paths()
-            if any(video.resolve() == root or root in video.resolve().parents for root in incomplete_roots):
-                self.db.postpone_subtitle_job(video, err("jobs.torrentWriting"), 15 * 60, **owner_kwargs)
-                self.logger.info(
-                    "RETRY step=subtitle.prepare reason=download_incomplete media_id=%s episode=%s video=%s delay_s=%s",
-                    job["media_id"],
-                    job["episode"],
-                    video.name,
-                    15 * 60,
-                )
-                continue
-            if self.unfinished_library_video(video):
-                # A removed candidate's empty file: no episode, nothing to retry for a day.
-                self.db.delete_episode_record(video)
-                self.logger.info(
-                    "SKIP step=subtitle.prepare reason=unfinished_video media_id=%s episode=%s video=%s",
-                    job["media_id"],
-                    job["episode"],
-                    video.name,
-                )
-                continue
-            if episode is None and self._own_extra_file(video):
-                # An NCOP/NCED/PV of the person's own folder: it stays in the Library and
-                # never waits for subtitles.
-                self.db.mark_subtitle_job_needs_action(
-                    video, err("jobs.extraFileKept"), self.EXTRA_FILE_KEPT, **owner_kwargs
-                )
-                self.logger.info(
-                    "SKIP step=subtitle.prepare reason=own_extra_file media_id=%s video=%s",
-                    media_id,
-                    video.name,
-                )
-                continue
-            extra_kind = self._downloaded_extra_file_kind(video, media_id, episode)
-            if extra_kind:
-                kept = bool(self.db.get_state(self._extra_file_kept_state_key(video), ""))
-                self.db.mark_subtitle_job_needs_action(
-                    video,
-                    err("jobs.extraFileKept") if kept else err("jobs.extraDownloadFile", kind=extra_kind),
-                    self.EXTRA_FILE_KEPT if kept else self.EXTRA_FILE_REVIEW,
-                    **owner_kwargs,
-                )
-                self.logger.info(
-                    "SKIP step=subtitle.prepare reason=extra_download_file kind=%s kept=%s media_id=%s video=%s",
-                    extra_kind,
-                    kept,
-                    media_id,
-                    video.name,
-                )
-                continue
-            probe = None
-            if video.stat().st_size >= 1024 * 1024:
-                try:
-                    probe = subprocess.run(
-                        [
-                            self.config.tools.ffprobe,
-                            "-v",
-                            "error",
-                            "-show_entries",
-                            "format=duration",
-                            "-of",
-                            "default=noprint_wrappers=1:nokey=1",
-                            str(video),
-                        ],
-                        check=False,
-                        capture_output=True,
-                        text=True,
-                        timeout=15,
-                    )
-                except (OSError, subprocess.TimeoutExpired):
-                    probe = None
-            if probe is not None and probe.returncode != 0:
-                probe_error = str(probe.stderr or "")
-                if self._repair_unreadable_orphaned_download(
-                    video,
-                    media_id=media_id,
-                    episode=episode,
-                    attempts=int(job["attempts"] or 0),
-                    probe_error=probe_error,
-                ):
-                    # The stale episode/job row was removed and a clean managed
-                    # download was started (or queued). Do not keep retrying
-                    # subtitle preparation against the quarantined payload.
-                    continue
-                self.db.postpone_subtitle_job(video, err("jobs.containerUnreadable"), 60 * 60, **owner_kwargs)
-                self.logger.info(
-                    "RETRY step=subtitle.prepare reason=video_container_unreadable media_id=%s episode=%s video=%s delay_s=%s error=%r",
-                    job["media_id"],
-                    job["episode"],
-                    video.name,
-                    60 * 60,
-                    probe_error[-500:],
-                )
-                continue
-            command = [
-                python_executable(),
-                "-m",
-                "pudge.cli",
-                "--prepare-only",
-                "--no-anilist-progress",
-            ]
-            upgrade_key = self._subtitle_upgrade_state_key(video)
-            upgrade_raw = self.db.get_state(upgrade_key, "").strip()
-            try:
-                upgrade_request = json.loads(upgrade_raw) if upgrade_raw else None
-            except (TypeError, ValueError, json.JSONDecodeError):
-                upgrade_request = None
-            if not isinstance(upgrade_request, dict):
-                upgrade_request = None
-            if upgrade_request is None:
-                recovered = self._recover_selected_text_subtitle_from_history(
-                    video, media_id=media_id, episode=episode, **owner_kwargs
-                )
-                if recovered is not None:
-                    ready += 1
-                    continue
-            previous_backup: Path | None = None
-            if upgrade_request is not None:
-                command.append("--force-search")
-                previous_value = str(upgrade_request.get("previous_subtitle_path") or "").strip()
-                previous_path = Path(previous_value) if previous_value else None
-                if previous_path is not None and previous_path.is_file():
-                    backup_dir = self.config.paths.cache_dir / "subtitle-upgrade-backups"
-                    backup_dir.mkdir(parents=True, exist_ok=True)
-                    previous_backup = backup_dir / (
-                        hashlib.sha1(str(video).encode("utf-8")).hexdigest() + previous_path.suffix.casefold()
-                    )
-                    shutil.copy2(previous_path, previous_backup)
-
-            def restore_upgrade_selection(reason: str, *, paused: bool = False) -> bool:
-                if upgrade_request is None:
-                    return False
-                fresh_rebuild = bool(upgrade_request.get("fresh_rebuild"))
-                previous_value = str(upgrade_request.get("previous_subtitle_path") or "").strip()
-                previous_path = Path(previous_value) if previous_value else None
-                previous_sid_raw = upgrade_request.get("previous_embedded_sid")
-                previous_sid = int(previous_sid_raw) if previous_sid_raw is not None else None
-                if previous_backup is not None and previous_path is not None and previous_backup.is_file():
-                    previous_path.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(previous_backup, previous_path)
-                if not self.db.set_subtitle_ready(
-                    video,
-                    previous_path,
-                    previous_sid,
-                    origin=str(upgrade_request.get("previous_origin") or ""),
-                    clear_state_keys=(
-                        (upgrade_key, self._subtitle_force_rebuild_state_key(video))
-                        if fresh_rebuild and not paused
-                        else (upgrade_key,)
-                    ),
-                    **owner_kwargs,
-                ):
-                    return False
-                if fresh_rebuild and paused:
-                    # Paused (playback, energy): the rebuild goes on later, at its own
-                    # priority. A rebuild rule's job keeps its reason (and the throttle
-                    # marker of a sync update) and stays below new downloads and the
-                    # checks the person asked for.
-                    rule_rebuild = bool(upgrade_request.get("rebuild_rule"))
-                    self.db.set_state(upgrade_key, json.dumps(upgrade_request, ensure_ascii=False))
-                    self.db.queue_subtitle_job(
-                        video,
-                        media_id,
-                        int(job["episode"]) if job["episode"] is not None else None,
-                        delay_seconds=60,
-                        priority=_upgrade_request_priority(upgrade_request, 0 if rule_rebuild else 260),
-                        error=(
-                            str(upgrade_request.get("requeue_reason") or reason) if rule_rebuild else reason
-                        ),
-                    )
-                    if previous_backup is not None:
-                        previous_backup.unlink(missing_ok=True)
-                    return True
-                self.db.record_subtitle_history(
-                    video_path=video,
-                    media_id=media_id,
-                    episode=int(job["episode"]) if job["episode"] is not None else None,
-                    source="",
-                    candidate_name="",
-                    candidate_path="",
-                    score=None,
-                    status="rejected",
-                    reason=reason,
-                    details={"upgrade_interrupted": True},
-                )
-                if previous_backup is not None:
-                    previous_backup.unlink(missing_ok=True)
-                return True
-
-            def retry_rule_rebuild_later(detail: str, signature: str) -> bool:
-                """A rebuild rule's run that failed for a passing reason runs again later.
-
-                Jimaku unreachable or rate limited, a lookup cut short by a Jimaku error,
-                the 20-minute timeout, a worker that did not start: the old subtitles
-                stay, and so do the request and the forced rebuild. Each identical
-                failure doubles the wait; the ``SUBTITLE_FAILURE_STREAK_CAP``-th ends the
-                rebuild like a definitive failure (False: the caller ends it).
-                """
-                if upgrade_request is None or not upgrade_request.get("rebuild_rule"):
-                    return False
-                streak = self._count_subtitle_failure(video, signature, **owner_kwargs)
-                if streak >= SUBTITLE_FAILURE_STREAK_CAP:
-                    self.logger.info(
-                        "SKIP step=subtitle.rebuild reason=retries_exhausted video=%s signature=%s streak=%s",
-                        video.name,
-                        signature,
-                        streak,
-                    )
-                    return False
-                previous_value = str(upgrade_request.get("previous_subtitle_path") or "").strip()
-                previous_path = Path(previous_value) if previous_value else None
-                if previous_backup is not None and previous_path is not None and previous_backup.is_file():
-                    previous_path.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(previous_backup, previous_path)
-                delay = _subtitle_failure_backoff_seconds(
-                    poll_minutes=self.config.agent.subtitle_poll_minutes, streak=streak
-                )
-                self.db.reschedule_subtitle_job(
-                    video,
-                    str(upgrade_request.get("requeue_reason") or detail),
-                    delay,
-                    count_attempt=True,
-                    keep_priority=True,
-                    **owner_kwargs,
-                )
-                if previous_backup is not None:
-                    previous_backup.unlink(missing_ok=True)
-                self.logger.info(
-                    "RETRY step=subtitle.rebuild reason=transient video=%s signature=%s streak=%s "
-                    "delay_s=%s detail=%r",
-                    video.name,
-                    signature,
-                    streak,
-                    int(delay),
-                    str(detail)[-300:],
-                )
-                return True
-
-            anime = self.db.get_anime(media_id) if media_id is not None else None
-            # No AniList title (an OVA of the person's own folder, an unmatched file),
-            # or no episode of a multi-episode title: retrying every half hour finds
-            # nothing new. A matched movie or one-episode special has no episode either.
-            unidentified = media_id is None or (
-                episode is None
-                and anime is not None
-                and int(anime.episodes or 0) > 1
-                and str(anime.format or "").upper() != "MOVIE"
-            )
-            if anime is not None:
-                command.extend(
-                    [
-                        "--media-id",
-                        str(anime.media_id),
-                        "--media-title",
-                        anime.title,
-                        "--media-titles-json",
-                        json.dumps(anime.titles, ensure_ascii=False),
-                        "--media-synonyms-json",
-                        json.dumps(anime.synonyms, ensure_ascii=False),
-                    ]
-                )
-                if anime.episodes is not None:
-                    command.extend(["--media-episodes", str(anime.episodes)])
-                if anime.format:
-                    command.extend(["--media-format", anime.format])
-                if anime.media_status:
-                    command.extend(["--media-status", anime.media_status])
-                # The manager already has an authoritative AniList ID. Avoid a
-                # second GraphQL lookup here; Jimaku can search by ID directly.
-                command.append("--skip-airing-lookup")
-            if job["episode"] is not None:
-                command.extend(["--episode-hint", str(int(job["episode"]))])
-                double_row = self.db.episode_by_path(video)
-                if (
-                    double_row is not None
-                    and double_row.media_episode_end is not None
-                    and double_row.media_episode == int(job["episode"])
-                ):
-                    # Two episodes in one file: subtitles per episode, joined (audit 17А).
-                    command.extend(["--episode-end-hint", str(int(double_row.media_episode_end))])
-            manual_key = self._manual_subtitle_state_key(video)
-            manual_value = self.db.get_state(manual_key, "").strip()
-            manual_path = Path(manual_value) if manual_value else None
-            if manual_path is not None and manual_path.is_file():
-                command.extend(["--sub", str(manual_path)])
-            debug_force_key = self._debug_force_subtitle_state_key(video)
-            debug_force = self.db.get_state(debug_force_key, "").strip() == "1"
-            force_rebuild_key = self._subtitle_force_rebuild_state_key(video)
-            force_rebuild = self.db.get_state(force_rebuild_key, "").strip() == "1"
-            candidate_fingerprint_key = self._subtitle_candidate_fingerprint_state_key(video)
-            if not force_rebuild and self._legacy_missing_selection_needs_force_rebuild(video):
-                if not self.db.delete_state_if_subtitle_job_owned(
-                    candidate_fingerprint_key, video_path=video, **owner_kwargs
-                ):
-                    continue
-                if not self.db.set_state_if_subtitle_job_owned(
-                    force_rebuild_key, "1", video_path=video, **owner_kwargs
-                ):
-                    continue
-                force_rebuild = True
-                self.logger.info(
-                    "REPAIR step=subtitle.force_rebuild_legacy media_id=%s episode=%s "
-                    "video=%s reason=missing_previous_prepared_selection",
-                    job["media_id"],
-                    job["episode"],
-                    video.name,
-                )
-            candidate_outcome_key = candidate_fingerprint_key + ":outcome"
-            command.extend(
-                ["--previous-candidate-outcome", self.db.get_state(candidate_outcome_key, "unknown")]
-            )
-            previous_candidate_fingerprint = self.db.get_state(candidate_fingerprint_key, "").strip()
-            if (
-                previous_candidate_fingerprint
-                and manual_path is None
-                and not debug_force
-                and not force_rebuild
-                and upgrade_request is None
-            ):
-                command.extend(["--previous-candidate-fingerprint", previous_candidate_fingerprint])
-            if debug_force or force_rebuild:
-                if "--force-search" not in command:
-                    command.append("--force-search")
-                if "--resync" not in command:
-                    command.append("--resync")
-                if force_rebuild:
-                    self.logger.info(
-                        "REPAIR step=subtitle.force_rebuild media_id=%s episode=%s video=%s reason=invalidated_selection",
-                        job["media_id"],
-                        job["episode"],
-                        video.name,
-                    )
-            prepared_bitmap: Path | None = None
-            ocr_fallback_path: Path | None = None
-            existing_episode = self.db.episode_by_path(video)
-            if (
-                manual_path is None
-                and not debug_force
-                and upgrade_request is None
-                and existing_episode is not None
-                and existing_episode.state in {"waiting_text_subtitles", "couldnt_sync"}
-                and str(existing_episode.subtitle_origin or "").casefold() == "ocr"
-                and existing_episode.subtitle_path is not None
-                and existing_episode.subtitle_path.is_file()
-                and not self.config.matching.ocr_counts_as_ready
-            ):
-                # OCR is retained as a playback fallback, but background retries
-                # must search only for verified text. Otherwise the final OCR
-                # cache would be accepted again on every poll and bounce the
-                # episode back to Ready.
-                ocr_fallback_path = existing_episode.subtitle_path
-                if "--force-search" not in command:
-                    command.append("--force-search")
-                command.append("--text-only")
-                self.logger.info(
-                    "CACHE step=subtitle.ocr_fallback_text_retry media_id=%s episode=%s video=%s path=%s",
-                    job["media_id"],
-                    job["episode"],
-                    video.name,
-                    ocr_fallback_path,
-                )
-            elif manual_path is None and not debug_force and upgrade_request is None:
-                prepared_bitmap = self._prepared_bitmap_retry_path(existing_episode)
-                if prepared_bitmap is not None:
-                    command.extend(["--prepared-bitmap-sub", str(prepared_bitmap)])
-                    self.logger.info(
-                        "CACHE step=subtitle.prepare_bitmap_source media_id=%s episode=%s video=%s path=%s",
-                        job["media_id"],
-                        job["episode"],
-                        video.name,
-                        prepared_bitmap,
-                    )
-            command.append(str(video))
-            env = dict(os.environ)
-            env["PUDGE_CONFIG"] = str(self.config.config_path)
-            # Distinguish launch-agent preparation from a user invoking
-            # ``pudge --prepare-only`` manually. Manual preparation must
-            # preempt this background worker just like normal playback.
-            env["PUDGE_BACKGROUND_PREPARE"] = "1"
-            if not wait_for_slot and not preferred_paths:
-                # Queue work nobody is waiting for runs at low CPU priority;
-                # a manual retry or fresh-subtitle request keeps normal priority.
-                mark_background(env)
-            attempt_id = f"g{job_generation}-{job_owner_token[:12] or 'owner'}"
-            video_digest = hashlib.sha1(str(video).encode("utf-8")).hexdigest()
-            status_path = (
-                self.config.paths.cache_dir / "subtitle-job-status" / (f"{video_digest}-{attempt_id}.json")
-            )
-            status_path.unlink(missing_ok=True)
-            env["PUDGE_SUBTITLE_JOB_STATUS"] = str(status_path)
-            canonical_debug_paths = subtitle_debug_paths(self.config.paths.cache_dir, video)
-            debug_paths = {
-                "root": canonical_debug_paths["root"],
-                "trace": canonical_debug_paths["root"] / f"{video_digest}-{attempt_id}.jsonl",
-                "result": canonical_debug_paths["root"] / f"{video_digest}-{attempt_id}.json",
-            }
-            debug_paths["trace"].unlink(missing_ok=True)
-            debug_paths["result"].unlink(missing_ok=True)
-            env["PUDGE_SUBTITLE_JOB_TRACE"] = str(debug_paths["trace"])
-            stdout_path = (
-                self.config.paths.cache_dir / "subtitle-job-status" / f"{video_digest}-{attempt_id}.stdout"
-            )
-            stderr_path = (
-                self.config.paths.cache_dir / "subtitle-job-status" / f"{video_digest}-{attempt_id}.stderr"
-            )
-            stdout_path.parent.mkdir(parents=True, exist_ok=True)
-            stdout_path.unlink(missing_ok=True)
-            stderr_path.unlink(missing_ok=True)
-            prepare_debug_started_at = time.time()
-            energy_probe = EnergyDiagnosticsMonitor(interval_seconds=30.0, logger=None)
-            append_debug_trace(
-                debug_paths["trace"],
-                {
-                    "kind": "manager_stage",
-                    "stage": "spawn",
-                    "updated_at": prepare_debug_started_at,
-                    "details": {
-                        "media_id": media_id,
-                        "episode": job["episode"],
-                        "video": str(video),
-                    },
-                },
-            )
-            heavy_lease = self.work_scheduler.acquire_heavy(
-                "subtitle-prepare",
-                blocking=wait_for_slot,
-                foreground_sensitive=True,
-                wait_for_foreground=wait_for_slot,
-                priority=WorkPriority.USER if wait_for_slot else WorkPriority.BACKGROUND,
-            )
-            if heavy_lease is None:
-                self.db.reschedule_subtitle_job(video, err("jobs.heavyWorkBusy"), 60, **owner_kwargs)
-                requeue_unstarted(job_index + 1, "heavy_busy")
-                break
-            # Several jobs share one 25-minute claim and each child may run for
-            # 20 minutes, so a later job's lease could expire and another worker
-            # claim it before its turn here. Renew it right before the child
-            # starts, or leave the job to its new owner.
-            if not self.db.update_subtitle_job_stage(video, "discovering", **owner_kwargs):
-                heavy_lease.release()
-                self.logger.info(
-                    "SKIP step=subtitle.prepare_stale_owner media_id=%s episode=%s video=%s generation=%s owner=%s phase=start",
-                    media_id,
-                    episode,
-                    video.name,
-                    job_generation,
-                    job_owner_token[:12],
-                )
-                continue
-            try:
-                with timed_step(
-                    self.logger,
-                    "subtitle.prepare",
-                    media_id=job["media_id"],
-                    episode=job["episode"],
-                    video=video.name,
-                ):
-                    stdout_handle = stdout_path.open("w", encoding="utf-8")
-                    stderr_handle = None
-                    process = None
-                    try:
-                        stderr_handle = stderr_path.open("w", encoding="utf-8")
-                        # Its own process group: a cancel stops ffmpeg, alass and the
-                        # candidate pool it started, not only the worker.
-                        process = subprocess.Popen(
-                            command,
-                            text=True,
-                            stdout=stdout_handle,
-                            stderr=stderr_handle,
-                            env=env,
-                            start_new_session=True,
-                        )
-                        deadline = time.monotonic() + 20 * 60
-                        cancelled_for_policy: str | None = None
-                        memory_guard_triggered = False
-                        memory_guard_limit_mb = 4096.0
-                        next_memory_check = time.monotonic() + 5.0
-                        next_owner_check = time.monotonic() + 15.0
-                        lost_ownership = False
-                        last_report_stage = ""
-                        while process.poll() is None:
-                            report = read_job_report(status_path)
-                            if report is not None:
-                                report_stage = str(report.get("stage") or "")
-                                if report_stage and report_stage != last_report_stage:
-                                    details = report.get("details")
-                                    if not self.db.update_subtitle_job_stage(
-                                        video,
-                                        report_stage,
-                                        progress=details if isinstance(details, dict) else {},
-                                        **owner_kwargs,
-                                    ):
-                                        lost_ownership = True
-                                    try:
-                                        sample = energy_probe.sample()
-                                    except Exception:
-                                        sample = {}
-                                    append_debug_trace(
-                                        debug_paths["trace"],
-                                        {
-                                            "kind": "energy",
-                                            "stage": report_stage,
-                                            "updated_at": time.time(),
-                                            "sample": sample,
-                                        },
-                                    )
-                                    last_report_stage = report_stage
-                            now_monotonic = time.monotonic()
-                            if (
-                                prepared_bitmap is not None
-                                and self.config.matching.ocr_image_subtitles
-                                and now_monotonic >= next_memory_check
-                            ):
-                                next_memory_check = now_monotonic + 5.0
-                                rss_mb = _process_rss_mb(process.pid)
-                                if rss_mb is not None and rss_mb > memory_guard_limit_mb:
-                                    memory_guard_triggered = True
-                                    self.logger.warning(
-                                        "STOP step=subtitle.prepare reason=ocr_memory_guard "
-                                        "media_id=%s episode=%s video=%s rss_mb=%.1f limit_mb=%.1f",
-                                        job["media_id"],
-                                        job["episode"],
-                                        video.name,
-                                        rss_mb,
-                                        memory_guard_limit_mb,
-                                    )
-                                    _stop_prepare_child(process)
-                                    break
-                            if not lost_ownership and now_monotonic >= next_owner_check:
-                                next_owner_check = now_monotonic + 15.0
-                                lost_ownership = not job_still_owned()
-                            if lost_ownership:
-                                # Another worker took the job over (its lease ran out, a
-                                # recovery): this run's result would be thrown away.
-                                self.logger.info(
-                                    "STOP step=subtitle.prepare reason=lost_ownership media_id=%s episode=%s "
-                                    "video=%s generation=%s owner=%s",
-                                    media_id,
-                                    episode,
-                                    video.name,
-                                    job_generation,
-                                    job_owner_token[:12],
-                                )
-                                _stop_prepare_child(process)
-                                break
-                            policy_reason = self.work_scheduler.background_wait_reason(priority=job_priority)
-                            if policy_reason is not None:
-                                cancelled_for_policy = policy_reason
-                                _stop_prepare_child(process)
-                                break
-                            if time.monotonic() >= deadline:
-                                _signal_prepare_child(process, signal.SIGKILL)
-                                process.wait(timeout=5)
-                                raise subprocess.TimeoutExpired(command, 20 * 60)
-                            # Quick feedback while the worker starts, then one wake-up a second
-                            # (status file, foreground marker and power policy per tick).
-                            time.sleep(0.25 if time.monotonic() - (deadline - 20 * 60) < 5 else 1.0)
-                        if process.poll() is None:
-                            process.wait(timeout=5)
-                    finally:
-                        # The 20-minute timeout raised inside the loop before the handles
-                        # were closed, and any other error there (a locked database while
-                        # saving the stage) left the child running with nobody waiting.
-                        # The agent's SIGTERM at quit ends here as SystemExit: the worker's
-                        # whole group gets SIGTERM (its cleanup runs), SIGKILL after 5 s.
-                        if process is not None and process.poll() is None:
-                            if isinstance(sys.exc_info()[1], (SystemExit, KeyboardInterrupt)):
-                                try:
-                                    _stop_prepare_child(process)
-                                except subprocess.TimeoutExpired:
-                                    pass
-                            else:
-                                _signal_prepare_child(process, signal.SIGKILL)
-                                try:
-                                    process.wait(timeout=5)
-                                except subprocess.TimeoutExpired:
-                                    pass
-                        stdout_handle.close()
-                        if stderr_handle is not None:
-                            stderr_handle.close()
-                    # Real subprocesses write directly to files, avoiding PIPE backpressure.
-                    # Some lightweight test/process adapters still return captured text from
-                    # communicate(); keep that as a compatibility fallback only.
-                    fallback_stdout = ""
-                    fallback_stderr = ""
-                    communicate = getattr(process, "communicate", None)
-                    if callable(communicate):
-                        try:
-                            communicated = communicate()
-                            if isinstance(communicated, tuple) and len(communicated) == 2:
-                                fallback_stdout = str(communicated[0] or "")
-                                fallback_stderr = str(communicated[1] or "")
-                        except Exception:
-                            pass
-                    stdout = (
-                        stdout_path.read_text(encoding="utf-8", errors="replace")
-                        if stdout_path.is_file()
-                        else ""
-                    )
-                    stderr = (
-                        stderr_path.read_text(encoding="utf-8", errors="replace")
-                        if stderr_path.is_file()
-                        else ""
-                    )
-                    if not stdout:
-                        stdout = fallback_stdout
-                    if not stderr:
-                        stderr = fallback_stderr
-                    completed = subprocess.CompletedProcess(
-                        command,
-                        process.returncode if process.returncode is not None else 1,
-                        stdout,
-                        stderr,
-                    )
-                    final_report = read_job_report(status_path)
-                    if final_report is not None:
-                        final_stage = str(final_report.get("stage") or "")
-                        if final_stage and final_stage != last_report_stage:
-                            details = final_report.get("details")
-                            self.db.update_subtitle_job_stage(
-                                video,
-                                final_stage,
-                                progress=details if isinstance(details, dict) else {},
-                                **owner_kwargs,
-                            )
-                    if memory_guard_triggered:
-                        self.db.postpone_bitmap_ocr_job(
-                            video,
-                            err("jobs.bitmapOcrMemory"),
-                            30 * 60,
-                            **owner_kwargs,
-                        )
-                        self.logger.info(
-                            "RETRY step=subtitle.prepare reason=ocr_memory_guard "
-                            "media_id=%s episode=%s video=%s delay_s=%s",
-                            job["media_id"],
-                            job["episode"],
-                            video.name,
-                            30 * 60,
-                        )
-                        requeue_unstarted(job_index + 1, "heavy_busy")
-                        break
-                    if cancelled_for_policy is not None:
-                        wait_messages = {
-                            "energy_saving": err("jobs.pausedEnergySaving"),
-                            "thermal": err("jobs.pausedThermal"),
-                            "foreground": err("jobs.foregroundPlayback"),
-                        }
-                        wait_message = wait_messages.get(
-                            cancelled_for_policy,
-                            err("jobs.paused", reason=cancelled_for_policy),
-                        )
-                        if not restore_upgrade_selection(wait_message, paused=True):
-                            # Paused, not judged: the episode keeps its fallback (OCR,
-                            # raw unsynced, the bitmap source) and the job its count.
-                            self.db.reschedule_subtitle_job(video, wait_message, 60, **owner_kwargs)
-                        self.logger.info(
-                            "RETRY step=subtitle.prepare reason=%s media_id=%s episode=%s video=%s delay_s=60",
-                            cancelled_for_policy,
-                            job["media_id"],
-                            job["episode"],
-                            video.name,
-                        )
-                        requeue_unstarted(job_index + 1, cancelled_for_policy)
-                        break
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                unfinished_signature = (
-                    "timeout"
-                    if isinstance(exc, subprocess.TimeoutExpired)
-                    else _subtitle_failure_signature(f"{type(exc).__name__}: {exc}")
-                )
-                if retry_rule_rebuild_later(str(exc), unfinished_signature):
-                    continue
-                if not restore_upgrade_selection(str(exc)):
-                    self._retry_unfinished_subtitle_run(
-                        video,
-                        str(exc),
-                        signature=unfinished_signature,
-                        **owner_kwargs,
-                    )
-                continue
-            finally:
-                heavy_lease.release()
-                status_path.unlink(missing_ok=True)
-                stdout_path.unlink(missing_ok=True)
-                stderr_path.unlink(missing_ok=True)
-            if not job_still_owned():
-                self.logger.info(
-                    "SKIP step=subtitle.prepare_stale_owner media_id=%s episode=%s video=%s generation=%s owner=%s",
-                    media_id,
-                    episode,
-                    video.name,
-                    job_generation,
-                    job_owner_token[:12],
-                )
-                continue
-            subtitle: Path | None = None
-            raw_unsynced_subtitle: Path | None = None
-            embedded_subtitle_id: int | None = None
-            prepare_status = ""
-            candidate_fingerprint = ""
-            part_boundary: float | None = None
-            subtitle_meta: dict[str, Any] = {}
-            for line in completed.stdout.splitlines():
-                if line.startswith("PREPARED_PART_BOUNDARY="):
-                    try:
-                        part_boundary = float(line.split("=", 1)[1].strip())
-                    except ValueError:
-                        part_boundary = None
-                elif line.startswith("PREPARED_SUBTITLE="):
-                    value = line.split("=", 1)[1].strip()
-                    subtitle = Path(value) if value else None
-                elif line.startswith("PREPARED_RAW_SUBTITLE="):
-                    value = line.split("=", 1)[1].strip()
-                    raw_unsynced_subtitle = Path(value) if value else None
-                elif line.startswith("PREPARED_EMBEDDED_SID="):
-                    value = line.split("=", 1)[1].strip()
-                    embedded_subtitle_id = int(value) if value else None
-                elif line.startswith("PREPARE_STATUS="):
-                    prepare_status = line.split("=", 1)[1].strip()
-                elif line.startswith("SUBTITLE_CANDIDATE_FINGERPRINT="):
-                    candidate_fingerprint = line.split("=", 1)[1].strip()
-                elif line.startswith("PREPARED_SUBTITLE_META="):
-                    raw_meta = line.split("=", 1)[1].strip()
-                    try:
-                        parsed_meta = json.loads(raw_meta)
-                    except (TypeError, ValueError, json.JSONDecodeError):
-                        parsed_meta = {}
-                    subtitle_meta = parsed_meta if isinstance(parsed_meta, dict) else {}
-            meta_final_path = str(subtitle_meta.get("final_path") or "").strip()
-            if meta_final_path:
-                prepared_from_meta = Path(meta_final_path).expanduser()
-                if prepared_from_meta.is_file():
-                    if subtitle is None or subtitle != prepared_from_meta:
-                        self.logger.info(
-                            "REPAIR step=subtitle.prepare_result_path media_id=%s "
-                            "episode=%s video=%s old=%r new=%r source=meta_final_path",
-                            job["media_id"],
-                            job["episode"],
-                            video.name,
-                            str(subtitle) if subtitle is not None else "",
-                            str(prepared_from_meta),
-                        )
-                    subtitle = prepared_from_meta
-            write_prepare_debug_result(
-                debug_paths["result"],
-                command=command,
-                returncode=int(completed.returncode or 0),
-                started_at=prepare_debug_started_at,
-                finished_at=time.time(),
-                stdout=completed.stdout,
-                stderr=completed.stderr,
-                prepare_status=prepare_status,
-                subtitle_meta=subtitle_meta,
-            )
-            if job_still_owned():
-                try:
-                    if debug_paths["trace"].is_file():
-                        canonical_debug_paths["trace"].parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(debug_paths["trace"], canonical_debug_paths["trace"])
-                    if debug_paths["result"].is_file():
-                        shutil.copy2(debug_paths["result"], canonical_debug_paths["result"])
-                except OSError:
-                    pass
-                try:
-                    prune_subtitle_debug(self.config.paths.cache_dir)
-                except Exception as exc:  # noqa: BLE001 - trace cleanup never blocks a prepare
-                    self.logger.warning("SKIP step=subtitle_debug.prune reason=%r", exc)
-            else:
-                self.logger.info(
-                    "SKIP step=subtitle.prepare_stale_owner media_id=%s episode=%s video=%s generation=%s owner=%s phase=publish",
-                    media_id,
-                    episode,
-                    video.name,
-                    job_generation,
-                    job_owner_token[:12],
-                )
-                continue
-            if part_boundary is not None and prepare_status == "ready":
-                self.db.set_part_boundary(video, part_boundary)
-                self.logger.info(
-                    "RESULT step=subtitle.double_episode_boundary media_id=%s episode=%s video=%s boundary=%.1f",
-                    job["media_id"],
-                    job["episode"],
-                    video.name,
-                    part_boundary,
-                )
-            stdout_tail = completed.stdout.strip()[-3000:]
-            stderr_tail = completed.stderr.strip()[-3000:]
-            self.db.delete_state_if_subtitle_job_owned(
-                self._manual_subtitle_state_key(video),
-                video_path=video,
-                **owner_kwargs,
-            )
-            if debug_force:
-                self.db.delete_state_if_subtitle_job_owned(
-                    debug_force_key,
-                    video_path=video,
-                    **owner_kwargs,
-                )
-            self.logger.info(
-                "RESULT step=subtitle.prepare media_id=%s episode=%s video=%s returncode=%s prepared=%s stdout_tail=%r stderr_tail=%r",
-                job["media_id"],
-                job["episode"],
-                video.name,
-                completed.returncode,
-                str(subtitle) if subtitle else "",
-                stdout_tail,
-                stderr_tail,
-            )
-            image_subtitle = bool(
-                subtitle is not None and subtitle.suffix.casefold() in IMAGE_SUBTITLE_EXTENSIONS
-            )
-            candidate_set_changed = bool(
-                previous_candidate_fingerprint
-                and candidate_fingerprint
-                and candidate_fingerprint != previous_candidate_fingerprint
-            )
-            if candidate_fingerprint:
-                if not self.db.set_state_if_subtitle_job_owned(
-                    candidate_fingerprint_key,
-                    candidate_fingerprint,
-                    video_path=video,
-                    **owner_kwargs,
-                ):
-                    self.logger.info(
-                        "SKIP step=subtitle.prepare_stale_owner media_id=%s episode=%s video=%s generation=%s owner=%s phase=fingerprint",
-                        media_id,
-                        episode,
-                        video.name,
-                        job_generation,
-                        job_owner_token[:12],
-                    )
-                    continue
-            if candidate_set_changed:
-                self.db.reset_subtitle_job_attempts(video, **owner_kwargs)
-                self.logger.info(
-                    "RESET step=subtitle.retry_backoff media_id=%s episode=%s video=%s reason=candidate_set_changed old=%s new=%s",
-                    job["media_id"],
-                    job["episode"],
-                    video.name,
-                    previous_candidate_fingerprint[:12],
-                    candidate_fingerprint[:12],
-                )
-            prepare_detail = "\n".join(
-                part for part in (completed.stdout.strip()[-5000:], completed.stderr.strip()[-1500:]) if part
-            )
-            # A fresh rebuild whose Jimaku lookup stopped on an error has only part of the
-            # candidates: its result is no verdict on the episode (and ends no failure run).
-            rebuild_cut_short = bool(
-                upgrade_request is not None
-                and upgrade_request.get("fresh_rebuild")
-                and _jimaku_lookup_incomplete(prepare_detail)
-            )
-            failure_streak_key = self._subtitle_failure_streak_state_key(video)
-            if (
-                not rebuild_cut_short
-                and (
-                    candidate_set_changed
-                    or prepare_status
-                    in {"ready", "couldnt_sync", "waiting_text_subtitles", "waiting_verification"}
-                )
-                and self.db.get_state(failure_streak_key, "")
-            ):
-                # Another verdict or other candidates: the run of identical failures ended.
-                self.db.delete_state_if_subtitle_job_owned(
-                    failure_streak_key, video_path=video, **owner_kwargs
-                )
-            from .subtitles.verification import verification_failure
-
-            verification = verification_failure(subtitle_meta)
-            candidate_outcome = (
-                "verification"
-                if verification and verification["retryable"]
-                else "terminal"
-                if prepare_status
-                in {
-                    "couldnt_sync",
-                    "waiting_subtitles",
-                    "waiting_unchanged_candidates",
-                    "waiting_verification",
-                }
-                else "unknown"
-            )
-            if not self.db.set_state_if_subtitle_job_owned(
-                candidate_outcome_key, candidate_outcome, video_path=video, **owner_kwargs
-            ):
-                continue
-            # Speech-verification failures in a row. The job's attempts also count every
-            # earlier "no subtitles yet" retry of an airing episode, which made the first
-            # STT failure of such an episode "Action required" at once.
-            verification_failures_key = candidate_fingerprint_key + ":verification_failures"
-            verification_failures = self.db.get_state(verification_failures_key, "").strip()
-            if prepare_status != "waiting_verification" and verification_failures:
-                self.db.delete_state_if_subtitle_job_owned(
-                    verification_failures_key, video_path=video, **owner_kwargs
-                )
-            # An upgrade check ends in the upgrade branch below, which restores
-            # the previous Ready subtitle unless a better one was accepted.
-            # Handled here, a failed speech verification left the episode
-            # waiting with the upgrade marker kept, and the restore pass
-            # re-queued the check (and its STT run) on every tick.
-            if prepare_status == "waiting_verification" and upgrade_request is None:
-                reason = str((verification or {}).get("reason") or "stt_reference_unavailable")
-                failures = (int(verification_failures) if verification_failures.isdigit() else 0) + 1
-                exhausted = failures >= 3
-                if (verification and not verification["retryable"]) or exhausted:
-                    self.db.set_state_if_subtitle_job_owned(
-                        candidate_outcome_key, "terminal", video_path=video, **owner_kwargs
-                    )
-                    # A retry the user starts from "Action required" gets three tries again.
-                    self.db.delete_state_if_subtitle_job_owned(
-                        verification_failures_key, video_path=video, **owner_kwargs
-                    )
-                    self.db.mark_subtitle_job_needs_action(
-                        video, reason, "configure_speech_verification", **owner_kwargs
-                    )
-                else:
-                    # Count operational verification attempts too: deferral
-                    # without counting made a timeout retry forever.
-                    self.db.set_state_if_subtitle_job_owned(
-                        verification_failures_key, str(failures), video_path=video, **owner_kwargs
-                    )
-                    self.db.postpone_subtitle_job(
-                        video,
-                        reason,
-                        max(30.0, self.config.agent.subtitle_poll_minutes * 60.0),
-                        **owner_kwargs,
-                    )
-                self.logger.info(
-                    "RETRY step=subtitle.verification video=%s reason=%s retryable=%s exhausted=%s",
-                    video.name,
-                    reason,
-                    (verification or {}).get("retryable", True),
-                    exhausted,
-                )
-                continue
-            if prepare_status == "waiting_unchanged_candidates" and upgrade_request is None:
-                # An unchanged provider candidate set is not a reason to demote
-                # a still-usable prepared selection.  Previously defer_subtitle_job()
-                # forced Ready -> Waiting, while the next reconcile pass restored
-                # the same history SRT -> Ready, producing a visible Preparation /
-                # Ready loop.  Explicit debug-force checks still keep their
-                # observational retry semantics.
-                if not debug_force:
-                    current = self.db.episode_by_path(video)
-                    current_external: Path | None = None
-                    if current is not None and current.subtitle_path is not None:
-                        try:
-                            if (
-                                current.subtitle_path.suffix.casefold() in TEXT_SUBTITLE_EXTENSIONS
-                                and current.subtitle_path.is_file()
-                                and current.subtitle_path.stat().st_size > 0
-                                and str(current.subtitle_origin or "").casefold()
-                                not in {"ocr", "bitmap", "raw_unsynced"}
-                            ):
-                                current_external = current.subtitle_path.resolve()
-                        except OSError:
-                            current_external = None
-                    if (
-                        current is not None
-                        and current.state in {"ready", "watched", "waiting_subtitles"}
-                        and (current_external is not None or current.embedded_subtitle_id is not None)
-                    ):
-                        if not self.db.set_subtitle_ready(
-                            video,
-                            current_external,
-                            current.embedded_subtitle_id if current_external is None else None,
-                            origin=str(current.subtitle_origin or ""),
-                            **owner_kwargs,
-                        ):
-                            self.logger.info(
-                                "SKIP step=subtitle.prepare_stale_owner media_id=%s episode=%s video=%s generation=%s owner=%s phase=unchanged_preserve",
-                                media_id,
-                                episode,
-                                video.name,
-                                job_generation,
-                                job_owner_token[:12],
-                            )
-                            continue
-                        self.logger.info(
-                            "RESOLVE step=subtitle.unchanged_preserve media_id=%s episode=%s "
-                            "video=%s source=current_selection external=%s embedded_sid=%s",
-                            job["media_id"],
-                            job["episode"],
-                            video.name,
-                            bool(current_external),
-                            current.embedded_subtitle_id,
-                        )
-                        ready += 1
-                        continue
-                    recovered = self._recover_selected_text_subtitle_from_history(
-                        video, media_id=media_id, episode=episode, **owner_kwargs
-                    )
-                    if recovered is not None:
-                        self.logger.info(
-                            "RESOLVE step=subtitle.unchanged_preserve media_id=%s episode=%s "
-                            "video=%s source=history",
-                            job["media_id"],
-                            job["episode"],
-                            video.name,
-                        )
-                        ready += 1
-                        continue
-                delay = _subtitle_source_retry_delay_seconds(
-                    poll_minutes=self.config.agent.subtitle_poll_minutes,
-                    media_status=(anime.media_status if anime is not None else None),
-                )
-                if unidentified:
-                    # Nothing new for a file without a title or episode: once a day.
-                    delay = max(delay, 24 * 3600.0)
-                self.db.defer_subtitle_job(
-                    video,
-                    err("jobs.candidatesUnchanged"),
-                    delay,
-                    **owner_kwargs,
-                )
-                self.logger.info(
-                    "RETRY step=subtitle.prepare media_id=%s episode=%s video=%s attempts=%s delay_s=%s reason=candidate_set_unchanged",
-                    job["media_id"],
-                    job["episode"],
-                    video.name,
-                    int(job["attempts"] or 0),
-                    delay,
-                )
-                continue
-            if prepare_status == "couldnt_sync" and upgrade_request is None:
-                detail = err("jobs.syncFailed")
-                delay = _subtitle_source_retry_delay_seconds(
-                    poll_minutes=self.config.agent.subtitle_poll_minutes,
-                    media_status=(anime.media_status if anime is not None else None),
-                    minimum_seconds=6 * 3600.0,
-                )
-                self.db.defer_subtitle_job(video, detail, delay, **owner_kwargs)
-                if raw_unsynced_subtitle is not None and raw_unsynced_subtitle.is_file():
-                    self.db.set_couldnt_sync_subtitle(
-                        video,
-                        raw_unsynced_subtitle,
-                        origin=str(subtitle_meta.get("source") or "raw_unsynced"),
-                        **owner_kwargs,
-                    )
-                    self.db.record_subtitle_history(
-                        video_path=video,
-                        media_id=media_id,
-                        episode=int(job["episode"]) if job["episode"] is not None else None,
-                        source=str(subtitle_meta.get("source") or "unknown"),
-                        candidate_name=str(subtitle_meta.get("name") or raw_unsynced_subtitle.name),
-                        candidate_path=str(raw_unsynced_subtitle),
-                        score=(
-                            float(subtitle_meta["filename_score"])
-                            if subtitle_meta.get("filename_score") is not None
-                            else None
-                        ),
-                        status="couldnt_sync",
-                        reason=detail,
-                        details=subtitle_meta,
-                    )
-                self.logger.info(
-                    "RETRY step=subtitle.prepare media_id=%s episode=%s video=%s delay_s=%s reason=couldnt_sync raw=%s",
-                    job["media_id"],
-                    job["episode"],
-                    video.name,
-                    delay,
-                    str(raw_unsynced_subtitle or ""),
-                )
-                continue
-            if upgrade_request is not None:
-                previous_value = str(upgrade_request.get("previous_subtitle_path") or "").strip()
-                previous_path = Path(previous_value) if previous_value else None
-                previous_sid_raw = upgrade_request.get("previous_embedded_sid")
-                previous_sid = int(previous_sid_raw) if previous_sid_raw is not None else None
-                old_score_raw = upgrade_request.get("previous_score")
-                try:
-                    old_score = float(old_score_raw) if old_score_raw is not None else None
-                except (TypeError, ValueError):
-                    old_score = None
-                previous_quality = upgrade_request.get("previous_quality")
-                if not isinstance(previous_quality, dict):
-                    previous_quality = None
-                candidate_quality = subtitle_meta.get("quality")
-                if not isinstance(candidate_quality, dict):
-                    candidate_quality = None
-                new_score_raw = (
-                    candidate_quality.get("score")
-                    if candidate_quality is not None
-                    else subtitle_meta.get("score")
-                )
-                try:
-                    new_score = float(new_score_raw) if new_score_raw is not None else None
-                except (TypeError, ValueError):
-                    new_score = None
-                quality_better, quality_reason = upgrade_is_better(
-                    previous_quality,
-                    candidate_quality,
-                    minimum_gain=float(self.config.matching.subtitle_upgrade_min_score_gain),
-                )
-                manual_retry = bool(upgrade_request.get("manual_retry"))
-                fresh_rebuild = bool(upgrade_request.get("fresh_rebuild"))
-                accepted_upgrade = bool(
-                    completed.returncode == 0
-                    and prepare_status == "ready"
-                    and not image_subtitle
-                    and (subtitle is not None or embedded_subtitle_id is not None)
-                    and (fresh_rebuild or (new_score is not None and (quality_better or manual_retry)))
-                    # A fresh rebuild never takes a result from a lookup cut short.
-                    and not rebuild_cut_short
-                )
-                rebuild_transient = bool(
-                    not accepted_upgrade
-                    and fresh_rebuild
-                    and (rebuild_cut_short or _subtitle_retry_is_network_error(prepare_detail))
-                )
-                if (
-                    rebuild_transient
-                    and job_still_owned()
-                    and retry_rule_rebuild_later(
-                        prepare_detail, _subtitle_failure_signature(prepare_detail, prepare_status)
-                    )
-                ):
-                    continue
-                if accepted_upgrade:
-                    if not self.db.set_subtitle_ready(
-                        video,
-                        subtitle,
-                        embedded_subtitle_id,
-                        origin=(
-                            "ocr"
-                            if bool(subtitle_meta.get("generated_by_ocr"))
-                            else str(
-                                subtitle_meta.get("source")
-                                or ("embedded" if embedded_subtitle_id is not None else "external")
-                            )
-                        ),
-                        clear_state_keys=(
-                            self._subtitle_force_rebuild_state_key(video),
-                            upgrade_key,
-                        ),
-                        **owner_kwargs,
-                    ):
-                        self.logger.info(
-                            "SKIP step=subtitle.prepare_stale_owner media_id=%s episode=%s video=%s generation=%s owner=%s phase=upgrade_commit",
-                            media_id,
-                            episode,
-                            video.name,
-                            job_generation,
-                            job_owner_token[:12],
-                        )
-                        continue
-                    self.db.record_subtitle_history(
-                        video_path=video,
-                        media_id=media_id,
-                        episode=int(job["episode"]) if job["episode"] is not None else None,
-                        source=str(subtitle_meta.get("source") or "unknown"),
-                        candidate_name=str(
-                            subtitle_meta.get("name") or (subtitle.name if subtitle else "embedded")
-                        ),
-                        candidate_path=str(subtitle_meta.get("candidate_path") or subtitle or ""),
-                        score=new_score,
-                        status="selected" if fresh_rebuild else "upgraded",
-                        reason=err("jobs.preparationCompleted") if fresh_rebuild else quality_reason,
-                        details=subtitle_meta,
-                    )
-                    if fresh_rebuild or new_score is None:
-                        self.log(f"Subtitles ready: {video.name}")
-                    else:
-                        self.log(
-                            f"Subtitle upgrade ready: {video.name} "
-                            + (
-                                f"({old_score:.1f} → {new_score:.1f})"
-                                if old_score is not None
-                                else f"(score={new_score:.1f})"
-                            )
-                        )
-                    ready += 1
-                else:
-                    if (
-                        previous_backup is not None
-                        and previous_path is not None
-                        and previous_backup.is_file()
-                    ):
-                        previous_path.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(previous_backup, previous_path)
-                    if not self.db.set_subtitle_ready(
-                        video,
-                        previous_path,
-                        previous_sid,
-                        origin=str(upgrade_request.get("previous_origin") or ""),
-                        # A failed rebuild keeps the old subtitles and ends; the next
-                        # check must not be a forced rebuild again.
-                        clear_state_keys=(
-                            (upgrade_key, self._subtitle_force_rebuild_state_key(video))
-                            if fresh_rebuild
-                            else (upgrade_key,)
-                        ),
-                        **owner_kwargs,
-                    ):
-                        self.logger.info(
-                            "SKIP step=subtitle.prepare_stale_owner media_id=%s episode=%s video=%s generation=%s owner=%s phase=upgrade_restore",
-                            media_id,
-                            episode,
-                            video.name,
-                            job_generation,
-                            job_owner_token[:12],
-                        )
-                        continue
-                    reason = quality_reason or err("jobs.noBetterCandidate")
-                    if completed.returncode != 0:
-                        reason = completed.stderr.strip() or completed.stdout.strip()[-1000:] or reason
-                    self.db.record_subtitle_history(
-                        video_path=video,
-                        media_id=media_id,
-                        episode=int(job["episode"]) if job["episode"] is not None else None,
-                        source=str(subtitle_meta.get("source") or ""),
-                        candidate_name=str(subtitle_meta.get("name") or ""),
-                        candidate_path=str(subtitle_meta.get("candidate_path") or subtitle or ""),
-                        score=new_score,
-                        status="rejected",
-                        reason=reason,
-                        details=subtitle_meta,
-                    )
-                    self.logger.info(
-                        "SKIP step=subtitle.upgrade media_id=%s episode=%s video=%r old_score=%s new_score=%s reason=%r",
-                        media_id,
-                        job["episode"],
-                        str(video),
-                        old_score,
-                        new_score,
-                        reason,
-                    )
-                if previous_backup is not None:
-                    previous_backup.unlink(missing_ok=True)
-                continue
-            if prepare_status == "waiting_text_subtitles" or image_subtitle:
-                # Defence in depth: an old/malformed CLI result must never make
-                # a PGS/SUP path ready merely because the subprocess exited 0.
-                attempts = (0 if candidate_set_changed else int(job["attempts"] or 0)) + 1
-                delay = _subtitle_source_retry_delay_seconds(
-                    poll_minutes=self.config.agent.subtitle_poll_minutes,
-                    media_status=(anime.media_status if anime is not None else None),
-                )
-                if not self.config.matching.ocr_image_subtitles:
-                    self.db.mark_subtitle_job_needs_action(
-                        video,
-                        err("jobs.imageSubtitlesOcrOff"),
-                        "enable_subtitle_ocr",
-                        **owner_kwargs,
-                    )
-                else:
-                    self.db.postpone_subtitle_job(
-                        video, err("jobs.waitingTextSubtitles"), delay, **owner_kwargs
-                    )
-                # postpone_subtitle_job uses the generic waiting state; restore
-                # the more precise fallback state afterwards. An already cached
-                # OCR SRT is retained as playback fallback while text-only
-                # discovery continues in the background.
-                if ocr_fallback_path is not None and ocr_fallback_path.is_file():
-                    self._set_ocr_timing_uncertain(video, ocr_fallback_path, **owner_kwargs)
-                else:
-                    self.db.set_waiting_text_subtitles(video, subtitle, embedded_subtitle_id, **owner_kwargs)
-                self.logger.info(
-                    "RETRY step=subtitle.prepare media_id=%s episode=%s video=%s attempts=%s delay_s=%s reason=waiting_text_subtitles",
-                    job["media_id"],
-                    job["episode"],
-                    video.name,
-                    attempts,
-                    delay,
-                )
-            elif completed.returncode == 0:
-                previous = self.db.episode_by_path(video)
-                was_ready = bool(previous is not None and previous.state in {"ready", "watched"})
-                generated_ocr = bool(subtitle_meta.get("generated_by_ocr"))
-                if generated_ocr and not self.config.matching.ocr_counts_as_ready:
-                    # OCR is useful as a playback fallback/cache but does not
-                    # satisfy the user's Ready policy. Keep the SRT in the
-                    # timing-uncertain group, retry text-only, and never notify Ready.
-                    self._set_ocr_timing_uncertain(video, subtitle, **owner_kwargs)
-                    retry_delay = _subtitle_source_retry_delay_seconds(
-                        poll_minutes=self.config.agent.subtitle_poll_minutes,
-                        media_status=(anime.media_status if anime is not None else None),
-                        minimum_seconds=6 * 3600.0,
-                    )
-                    self.db.postpone_subtitle_job(
-                        video,
-                        err("manager.ocrTimingNeedsReview"),
-                        retry_delay,
-                        **owner_kwargs,
-                    )
-                    self._set_ocr_timing_uncertain(video, subtitle, **owner_kwargs)
-                    self.db.record_subtitle_history(
-                        video_path=video,
-                        media_id=media_id,
-                        episode=int(job["episode"]) if job["episode"] is not None else None,
-                        source="ocr",
-                        candidate_name=str(
-                            subtitle_meta.get("name") or (subtitle.name if subtitle else "ocr")
-                        ),
-                        candidate_path=str(subtitle_meta.get("candidate_path") or subtitle or ""),
-                        score=(
-                            float(subtitle_meta["score"]) if subtitle_meta.get("score") is not None else None
-                        ),
-                        status="ocr_fallback",
-                        reason="OCR cached in the timing-uncertain group by Ready policy",
-                        details=subtitle_meta,
-                    )
-                    self.logger.info(
-                        "RESULT step=subtitle.ocr_readiness media_id=%s episode=%s video=%r ready=false retry_s=%s",
-                        media_id,
-                        job["episode"],
-                        str(video),
-                        int(retry_delay),
-                    )
-                    continue
-                if subtitle is not None and not generated_ocr:
-                    cache_final = subtitle
-                    subtitle = self._persist_prepared_text_subtitle(video, subtitle)
-                    if subtitle is not None and subtitle != cache_final:
-                        subtitle_meta = dict(subtitle_meta)
-                        subtitle_meta["cache_final_path"] = str(cache_final)
-                        subtitle_meta["final_path"] = str(subtitle)
-                        self.logger.info(
-                            "RESULT step=subtitle.persist_ready video=%s cache=%r durable=%r",
-                            video.name,
-                            str(cache_final),
-                            str(subtitle),
-                        )
-                if not self.db.set_subtitle_ready(
-                    video,
-                    subtitle,
-                    embedded_subtitle_id,
-                    origin=(
-                        "ocr"
-                        if generated_ocr
-                        else str(
-                            subtitle_meta.get("source")
-                            or ("embedded" if embedded_subtitle_id is not None else "external")
-                        )
-                    ),
-                    clear_state_keys=(self._subtitle_force_rebuild_state_key(video), failure_streak_key),
-                    **owner_kwargs,
-                ):
-                    self.logger.info(
-                        "SKIP step=subtitle.prepare_stale_owner media_id=%s episode=%s video=%s generation=%s owner=%s phase=ready_commit",
-                        media_id,
-                        episode,
-                        video.name,
-                        job_generation,
-                        job_owner_token[:12],
-                    )
-                    continue
-                self.db.record_subtitle_history(
-                    video_path=video,
-                    media_id=media_id,
-                    episode=int(job["episode"]) if job["episode"] is not None else None,
-                    source=str(
-                        subtitle_meta.get("source")
-                        or ("embedded" if embedded_subtitle_id is not None else "unknown")
-                    ),
-                    candidate_name=str(
-                        subtitle_meta.get("name") or (subtitle.name if subtitle else "embedded")
-                    ),
-                    candidate_path=str(subtitle_meta.get("candidate_path") or subtitle or ""),
-                    score=(float(subtitle_meta["score"]) if subtitle_meta.get("score") is not None else None),
-                    status="selected",
-                    reason=err("jobs.preparationCompleted"),
-                    details=subtitle_meta,
-                )
-                self.log(f"Subtitles ready: {video.name}")
-                if not was_ready:
-                    self._notify_ready_episode(
-                        video=video,
-                        media_id=media_id,
-                        episode=(int(job["episode"]) if job["episode"] is not None else None),
-                    )
+        for index, row in enumerate(jobs):
+            outcome = SubtitleJob(
+                self, row, wait_for_slot=wait_for_slot, preferred=bool(preferred_paths)
+            ).run()
+            if outcome.ready:
                 ready += 1
-            else:
-                # ffsubsync writes ordinary INFO lines to stderr. Using stderr
-                # alone hid the actual deterministic validation failure printed
-                # to stdout and reduced a 6h backoff to the normal 10m retry.
-                stdout_detail = completed.stdout.strip()[-5000:]
-                stderr_detail = completed.stderr.strip()[-1500:]
-                detail = "\n".join(part for part in (stdout_detail, stderr_detail) if part)
-                rate_limited = _subtitle_retry_is_rate_limit(detail)
-                network_backoff = _subtitle_retry_is_network_error(detail)
-                # A network error or a 429 says nothing about the subtitles: the episode
-                # keeps what it can play (OCR, raw unsynced, the bitmap source).
-                transient = rate_limited or network_backoff
-                if transient:
-                    pass
-                # A failed validation must never leave an older generated cache
-                # path playable. This matters after validation rules become
-                # stricter: a cache file can still exist while the current run
-                # explicitly rejects it.
-                elif ocr_fallback_path is not None and ocr_fallback_path.is_file():
-                    self._set_ocr_timing_uncertain(video, ocr_fallback_path, **owner_kwargs)
-                else:
-                    self.db.clear_subtitle_selection(video, **owner_kwargs)
-                base_attempts = 0 if candidate_set_changed else int(job["attempts"] or 0)
-                attempts = base_attempts + (0 if rate_limited else 1)
-                delay = _subtitle_retry_delay_seconds(
-                    poll_minutes=self.config.agent.subtitle_poll_minutes,
-                    attempts=attempts,
-                    detail=detail,
-                )
-                failure_streak = 0
-                failure_signature = ""
-                if not transient:
-                    delay = max(
-                        delay,
-                        _subtitle_source_retry_delay_seconds(
-                            poll_minutes=self.config.agent.subtitle_poll_minutes,
-                            media_status=(anime.media_status if anime is not None else None),
-                        ),
-                    )
-                    failure_signature = _subtitle_failure_signature(detail, prepare_status)
-                    failure_streak = self._count_subtitle_failure(video, failure_signature, **owner_kwargs)
-                    if failure_signature != "not_found":
-                        # The same error again: wait twice as long each time.
-                        delay = max(
-                            delay,
-                            _subtitle_failure_backoff_seconds(
-                                poll_minutes=self.config.agent.subtitle_poll_minutes,
-                                streak=failure_streak,
-                            ),
-                        )
-                    if unidentified and attempts >= 2:
-                        # A file without a title or episode: Jimaku has nothing new for it
-                        # every half hour, once a day is enough.
-                        delay = max(delay, 24 * 3600.0)
-                retries_exhausted = bool(
-                    failure_signature != "not_found" and failure_streak >= SUBTITLE_FAILURE_STREAK_CAP
-                )
-                self.logger.info(
-                    "RETRY step=subtitle.prepare media_id=%s episode=%s video=%s attempts=%s delay_s=%s network_backoff=%s rate_limited=%s streak=%s exhausted=%s reason=%r",
-                    job["media_id"],
-                    job["episode"],
-                    video.name,
-                    attempts,
-                    delay,
-                    network_backoff,
-                    rate_limited,
-                    failure_streak,
-                    retries_exhausted,
-                    detail or "Subtitles not found yet",
-                )
-                permission_error = any(
-                    marker in detail.casefold()
-                    for marker in ("permission denied", "operation not permitted", "access denied")
-                )
-                if permission_error:
-                    self.db.mark_subtitle_job_needs_action(
-                        video,
-                        detail or err("jobs.folderAccessRequired"),
-                        "grant_folder_access",
-                        **owner_kwargs,
-                    )
-                elif (
-                    not self.config.jimaku.api_key.strip()
-                    and attempts >= 1
-                    and any(
-                        marker in detail.casefold()
-                        for marker in (
-                            "jimaku api key",
-                            "jimaku key",
-                            # Details written in Russian by older versions.
-                            "api-ключ jimaku",
-                            "jimaku не настроен",
-                        )
-                    )
-                ):
-                    self.db.mark_subtitle_job_needs_action(
-                        video, detail or err("jobs.jimakuKeyRequired"), "configure_jimaku", **owner_kwargs
-                    )
-                elif rate_limited:
-                    self.db.reschedule_subtitle_job(
-                        video,
-                        detail or err("jobs.jimakuRateLimited"),
-                        delay,
-                        keep_priority=False,
-                        **owner_kwargs,
-                    )
-                elif network_backoff:
-                    self.db.reschedule_subtitle_job(
-                        video,
-                        detail or err("jobs.subtitlesNotFoundYet"),
-                        delay,
-                        count_attempt=True,
-                        **owner_kwargs,
-                    )
-                elif retries_exhausted:
-                    self.db.mark_subtitle_job_needs_action(
-                        video,
-                        detail or err("jobs.subtitlesNotFoundYet"),
-                        SUBTITLE_RETRY_EXHAUSTED,
-                        **owner_kwargs,
-                    )
-                else:
-                    self.db.postpone_subtitle_job(
-                        video, detail or err("jobs.subtitlesNotFoundYet"), delay, **owner_kwargs
-                    )
-                if ocr_fallback_path is not None and ocr_fallback_path.is_file():
-                    self._set_ocr_timing_uncertain(video, ocr_fallback_path, **owner_kwargs)
+            if outcome.stop:
+                self._return_unstarted_subtitle_jobs(jobs[index + 1 :], outcome.stop)
+                break
         return ready
+
+    def _return_unstarted_subtitle_jobs(self, jobs: list[Any], reason: str) -> None:
+        """Claimed jobs this pass does not come to: never tried, so no attempt is counted and
+        the priority stays."""
+        for queued in jobs:
+            self.db.reschedule_subtitle_job(
+                Path(str(queued["video_path"])),
+                subtitle_wait_detail(reason),
+                60,
+                generation=int(queued["generation"] or 0),
+                owner_token=str(queued["owner_token"] or ""),
+            )
 
     def _prune_empty_library_dirs(self) -> int:
         """Remove empty directories anywhere below the managed anime root.
@@ -14745,6 +13260,7 @@ class AnimeManager:
             }
             known_media = {int(anime.media_id) for anime in self.db.anime_list()}
         except Exception:
+            log_ignored()
             return 0  # unreadable downloader/library state never authorises deletion
         now = time.time()
         cleaned = 0
@@ -14918,17 +13434,16 @@ class AnimeManager:
         recently_played = now - max(delay_seconds, 24 * 3600.0)
         with self.db.connect() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT e.*,a.status AS list_status,a.progress AS list_progress,
-                       COALESCE(e.media_episode,e.episode) AS first_episode,
-                       COALESCE(e.media_episode_end,e.media_episode,e.episode) AS last_episode
+                       COALESCE(e.media_episode,e.episode,{SINGLE_UNIT_EPISODE_SQL}) AS first_episode,
+                       COALESCE(e.media_episode_end,e.media_episode,e.episode,{SINGLE_UNIT_EPISODE_SQL}) AS last_episode
                 FROM episodes e JOIN anime a ON a.media_id=e.media_id
-                WHERE COALESCE(e.media_episode,e.episode) IS NOT NULL
-                  AND e.state NOT IN ('watched','dropped')
+                WHERE e.state NOT IN ('watched','dropped')
                   AND e.watched_at IS NULL
                   AND e.delete_after IS NULL
                   AND a.status IN ('CURRENT','PAUSED','COMPLETED')
-                  AND a.progress>=COALESCE(e.media_episode_end,e.media_episode,e.episode)
+                  AND a.progress>=COALESCE(e.media_episode_end,e.media_episode,e.episode,{SINGLE_UNIT_EPISODE_SQL})
                   AND (e.playback_updated_at IS NULL OR e.playback_updated_at<?)
                   AND NOT EXISTS (
                       SELECT 1 FROM personal_release_schedules s
@@ -14949,6 +13464,12 @@ class AnimeManager:
                 marks_by_media[media_id], int(row["last_episode"])
             )
             downloaded_at = row["downloaded_at"]
+            written_at = _file_written_at(Path(str(row["video_path"])))
+            if downloaded_at is not None and written_at:
+                # The file cannot have been downloaded after it was written: a download time
+                # moved on by every sync (aria2 rows without one got "now") kept Black Clover 2nd
+                # Season E9 "downloaded after it was counted", so never watched, never deleted.
+                downloaded_at = min(float(downloaded_at), float(written_at))
             if reached_at is not None and downloaded_at is not None and float(downloaded_at) >= reached_at:
                 self.logger.debug(
                     "SKIP step=cleanup.anilist_covered reason=downloaded_after_counted media_id=%s episode=%s video=%r downloaded_at=%.0f counted_at=%.0f",
@@ -14966,6 +13487,11 @@ class AnimeManager:
             )
             if not owned:
                 continue
+            video = Path(str(row["video_path"]))
+            if row["episode"] is None and (
+                self._extra_file_kept(video) or self._downloaded_extra_file_kind(video, media_id, None)
+            ):
+                continue  # not the movie but an extra beside it: the person decides (Keep/Delete)
             with self.db.connect() as conn:
                 cursor = conn.execute(
                     """
@@ -15040,6 +13566,7 @@ class AnimeManager:
         try:
             rows = list(client.files(torrent_hash) or [])
         except Exception:  # noqa: BLE001 - unknown means keep, never delete with files
+            log_ignored()
             return None
         bases: list[Path] = []
         for value in (
@@ -15120,6 +13647,7 @@ class AnimeManager:
         try:
             snapshot = client.torrent_status(torrent_hash)
         except Exception:  # noqa: BLE001 - the download row may still name the folder
+            log_ignored()
             return None
         return snapshot if isinstance(snapshot, dict) else None
 
@@ -15172,6 +13700,7 @@ class AnimeManager:
         try:
             rows = list(client.files(torrent_hash) or [])
         except Exception:  # noqa: BLE001 - nothing to turn back on
+            log_ignored()
             return
         indices = []
         for row in rows:
@@ -15216,7 +13745,7 @@ class AnimeManager:
                 try:
                     client.close()
                 except Exception:  # noqa: BLE001
-                    pass
+                    log_ignored()
 
     def _replacement_clients(self) -> list[Any]:
         """The add client, plus aria2 when both backends are on (upgrades of its torrents)."""
@@ -15274,6 +13803,53 @@ class AnimeManager:
                 except Exception as exc:  # noqa: BLE001 - the regular idle stop retries
                     self.logger.warning("SKIP step=upgrade.aria2_idle_stop error=%r", str(exc))
         return removed
+
+    def remove_download(
+        self, clients: Iterable[tuple[str, Any]], download: DownloadItem, *, delete_files: bool
+    ) -> None:
+        """The person removes a download from these clients, with its files when asked.
+
+        aria2 stops itself after idle minutes and forgets finished downloads then: removing one
+        answered that aria2 does not run, or took its episodes from the library and left the files.
+        """
+        torrent_hash = download.torrent_hash
+        files = [Path(str(row["video_path"])) for row in self._torrent_episode_rows(torrent_hash)]
+        started: list[Any] = []
+        try:
+            for name, client in clients:
+                recorded = getattr(client, "recorded_files", None)
+                if delete_files and callable(recorded):
+                    files.extend(recorded(torrent_hash))
+                if name == "aria2" and self._aria2_idle_stopped(client):
+                    if self._download_is_complete(download):
+                        client.forget(torrent_hash)
+                        continue
+                    self._torrent_network_start(client, "ensure_running")
+                    started.append(client)
+                client.delete(torrent_hash, delete_files=delete_files)
+        finally:
+            for client in started:
+                try:
+                    client.stop_when_idle()
+                except Exception as exc:  # noqa: BLE001 - the regular idle stop retries
+                    self.logger.warning("SKIP step=torrent.remove_idle_stop error=%r", str(exc))
+        if not delete_files:
+            return
+        roots = (self.config.library.root_dir, *self.config.paths.download_dirs)
+        videos = [
+            path
+            for path in dict.fromkeys(files)
+            if self._path_within(path, tuple(Path(root).expanduser().resolve() for root in roots))
+        ]
+        for path in videos:
+            path.unlink(missing_ok=True)
+        self._forget_deleted_videos(videos)
+        self._remove_pack_leftovers(torrent_hash, videos)
+        for path in videos:
+            self._remove_empty_episode_parent(path)
+        self.logger.info(
+            "DONE step=torrent.remove hash=%s name=%r files=%s", torrent_hash, download.name, len(videos)
+        )
 
     def _delete_owned_torrent(
         self,
@@ -15450,6 +14026,8 @@ class AnimeManager:
             return f"identity_repair_protection video={str(video)!r}"
         if not self._cleanup_row_managed(row):
             return f"unmanaged_no_hash video={str(video)!r}"
+        if str(row["state"] or "") != "dropped" and self._being_watched(video, row["playback_updated_at"]):
+            return f"being_watched video={str(video)!r}"  # once more before its deletion
         out_of_reach = self._cleanup_out_of_reach(video)
         if out_of_reach:
             # Its disk is unplugged or its library folder renamed: the file was not
@@ -15533,6 +14111,25 @@ class AnimeManager:
             return lookup(torrent_hash)
         return client.torrent_status(torrent_hash)
 
+    def _stalled_download_keep_reason(self, client: Any, torrent_hash: str) -> str:
+        """Why a download taken for stalled when a race began is kept after all ("": delete it).
+
+        Asked again right before the delete (the race took up to two minutes): data moving
+        since then, or qBittorrent not answering, keeps it with its files."""
+        try:
+            snapshot = self._strict_torrent_status(client, torrent_hash)
+        except QBittorrentError:
+            return "status_unknown"
+        if snapshot is None:
+            return ""  # gone already: only its records are left to remove
+        if self._torrent_race_is_alive(snapshot):
+            return "moving"
+        try:
+            progress = float(snapshot.get("progress") or 0.0)
+        except (AttributeError, TypeError, ValueError):
+            return "status_unknown"
+        return "progress" if progress >= 0.01 else ""
+
     @staticmethod
     def _download_owners(download: DownloadItem | None) -> set[str]:
         raw = download.raw if download is not None else {}
@@ -15615,6 +14212,7 @@ class AnimeManager:
                 try:
                     snapshot = self._strict_torrent_status(client, torrent_hash)
                 except Exception:  # noqa: BLE001 - "could not ask" is never "not seeding"
+                    log_ignored()
                     return f"unknown_{name}"
                 if snapshot is None:
                     continue
@@ -15629,7 +14227,7 @@ class AnimeManager:
                 try:
                     client.close()
                 except Exception:  # noqa: BLE001
-                    pass
+                    log_ignored()
 
     def _detach_finished_pack(self, torrent_hash: str, download: DownloadItem | None) -> None:
         """Remove a pack whose seeding ended from every client, keeping all of its files.
@@ -15681,7 +14279,7 @@ class AnimeManager:
                 try:
                     client.close()
                 except Exception:  # noqa: BLE001
-                    pass
+                    log_ignored()
         self.db.delete_download_record(torrent_hash)
         cache[torrent_hash] = "detached"
         self.logger.info(
@@ -16657,7 +15255,7 @@ class AnimeManager:
                     manual_retry=True,
                     fresh_rebuild=True,
                     rebuild_rule=True,
-                    requeue_priority=max(priority, _upgrade_request_priority(request, 0)),
+                    requeue_priority=max(priority, subtitle_retry.request_priority(request, 0)),
                     requeue_reason=error,
                 )
                 self.db.set_state(upgrade_key, json.dumps(request, ensure_ascii=False))

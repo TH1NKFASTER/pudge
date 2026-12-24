@@ -10,6 +10,9 @@ from .i18n import err, t
 
 
 ACTIVE_JOB_STATES = {"queued", "running", "cancel_requested"}
+# An interrupted job is taken up again under a new row, or never: its book was deleted, its text
+# is there by now. The old rows stayed "ready to resume" at every launch (1246 of deleted audiobooks).
+INTERRUPTED_JOB_MAX_AGE_SECONDS = 30 * 86400.0
 
 
 class JobCenter:
@@ -22,6 +25,13 @@ class JobCenter:
     def _recover_interrupted(self) -> None:
         now = time.time()
         with self.db.connect() as conn:
+            conn.execute(
+                "DELETE FROM app_jobs WHERE state IN ('queued','running') AND resumable=1 "
+                "AND (created_at<? OR (correlation_id!='' AND EXISTS("
+                "SELECT 1 FROM app_jobs AS newer WHERE newer.correlation_id=app_jobs.correlation_id "
+                "AND newer.created_at>app_jobs.created_at)))",
+                (now - INTERRUPTED_JOB_MAX_AGE_SECONDS,),
+            )
             conn.execute(
                 "UPDATE app_jobs SET state='queued',error='',message=?,"
                 "finished_at=0,updated_at=? "

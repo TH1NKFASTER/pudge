@@ -3,6 +3,14 @@ import XCTest
 
 /// Following the audio keeps the spoken text between 10 % and 90 % of the screen.
 final class ReadFollowTests: XCTestCase {
+    func testAPausedAudiobookIsFollowedOnlyWhenHeardLast() {
+        XCTAssertTrue(ReadFollow.opensAtAudio(playing: true, heardAt: 100, readAt: 900))
+        XCTAssertTrue(ReadFollow.opensAtAudio(playing: false, heardAt: 500, readAt: nil))
+        XCTAssertTrue(ReadFollow.opensAtAudio(playing: false, heardAt: 500, readAt: 400))   // listened on since
+        XCTAssertFalse(ReadFollow.opensAtAudio(playing: false, heardAt: 500, readAt: 900))  // read on by eye
+        XCTAssertFalse(ReadFollow.opensAtAudio(playing: false, heardAt: nil, readAt: 900))
+    }
+
     func testTheSpokenPartStandsAsHighAsInItsParagraphWithinTheMiddleEightyPercent() {
         XCTAssertEqual(ReadFollow.anchor(start: 0, end: 10, length: 10), 0.5, accuracy: 0.001)    // the whole paragraph
         XCTAssertEqual(ReadFollow.anchor(start: 40, end: 60, length: 100), 0.5, accuracy: 0.001)

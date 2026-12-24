@@ -12,16 +12,21 @@ test:
 	trap 'rm -rf "$$runtime"' EXIT; \
 	PUDGE_HOME="$$runtime/home" PUDGE_RUNTIME_LOG_PATH="$$runtime/runtime.log" $(PYTHON) -m pytest -q
 
+# All batches at the same time: one after another they took 40 minutes on a Mac that has the cores for
+# it. Every line begins with the number of its batch.
 test-batches:
 	@results=$${PUDGE_TEST_RESULTS_DIR:-"$${TMPDIR:-/tmp}/pudge-test-batches.$$$$"}; \
 	mkdir -p "$$results"; \
-	status=0; i=0; while [ $$i -lt $(BATCHES) ]; do \
-		echo "== Test batch $$((i+1))/$(BATCHES) =="; \
-		$(PYTHON) .github/release/run_test_batch.py --batch $$i --batches $(BATCHES) --results-dir "$$results/batch-$$i" || status=$$?; \
-		i=$$((i+1)); \
-	done; \
+	PUDGE_TEST_RESULTS_DIR="$$results" $(MAKE) --no-print-directory -k -j $(BATCHES) \
+		$(addprefix test-batch-,$(shell seq 1 $(BATCHES))); \
+	status=$$?; \
 	echo "Test results: $$results"; \
 	exit $$status
+
+test-batch-%:
+	@/bin/bash -c 'set -o pipefail; "$$@" 2>&1 | LC_ALL=C awk "{ print \"$*| \" \$$0; fflush() }"' batch \
+		$(PYTHON) .github/release/run_test_batch.py --batch $$(($*-1)) --batches $(BATCHES) \
+		--results-dir "$$PUDGE_TEST_RESULTS_DIR/batch-$*"
 
 bump:
 	@test -n "$(VERSION)" || (echo "Usage: make bump VERSION=0.6.69" && exit 2)

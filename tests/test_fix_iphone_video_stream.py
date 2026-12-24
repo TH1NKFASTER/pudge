@@ -465,18 +465,25 @@ open(sys.argv[-1], "wb").write(b"x")
 
 
 @pytest.mark.parametrize(
-    ("codec", "pix", "video"),
+    ("system", "codec", "pix", "video"),
     [
-        ("h264", "yuv420p", ["-c:v", "copy", "-tag:v", "avc1"]),
-        ("hevc", "yuv420p10le", ["-c:v", "copy", "-tag:v", "hvc1"]),
-        ("h264", "yuv420p10le", ["-tag:v", "avc1"]),  # 10-bit H.264: re-encoded
-        ("vp9", "yuv420p", ["-tag:v", "avc1"]),
+        ("Darwin", "h264", "yuv420p", ["-c:v", "copy", "-tag:v", "avc1"]),
+        ("Darwin", "hevc", "yuv420p10le", ["-c:v", "copy", "-tag:v", "hvc1"]),
+        # Re-encoded: 10-bit H.264 and VP9 (HEVC from the Mac's encoder, H.264 elsewhere).
+        ("Darwin", "h264", "yuv420p10le", ["-tag:v", "hvc1"]),
+        ("Darwin", "vp9", "yuv420p", ["-tag:v", "hvc1"]),
+        ("Linux", "h264", "yuv420p10le", ["-tag:v", "avc1"]),
+        ("Linux", "vp9", "yuv420p", ["-tag:v", "avc1"]),
     ],
 )
-def test_every_prepared_copy_is_written_with_moov_first(tmp_path, monkeypatch, codec, pix, video) -> None:
+def test_every_prepared_copy_is_written_with_moov_first(
+    tmp_path, monkeypatch, system, codec, pix, video
+) -> None:
+    from pudge import iphone_media
     from pudge.iphone_media import prepare_video
     from pudge.subtitles import stt
 
+    monkeypatch.setattr(iphone_media.os, "uname", lambda: SimpleNamespace(sysname=system))
     monkeypatch.setattr(stt, "_select_japanese_audio_stream", lambda _source, _ffprobe: (1, {}))
     log = tmp_path / "argv.json"
     probe = tmp_path / "ffprobe"

@@ -98,13 +98,17 @@ def test_strangers_holding_every_place_no_longer_keep_a_paired_phone_out():
         for host in ("127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"):
             for _ in range(4):
                 held.append(_connect_as(hosts, server.server_port, host))
-        deadline = time.monotonic() + 30  # ends once all eight are admitted
-        while len(server._active_requests) < 8 and time.monotonic() < deadline:
+        # Ends once all eight are admitted (one that made room for another address is counted
+        # until its thread is over).
+        deadline = time.monotonic() + 30
+        while (admitted := len(server._active_requests)) != 8 and time.monotonic() < deadline:
             time.sleep(0.05)
-        assert len(server._active_requests) == 8  # strangers got their share only
+        assert admitted == 8  # strangers got their share only
         assert _capabilities(hosts, server.server_port, "127.0.0.9") == 200
-        # A new stranger is still turned away while the shared places are taken.
-        assert _capabilities(hosts, server.server_port, "127.0.0.6") != 200
+        # Another address gets a place of the one that holds the most (a paired phone back after
+        # an hour is a stranger too): the shared places stay as many as they were.
+        assert _capabilities(hosts, server.server_port, "127.0.0.6") == 200
+        assert len(server._unknown_requests) <= 8
     finally:
         for sock in held:
             sock.close()

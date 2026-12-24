@@ -23,12 +23,9 @@ from pathlib import Path
 
 import pytest
 
-from pudge.manager import (
-    SUBTITLE_FAILURE_STREAK_CAP,
-    SUBTITLE_RETRY_EXHAUSTED,
-    _stop_prepare_child,
-)
 from pudge.manager_models import LibraryAnime, LibraryEpisode
+from pudge.prepare_worker import stop_worker
+from pudge.subtitle_retry import FAILURE_STREAK_CAP, RETRY_EXHAUSTED
 from test_web_app import make_api
 
 SRT = "1\n00:00:01,000 --> 00:00:02,000\nこんにちは\n"
@@ -81,7 +78,7 @@ def child(monkeypatch, api):
     _Child.instances = []
     _Child.result = None
     _Child.on_poll = None
-    monkeypatch.setattr("pudge.manager.subprocess.Popen", _Child)
+    monkeypatch.setattr("pudge.prepare_worker.subprocess.Popen", _Child)
     monkeypatch.setattr("pudge.manager.time.sleep", lambda *_a: None)
     return _Child
 
@@ -195,7 +192,7 @@ def test_timeouts_keep_the_raw_subtitle_back_off_and_end_in_action_required(
     assert api.manager.db.episode_by_path(video).state == "couldnt_sync"
     _timeout_clock(child, monkeypatch)
     delays = []
-    for _ in range(SUBTITLE_FAILURE_STREAK_CAP):
+    for _ in range(FAILURE_STREAK_CAP):
         _due_again(api, video)
         started = time.time()
         _run(api, video)
@@ -208,11 +205,11 @@ def test_timeouts_keep_the_raw_subtitle_back_off_and_end_in_action_required(
     job = _job(api, video)
     assert (job["state"], job["action_code"], int(job["attempts"])) == (
         "needs_action",
-        SUBTITLE_RETRY_EXHAUSTED,
-        SUBTITLE_FAILURE_STREAK_CAP,
+        RETRY_EXHAUSTED,
+        FAILURE_STREAK_CAP,
     )
     [card] = api.get_state()["home"]["needs_action"]
-    assert card["action_code"] == SUBTITLE_RETRY_EXHAUSTED and card["local"]["video_path"] == str(video)
+    assert card["action_code"] == RETRY_EXHAUSTED and card["local"]["video_path"] == str(video)
     # Refresh and launch leave it alone: another 20 minutes would end the same way.
     api.manager.db.force_requeue_unresolved_subtitle_jobs(priority=200)
     assert _job(api, video)["state"] == "needs_action"
@@ -226,7 +223,7 @@ def test_timeouts_keep_the_raw_subtitle_back_off_and_end_in_action_required(
     assert (row.state, row.subtitle_path) == ("couldnt_sync", raw)
     assert (_job(api, video)["state"], _job(api, video)["action_code"]) == (
         "needs_action",
-        SUBTITLE_RETRY_EXHAUSTED,
+        RETRY_EXHAUSTED,
     )
     assert not api.manager.db.get_state(api.manager._subtitle_upgrade_state_key(video), "")
 
@@ -239,7 +236,7 @@ def test_the_same_error_backs_off_and_ends_in_action_required(tmp_path: Path, ap
         "Traceback (most recent call last):\nValueError: broken container at 0x1234 frame 99\n",
     )
     delays = []
-    for run in range(SUBTITLE_FAILURE_STREAK_CAP):
+    for run in range(FAILURE_STREAK_CAP):
         # The error text varies in numbers only: still the same failure.
         child.result = (1, "", f"Traceback:\nValueError: broken container at 0x{run} frame {run}\n")
         _due_again(api, video)
@@ -248,7 +245,7 @@ def test_the_same_error_backs_off_and_ends_in_action_required(tmp_path: Path, ap
         job = _job(api, video)
         delays.append(round((float(job["next_check"]) - started) / 60) if job["state"] == "pending" else None)
     assert delays == [30, 60, 120, 240, None]
-    assert _job(api, video)["action_code"] == SUBTITLE_RETRY_EXHAUSTED
+    assert _job(api, video)["action_code"] == RETRY_EXHAUSTED
 
 
 def test_a_different_failure_starts_counting_again(tmp_path: Path, api, child) -> None:
@@ -266,7 +263,7 @@ def test_a_different_failure_starts_counting_again(tmp_path: Path, api, child) -
 def test_waiting_for_an_upload_keeps_the_poll_of_an_airing_title(tmp_path: Path, api, child) -> None:
     video = _episode(api, tmp_path)
     child.result = (4, "Japanese subtitles not found yet\nPREPARE_STATUS=waiting_subtitles\n", "")
-    for _ in range(SUBTITLE_FAILURE_STREAK_CAP + 2):
+    for _ in range(FAILURE_STREAK_CAP + 2):
         _due_again(api, video)
         started = time.time()
         _run(api, video)
@@ -328,7 +325,7 @@ def test_stopping_a_worker_stops_what_it_started(tmp_path: Path) -> None:
     )
     grandchild = int(process.stdout.readline())
     try:
-        _stop_prepare_child(process)
+        stop_worker(process)
         deadline = time.time() + 10
         while time.time() < deadline:
             if Path("/proc").is_dir():
@@ -388,7 +385,7 @@ def test_background_prepare_cleans_up_on_sigterm(tmp_path: Path) -> None:
 EXHAUSTED_CARD = {
     "media_id": 7,
     "title": "Show",
-    "action_code": SUBTITLE_RETRY_EXHAUSTED,
+    "action_code": RETRY_EXHAUSTED,
     "action_error": "subtitle prepare timed out",
     "local": {"episode": 5, "video_path": "/videos/Show - 05.mkv", "state": "couldnt_sync"},
 }

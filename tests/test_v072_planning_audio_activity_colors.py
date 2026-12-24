@@ -1,8 +1,5 @@
 from __future__ import annotations
 
-import pytest
-
-from pudge.audio_activity import activity_regions_from_features, gate_activity_regions
 from pudge.reading_audio_alignment import (
     audio_position_for_light_novel_offset,
     light_novel_position_for_audio,
@@ -10,29 +7,6 @@ from pudge.reading_audio_alignment import (
 
 from tests.css_support import css_rules
 from tests.i18n_support import ru
-
-
-def test_fft_features_keep_sentence_pauses_separate() -> None:
-    np = pytest.importorskip("numpy")
-    energy = np.full(260, -72.0, dtype=np.float32)
-    energy[40:100] = -24.0
-    energy[135:205] = -22.0
-    flux = np.zeros_like(energy)
-    flux[40] = 1.0
-    flux[135] = 1.0
-
-    regions, diagnostics = activity_regions_from_features(energy, flux)
-
-    assert len(regions) == 2
-    assert regions[0]["end"] < regions[1]["start"]
-    assert diagnostics["speech_threshold_db"] > diagnostics["noise_floor_db"]
-
-
-def test_fft_activity_is_gated_by_stt_to_reject_music() -> None:
-    regions = [{"start": 0.0, "end": 1.0}, {"start": 2.0, "end": 3.0}]
-    hints = [{"start": 2.2, "end": 2.8}]
-
-    assert gate_activity_regions(regions, hints, padding_seconds=0.1) == [{"start": 2.1, "end": 2.9}]
 
 
 def test_anchor_clock_is_linear_even_when_fft_reports_silence() -> None:
@@ -174,6 +148,7 @@ def test_ln_word_color_rows_show_no_hex_and_only_the_swatch_opens_the_picker(pag
         "lnrWordBlacklisted",
         "lnrWordSuspended",
         "lnrWordRedundant",
+        "lnrWordPopular",
     ]
     assert out["name"] == "New"
     assert out["hex"] == [] and out["labelFor"] == []

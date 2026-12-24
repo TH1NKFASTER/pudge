@@ -187,7 +187,7 @@ def _failing_validation(monkeypatch, commands: list[list[str]]) -> None:
     import subprocess
     from types import SimpleNamespace
 
-    import pudge.manager as manager_module
+    from pudge import prepare_worker
 
     class Preparation:
         def __init__(self, command, **_kwargs):
@@ -201,7 +201,7 @@ def _failing_validation(monkeypatch, commands: list[list[str]]) -> None:
             return "Error: all subtitle candidates failed synchronization/validation\n", ""
 
     monkeypatch.setattr(
-        manager_module, "subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": Preparation})
+        prepare_worker, "subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": Preparation})
     )
 
 

@@ -10,12 +10,15 @@ public enum MacLink: Equatable, Sendable {
     case offline
     /// No Wi-Fi or wired network (e.g. only cellular): the Mac is not asked at all.
     case noLocalNetwork
+    /// Pudge answers at the Mac's address with another certificate: set up anew there.
+    case otherCertificate
 
-    public static func evaluate(paired: Bool, localNetwork: Bool, checked: Bool, available: Bool) -> MacLink {
+    public static func evaluate(paired: Bool, localNetwork: Bool, checked: Bool, available: Bool, otherCertificate: Bool = false) -> MacLink {
         guard paired else { return .notPaired }
         if available { return .available }
         if !localNetwork { return .noLocalNetwork }
-        return checked ? .offline : .checking
+        guard checked else { return .checking }
+        return otherCertificate ? .otherCertificate : .offline
     }
 
     /// The short state (Settings → Connection).
@@ -26,12 +29,19 @@ public enum MacLink: Equatable, Sendable {
         case .available: return "Available"
         case .offline: return "Offline"
         case .noLocalNetwork: return "No Wi-Fi"
+        case .otherCertificate: return "Needs pairing again"
         }
     }
 
-    /// Why nothing syncs, when it is not the Mac's fault.
+    /// Why nothing syncs and what helps, where it is known.
     public func explanation(device: String) -> String? {
-        self == .noLocalNetwork ? Self.noWiFi(device: device) : nil
+        switch self {
+        case .noLocalNetwork: return Self.noWiFi(device: device)
+        case .otherCertificate:
+            return "Pudge at this address has a new certificate: it was set up again on the Mac, or another Mac has the address now. "
+                + "Scan the QR code from Pudge → Settings → Advanced → iPhone / iPad on the Mac; what is on this \(device) stays."
+        default: return nil
+        }
     }
 
     public static func noWiFi(device: String) -> String {

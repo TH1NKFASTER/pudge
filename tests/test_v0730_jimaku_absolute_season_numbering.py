@@ -67,3 +67,15 @@ def test_episode_inside_prequel_range_never_collides():
     assert {item.name for item in result} == {"Show S02E05.srt", "Show S02E17.srt"}
     # One full-list request (audit 21B); the collision check adds none.
     assert client.calls.count(None) == 1
+
+
+def test_a_long_season_keeps_its_episode_13_to_itself():
+    # A season of 24 numbered from 1, after a prequel of 12: "S02E13" is no "S02E01".
+    season = [_file(f"Show S02E{number:02d}.srt") for number in range(1, 25)]
+    client = Client(season)
+    result = JimakuClient.files_for_episode(client, 1, 1, alternative_episodes=(13,))  # type: ignore[arg-type]
+    assert [item.name for item in result] == ["Show S02E01.srt"]
+    # A name without a season counts the whole series.
+    client = Client([*season, _file("[Group] Show - 13.srt")])
+    result = JimakuClient.files_for_episode(client, 1, 1, alternative_episodes=(13,))  # type: ignore[arg-type]
+    assert {item.name for item in result} == {"Show S02E01.srt", "[Group] Show - 13.srt"}

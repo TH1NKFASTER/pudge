@@ -127,6 +127,11 @@ public struct AudioManifest: Codable, Hashable, Identifiable {
     public var id: String { assetId + ":" + editionId }
     public var resources: [AudioPart] { parts + (cover.map { [$0.downloadPart] } ?? []) + (readAlong.map { [$0.downloadPart] } ?? []) }
     public var sizeBytes: Int64 { resources.reduce(0) { $0 + $1.sizeBytes } }
+    /// Whether every audio file of this book is one of `other`'s too: an older edition of the same
+    /// files (in another order), a second copy of the book.
+    public func isPart(of other: AudioManifest) -> Bool {
+        id != other.id && Set(parts.map(\.sha256)).isSubset(of: Set(other.parts.map(\.sha256)))
+    }
     public init(protocolMajor: Int = 2, assetId: String, editionId: String, timelineRevision: String,
                 title: String, durationMs: Int64, parts: [AudioPart], chapters: [AudioChapter], cover: CoverResource? = nil) {
         self.protocolMajor = protocolMajor; self.assetId = assetId; self.editionId = editionId

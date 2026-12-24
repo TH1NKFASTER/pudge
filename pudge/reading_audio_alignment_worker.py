@@ -17,10 +17,43 @@ from pathlib import Path
 from typing import Any
 
 
+ACTIVITY_SCHEMA = "audiobook-activity-v2"
+
+
 def _int_keys(value: Any) -> dict[int, Any] | None:
     if not isinstance(value, dict):
         return None
     return {int(key): rows for key, rows in value.items()}
+
+
+def measured_speech(plan: Any) -> list[dict[str, float]] | None:
+    """The speech regions measured in the audiobook itself (kept in ``plan["output"]``), or None
+    when its files cannot be decoded or music runs under the whole reading: the transcript's word
+    times are used then."""
+    from .audio_activity import book_loudness, has_pauses, merge_activity_regions, speech_regions
+    from .fsutil import atomic_write_json
+
+    if not isinstance(plan, dict) or not plan.get("files"):
+        return None
+    output = Path(str(plan["output"]))
+    try:
+        kept = json.loads(output.read_text(encoding="utf-8"))
+        if kept.get("schema") == ACTIVITY_SCHEMA:
+            return merge_activity_regions(kept["regions"], bridge_seconds=0.0) or None
+    except (OSError, ValueError, AttributeError, KeyError):
+        pass
+    try:
+        levels = book_loudness(plan["files"], str(plan["ffmpeg"]))
+    except (OSError, ValueError, KeyError):
+        return None
+    if levels is None:
+        return None
+    regions = speech_regions(levels)
+    if not has_pauses(regions):
+        regions = []
+    output.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(output, {"schema": ACTIVITY_SCHEMA, "regions": regions}, separators=(",", ":"))
+    return regions or None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -43,16 +76,19 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError):
             pass
     try:
+        measured = measured_speech(request.get("activity"))
         result = alignment_module.align_light_novel_to_transcript(
             request["chapters"],
             request["segments"],
             duration=float(request.get("duration") or 0.0),
             model=str(request.get("model") or ""),
-            speech_regions=request.get("speech_regions"),
+            speech_regions=measured or request.get("speech_regions"),
             chapter_start_segments=_int_keys(request.get("chapter_start_segments")),
             chapter_start_reading_hints=_int_keys(request.get("chapter_start_reading_hints")),
             minimum_anchor_density=float(request.get("minimum_anchor_density") or 0.0),
+            exact_regions=bool(measured),
         )
+        result["timing_source"] = "audio" if measured else "stt"
         payload: dict[str, Any] = {"ok": True, "alignment": result}
     except Exception as exc:  # noqa: BLE001 - reported to the parent, which shows it on the job
         payload = {"ok": False, "error": str(exc), "type": type(exc).__name__}

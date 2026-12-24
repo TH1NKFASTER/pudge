@@ -94,7 +94,7 @@ def _subtitle_job(tmp_path: Path, monkeypatch):
         # Only the subtitle preparation counts; on a Mac other helpers start too (ps, ...).
         return Preparation(command, **kwargs) if "--prepare-only" in command else Other(command, **kwargs)
 
-    monkeypatch.setattr("pudge.manager.subprocess.Popen", popen)
+    monkeypatch.setattr("pudge.prepare_worker.subprocess.Popen", popen)
     return manager, video.resolve(), environments
 
 

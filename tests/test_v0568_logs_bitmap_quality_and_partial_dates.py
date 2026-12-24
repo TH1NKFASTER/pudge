@@ -149,7 +149,7 @@ def test_manager_refuses_ready_exit_code_for_sup(tmp_path: Path, monkeypatch) ->
                 "",
             )
 
-    monkeypatch.setattr("pudge.manager.subprocess.Popen", FakeProcess)
+    monkeypatch.setattr("pudge.prepare_worker.subprocess.Popen", FakeProcess)
 
     assert manager.process_subtitle_jobs(limit=1) == 0
     stored = manager.db.episode_by_path(video.resolve())

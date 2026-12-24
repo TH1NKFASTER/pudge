@@ -92,7 +92,7 @@ def test_earlier_no_subtitle_retries_do_not_count_against_speech_verification(
                 "",
             )
 
-    monkeypatch.setattr("pudge.manager.subprocess.Popen", SpeechWorkerFailed)
+    monkeypatch.setattr("pudge.prepare_worker.subprocess.Popen", SpeechWorkerFailed)
     states = []
     for _ in range(3):
         manager.process_subtitle_jobs(limit=1)

@@ -22,6 +22,8 @@ import time
 from collections import OrderedDict
 from typing import Any, Callable
 
+from .logging_utils import log_ignored
+
 # The periods the page offers as buttons (custom ranges are not built ahead).
 STANDARD_PERIODS = ("7d", "30d", "year", "all")
 
@@ -37,8 +39,10 @@ STAMP_QUERIES = (
     "SELECT COUNT(*),COALESCE(MAX(updated_at),0) FROM consumption_word_units",
     "SELECT COALESCE(MAX(reset_epoch),0),COALESCE(MAX(reset_at_utc),0) FROM consumption_history_state",
     "SELECT COUNT(*),COALESCE(MAX(rowid),0) FROM vn_capture_lines",
-    # Light-novel words come from the chapter parses kept here.
-    "SELECT COUNT(*),COALESCE(MAX(rowid),0),COALESCE(MAX(created_at),0) FROM ln_parse_cache",
+    # Light-novel words come from the chapter parses kept here. A parse is written as a new
+    # row (INSERT OR REPLACE: a new rowid); no unindexed column is read, the table is large
+    # (90 MB of parses: MAX(created_at) read all of it from disk, 0.3 s cold).
+    "SELECT COUNT(*),COALESCE(MAX(rowid),0) FROM ln_parse_cache",
 )
 
 
@@ -62,6 +66,7 @@ def statistics_stamp(database: Any) -> str:
                 row = conn.execute(sql).fetchone()
                 parts.append("/".join(str(value) for value in tuple(row)))
             except Exception:  # noqa: BLE001 - a table missing in an older database
+                log_ignored()
                 parts.append("-")
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:32]
 
@@ -148,7 +153,14 @@ class StatisticsCache:
                 key, build = self._queue.pop(0)
             if not self._idle():
                 with self._lock:
+                    skipped = 1 + len(self._queue)
                     self._queue.clear()
+                if self.logger is not None:
+                    # Background work has to wait (a video playing, energy saving, heat): the
+                    # page builds what it asks for itself.
+                    self.logger.info(
+                        "SKIP step=statistics.prefetch reason=background_wait queued=%s", skipped
+                    )
                 return built
             if self._fresh(key, self._stamp()) is not None:
                 continue
@@ -187,6 +199,7 @@ class StatisticsCache:
         try:
             return str(self.stamp())
         except Exception:  # noqa: BLE001 - an unreadable stamp never matches: built again
+            log_ignored()
             return "unknown:" + str(time.monotonic())
 
     def _idle(self) -> bool:
@@ -195,6 +208,7 @@ class StatisticsCache:
         try:
             return bool(self.idle_ok())
         except Exception:  # noqa: BLE001 - not knowing means not idle
+            log_ignored()
             return False
 
     def _fresh(self, key: str, stamp: str) -> str | None:

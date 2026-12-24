@@ -64,6 +64,10 @@ struct PairedMac: Codable {
     /// invitation's): tried when `baseURL` (usually its Bonjour host name, which macOS changes
     /// after a name conflict) does not answer. Nil in pairings saved before this was kept.
     var knownAddresses: [String]? = nil
+    /// Its addresses may differ: they change while one of them is being asked.
+    func samePairing(as other: PairedMac) -> Bool {
+        serverId == other.serverId && certificateSHA256 == other.certificateSHA256 && token == other.token
+    }
 }
 
 enum KeychainStore {
@@ -99,7 +103,14 @@ enum KeychainStore {
 class PinnedDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate, @unchecked Sendable {
     let pin: String
     let origin: URL
+    private let certificateLock = NSLock()
+    private var answeredOther = false
+    /// The last answer at the saved address had another certificate: Pudge was set up anew there
+    /// (its data folder deleted, a new Mac at the address), and only its QR code connects it again.
+    var otherCertificate: Bool { certificateLock.withLock { answeredOther } }
     init(pin: String, origin: URL) { self.pin = pin; self.origin = origin }
+    /// One host as an address and as a challenge write it ("Mac.local." and "mac.local", "[fd00::5]" and "fd00::5").
+    private static func plain(_ host: String) -> String { host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[].")) }
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
                     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
         guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
@@ -110,6 +121,9 @@ class PinnedDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate, @unc
         }
         let data = SecCertificateCopyData(certificate) as Data
         let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        if Self.plain(challenge.protectionSpace.host) == Self.plain(origin.host ?? ""), challenge.protectionSpace.port == origin.port ?? 443 {
+            certificateLock.withLock { answeredOther = actual != pin }
+        }
         guard actual == pin else { completionHandler(.cancelAuthenticationChallenge, nil); return }
         // The QR supplies the exact local server identity. A private anchor
         // avoids a global TLS override and remains valid when its LAN IP changes.

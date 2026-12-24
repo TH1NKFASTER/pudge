@@ -154,6 +154,7 @@ def test_reader_word_theme_preset_saves_all_nine_status_colors(page, tmp_path: P
         "word_color_blacklisted": "#9ca3af",
         "word_color_suspended": "#9ca3af",
         "word_color_redundant": "#0ea5e9",
+        "word_color_popular": "#fde047",  # Pudge's own, no theme changes it
     }
     assert result.value == {"theme": "jiten", "blacklisted": "#9ca3af"}
     # The backend keeps exactly what the window sends.

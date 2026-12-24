@@ -14,8 +14,9 @@ from css_support import css_rules
 from pudge.config import AppConfig
 from pudge.database import Database
 from pudge.light_novels import LightNovelService
-from pudge.manager import AnimeManager, _subtitle_retry_is_network_error, _subtitle_retry_is_rate_limit, err
+from pudge.manager import AnimeManager, err
 from pudge.providers.jimaku import JimakuClient, JimakuError
+from pudge.subtitle_retry import is_network_error, is_rate_limit
 from t71g19_support import LN_PAIRED, OPEN
 from repository_files import in_repository
 
@@ -156,9 +157,9 @@ def test_v0673_reader_width_accepts_wide_displays(tmp_path: Path) -> None:
 
 def test_v0673_rate_limit_helpers_recognize_real_httpx_message() -> None:
     detail = "Client error '429 Too Many Requests' for url 'https://jimaku.cc/api/entries/search'"
-    assert _subtitle_retry_is_rate_limit(detail)
-    assert _subtitle_retry_is_network_error(detail)
-    assert _subtitle_retry_is_rate_limit("Jimaku rate limited (429); retry in 8 min")
+    assert is_rate_limit(detail)
+    assert is_network_error(detail)
+    assert is_rate_limit("Jimaku rate limited (429); retry in 8 min")
 
 
 def test_v0673_jimaku_429_creates_shared_cooldown_without_rehitting(tmp_path: Path) -> None:

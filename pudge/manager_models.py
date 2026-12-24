@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 import time
-from typing import Any
+from typing import Any, Iterable
 
 
 @dataclass(slots=True)
@@ -141,6 +141,19 @@ class LibraryEpisode:
     def last_episode(self) -> int | None:
         """The highest episode this file holds (the same as ``media_episode`` for one episode)."""
         return self.media_episode_end if self.media_episode_end is not None else self.media_episode
+
+    @property
+    def held_episodes(self) -> range:
+        """The episodes in this file: one, both of a two-episode file, none without a number."""
+        if self.media_episode is None:
+            return range(0)
+        return range(int(self.media_episode), int(self.last_episode or self.media_episode) + 1)
+
+
+def file_of_episode(items: Iterable[LibraryEpisode], number: int) -> LibraryEpisode | None:
+    """The episode's own file among ``items``, else a two-episode file that holds it."""
+    held = [item for item in items if int(number) in item.held_episodes]
+    return next((item for item in held if item.media_episode_end is None), held[0] if held else None)
 
 
 @dataclass(slots=True)

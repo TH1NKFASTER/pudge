@@ -6,6 +6,7 @@ from typing import Any
 
 from . import js_bridge
 from .i18n import err, t
+from .logging_utils import log_ignored
 
 
 # A float hidden this long is destroyed (its WebView holds 40-70 MB); showing
@@ -119,7 +120,7 @@ class AudiobookFloatWindow:
 
                 AppHelper.callAfter(self._enforce_hidden, window)
             except Exception:
-                pass
+                log_ignored()
         self._log("info", "audiobook.float_hidden reason=%s book=%s", reason, self._display_book_id)
         self._hidden_generation += 1
         timer = threading.Timer(

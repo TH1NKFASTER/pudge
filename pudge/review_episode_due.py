@@ -12,6 +12,7 @@ from .media import TEXT_CODECS, find_embedded_japanese_subtitles, probe_media
 from .models import EmbeddedSubtitle
 from .subtitle_formats import convert_to_plain_srt, parse_srt
 from .i18n import err
+from .logging_utils import log_ignored
 
 
 def resolve_episode_review_subtitle(
@@ -389,6 +390,7 @@ def _build_cue_due_review_cards(
         except Exception:
             # Card media is cosmetic. Never make the review gate fail because a
             # signed image URL could not be fetched.
+            log_ignored()
             media_by_pair = {}
 
     cards: list[dict[str, Any]] = []

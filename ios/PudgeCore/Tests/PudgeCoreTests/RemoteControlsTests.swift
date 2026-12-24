@@ -12,7 +12,8 @@ final class RemoteControlsTests: XCTestCase {
 
     func testTheEpisodesNowPlayingSkipsAsTheDoubleTapAndScrubsWithinTheEpisode() {
         XCTAssertEqual(VideoNowPlaying.skipSeconds, 10)
-        XCTAssertEqual(VideoNowPlaying.subtitle(number: 7), "Episode 7")
+        XCTAssertEqual(VideoNowPlaying.subtitle(label: EpisodeNumbers.label(7, end: nil)), "Episode 7")
+        XCTAssertEqual(VideoNowPlaying.subtitle(label: EpisodeNumbers.label(1, end: 2)), "Episode 1–2")
         XCTAssertEqual(VideoNowPlaying.scrubTarget(seconds: 61.5, durationMs: 1_440_000), 61_500)
         XCTAssertEqual(VideoNowPlaying.scrubTarget(seconds: 5000, durationMs: 1_440_000), 1_440_000)
         XCTAssertEqual(VideoNowPlaying.scrubTarget(seconds: -3, durationMs: 1_440_000), 0)

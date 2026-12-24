@@ -408,12 +408,6 @@
     return '';
   }
 
-  function progressText(book) {
-    const page = Math.min(Number(book.page_count || 0), Number(book.read_pages || 0));
-    const total = Number(book.page_count || 0);
-    return `${page} / ${total}`;
-  }
-
   function volumeLabel(book, index) {
     const n = volumeNumber(book);
     if (Number.isFinite(n) && n > 0) return PudgeI18n.t('manga.vol',{n:n});
@@ -1604,7 +1598,6 @@
     }
     const bookId = Number(currentBook.id);
     stopPreparationPoll();
-    const progress = $('mangaV2OcrProgress');
     const button = document.querySelector('[data-manga-v2-action="ocr-book"]');
     if (button) { button.disabled = true; button.classList.add('busy'); }
     try {
@@ -2999,7 +2992,6 @@
     const text = String(selection?.toString?.() || '').trim();
     if (!text) return;
     const anchor = selection?.anchorNode?.parentElement?.closest?.('.manga-v2-text-region');
-    const rangeRect = selection?.rangeCount ? rectSnapshot(selection.getRangeAt(0).getBoundingClientRect?.()) : null;
     const selectedCandidate = currentJapaneseSelection();
     if (selectedCandidate) mangaLastSelection = selectedCandidate;
     const key = `${Number(currentPage)}:${anchor?.dataset?.regionIndex || ''}:${text}`;

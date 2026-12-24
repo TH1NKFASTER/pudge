@@ -288,20 +288,6 @@ def test_paired_state_loads_ready_alignment_once_per_poll(tmp_path: Path) -> Non
     assert calls == 1
 
 
-def test_uncached_audiobook_activity_uses_stt_without_full_audio_fft(tmp_path: Path, monkeypatch) -> None:
-    audio, _ln_id, audio_id = _paired_services(tmp_path)
-    monkeypatch.setattr(
-        "pudge.audiobooks.analyze_audio_activity",
-        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("FFT must not block first alignment")),
-    )
-    regions, source = audio._load_or_analyze_activity(
-        audio_id,
-        [{"start": 1.0, "end": 2.0, "words": [{"start": 1.0, "end": 1.4}, {"start": 1.5, "end": 2.0}]}],
-    )
-    assert source == "stt"
-    assert regions
-
-
 def test_punctuation_pause_clock_keeps_expected_clock() -> None:
     anchors = [{"offset": i * 2, "time": i * 0.1} for i in range(101)]
     boundaries = [

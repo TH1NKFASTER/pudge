@@ -25,7 +25,10 @@
     if (!root || !scrollHost) return null;
     const hostRect = scrollHost.getBoundingClientRect?.();
     if (!hostRect) return null;
-    const candidates = [...root.querySelectorAll?.('[data-ln-book],[data-manga-book],[data-ln-series-key],[data-manga-series-key],[data-library-shelf-key]') || []];
+    // Not a volume in its series' own list: one scrolled out of that list lies "in view" of the
+    // page all the same, and a redraw puts the list elsewhere (the light novels moved with it).
+    const candidates = [...root.querySelectorAll?.('[data-ln-book],[data-manga-book],[data-ln-series-key],[data-manga-series-key],[data-library-shelf-key]') || []]
+      .filter(node => !node.closest?.('[data-series-scroll]'));
     let best = null;
     for (const node of candidates) {
       const rect = node.getBoundingClientRect?.();

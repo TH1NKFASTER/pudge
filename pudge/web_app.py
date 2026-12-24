@@ -15,6 +15,7 @@ import shutil
 import secrets
 import hmac
 import socket
+import socketserver
 import sqlite3
 import subprocess
 import sys
@@ -42,7 +43,7 @@ from . import __version__, js_bridge
 from .build_identity import build_identity
 from .fsutil import atomic_write_json, temporary_sibling
 from .app_session import app_session_window_active, mark_app_running, mark_app_stopped, set_app_window_active
-from .archive_limits import TEXT_MEMBER_LIMIT, read_member
+from .archive_limits import TEXT_MEMBER_LIMIT, open_archive, read_member
 from .cache_management import cleanup_segment_audio_cache
 from .audiobooks import (
     AUDIOBOOK_EXTENSIONS,
@@ -79,7 +80,7 @@ from .database import (
     numbering_rules_version,
     state_prefix_bounds,
 )
-from .episode_state import single_unit_title, watched_by_anilist_progress
+from .episode_state import not_yet_released, single_unit_title, watched_by_anilist_progress
 from .episode_numbering import resolve_episode_numbering
 from .presentation_state import derive_episode_presentation, download_complete
 from .personal_schedule import (
@@ -123,6 +124,7 @@ from .light_novels import (
 from .llm import OllamaClient, list_models
 from .library import VIDEO_EXTENSIONS, unfinished_video
 from .logging_utils import (
+    log_ignored,
     DEFAULT_LOG_PATH,
     cleanup_debug_logs,
     configure_logging,
@@ -140,7 +142,7 @@ from .global_search import (  # noqa: F401 - kept importable from web_app
     _kana_to_romaji,
 )
 from .release_parser import parse_release_name
-from .manager_models import LibraryAnime, NyaaRelease
+from .manager_models import LibraryAnime, LibraryEpisode, NyaaRelease, file_of_episode
 from .queued_releases import QueuedReleaseStore
 from .manga import MangaService
 from .manga_mokuro_session import close_all as close_mokuro_sessions
@@ -185,6 +187,7 @@ from .jiten_ruby import ruby_reading
 from .secrets_store import SECRET_MASK, keep_masked_secret, masked_secret
 from .private_files import private_directory
 from .url_credentials import mask_url_password, redact_url_credentials, restore_url_password, same_server
+from .subtitle_job import media_arguments
 from .subtitle_runtime import repair_episode_subtitle, resolve_episode_subtitle
 from .torrent_observation import normalize_torrent_state
 from .torrent_admission import TorrentAdmission
@@ -446,6 +449,7 @@ def _url_credentials_redacted(method: Any) -> Any:
             try:
                 clean = type(exc)(message)
             except Exception:
+                log_ignored()
                 clean = RuntimeError(message)
             raise clean from None
 
@@ -906,7 +910,7 @@ class WebAppApi(IPhoneApiMixin):
         try:
             self._statistics_record_vn_lines(session_id, self.visual_novels.state().get("transcript") or [])
         except Exception:  # noqa: BLE001 - a partial app (closing, tests): statistics are optional
-            pass
+            log_ignored()
 
     def statistics_words_state(self) -> dict[str, Any]:
         thread = getattr(self, "_statistics_words_thread", None)
@@ -1202,7 +1206,7 @@ class WebAppApi(IPhoneApiMixin):
                 try:
                     mark()
                 except Exception:  # noqa: BLE001 - only quiets later status reads
-                    pass
+                    log_ignored()
             self.logger.info("EVENT torrent.aria2_quiet reason=%s stopped=%s", reason, stopped)
             return stopped
         except Exception as exc:
@@ -1643,7 +1647,7 @@ class WebAppApi(IPhoneApiMixin):
             try:
                 interrupt()
             except Exception:
-                pass
+                log_ignored()
         deadline = time.monotonic() + max(0.0, float(timeout))
         for thread in threads:
             thread.join(max(0.0, deadline - time.monotonic()))
@@ -2024,6 +2028,7 @@ class WebAppApi(IPhoneApiMixin):
             try:
                 vn_state = self.visual_novels.state() if session_id else {}
             except Exception:
+                log_ignored()
                 vn_state = {}
             running = bool(vn_state.get("running")) and bool(session_id)
             if running:
@@ -2843,6 +2848,13 @@ class WebAppApi(IPhoneApiMixin):
             or bool(anime.episodes and anime.progress >= anime.episodes),
         }
 
+        def as_drawn(levels: list[list[dict[str, Any]]]) -> list[list[dict[str, Any]]]:
+            # The page draws these entries only, not the relations of each of them.
+            return [
+                [{key: value for key, value in item.items() if key != "relations"} for item in level]
+                for level in levels
+            ]
+
         if self.config.anilist.relations_by_release_date:
             root_key = self._release_key(anime)
             if root_key is not None:
@@ -2880,38 +2892,26 @@ class WebAppApi(IPhoneApiMixin):
                 if before or after:
                     return {
                         "current": current,
-                        "prequel_levels": self._relation_stages(before, before=True),
-                        "sequel_levels": self._relation_stages(after, before=False),
-                        "full_prequel_levels": [[item] for item in before],
-                        "full_sequel_levels": [[item] for item in after],
+                        "prequel_levels": as_drawn(self._relation_stages(before, before=True)),
+                        "sequel_levels": as_drawn(self._relation_stages(after, before=False)),
                         "order_mode": "release",
                     }
 
         root_id = int(anime.media_id)
-        direct_prequels_full = self._relation_level(
-            anime.relations, "PREQUEL", excluded={root_id}, limit=None
-        )
-        direct_sequels_full = self._relation_level(anime.relations, "SEQUEL", excluded={root_id}, limit=None)
+        direct_prequels = self._relation_level(anime.relations, "PREQUEL", excluded={root_id}, limit=None)
+        direct_sequels = self._relation_level(anime.relations, "SEQUEL", excluded={root_id}, limit=None)
 
-        prequel_children = [child for item in direct_prequels_full for child in (item.get("relations") or [])]
-        sequel_children = [child for item in direct_sequels_full for child in (item.get("relations") or [])]
-        prequel_ids = {root_id, *(int(item["media_id"]) for item in direct_prequels_full)}
-        sequel_ids = {root_id, *(int(item["media_id"]) for item in direct_sequels_full)}
-        second_prequels_full = self._relation_level(
-            prequel_children, "PREQUEL", excluded=prequel_ids, limit=None
-        )
-        second_sequels_full = self._relation_level(sequel_children, "SEQUEL", excluded=sequel_ids, limit=None)
-        direct_prequels = direct_prequels_full[:2]
-        direct_sequels = direct_sequels_full[:2]
-        second_prequels = second_prequels_full[:2]
-        second_sequels = second_sequels_full[:2]
+        prequel_children = [child for item in direct_prequels for child in (item.get("relations") or [])]
+        sequel_children = [child for item in direct_sequels for child in (item.get("relations") or [])]
+        prequel_ids = {root_id, *(int(item["media_id"]) for item in direct_prequels)}
+        sequel_ids = {root_id, *(int(item["media_id"]) for item in direct_sequels)}
+        second_prequels = self._relation_level(prequel_children, "PREQUEL", excluded=prequel_ids)
+        second_sequels = self._relation_level(sequel_children, "SEQUEL", excluded=sequel_ids)
 
         return {
             "current": current,
-            "prequel_levels": [second_prequels, direct_prequels],
-            "sequel_levels": [direct_sequels, second_sequels],
-            "full_prequel_levels": [second_prequels_full, direct_prequels_full],
-            "full_sequel_levels": [direct_sequels_full, second_sequels_full],
+            "prequel_levels": as_drawn([second_prequels, direct_prequels[:2]]),
+            "sequel_levels": as_drawn([direct_sequels[:2], second_sequels]),
             "order_mode": "anilist",
         }
 
@@ -2938,6 +2938,7 @@ class WebAppApi(IPhoneApiMixin):
             )
             offset = max(0, int(result.offset))
         except Exception:
+            log_ignored()
             offset = 0
         if offset:
             self._episode_offset_cache[int(anime.media_id)] = offset
@@ -2957,6 +2958,12 @@ class WebAppApi(IPhoneApiMixin):
         if relative >= 1 and (not total or relative <= total):
             return relative
         return value
+
+    def _displayed_episodes(self, anime: LibraryAnime | None, item: LibraryEpisode) -> range:
+        """The episode numbers of a file as shown: one, both of a two-episode file, or none."""
+        held = item.held_episodes
+        first = self._display_episode_number(anime, held.start) if held else None
+        return range(first, first + len(held)) if first is not None else range(0)
 
     # AniList progress hides watched local files only while the title is being watched
     # (Current, Repeating) or was dropped. A Completed, Paused or Planning title, or one not
@@ -3101,11 +3108,7 @@ class WebAppApi(IPhoneApiMixin):
                 continue
             if self._build_path_within(item.video_path, incomplete):
                 continue
-            display_episode = self._display_episode_number(anime, item.episode)
-            if display_episode is None and single:
-                display_episode = 1
-            if display_episode is not None and 1 <= int(display_episode) <= target:
-                local_numbers.add(int(display_episode))
+            local_numbers.update(self._displayed_episodes(anime, item) or ([1] if single else []))
         return all(number in local_numbers for number in range(1, target + 1))
 
     def _personal_schedule_episode_order(self, anime: LibraryAnime) -> tuple[list[int], str]:
@@ -3476,12 +3479,10 @@ class WebAppApi(IPhoneApiMixin):
             if anime is not None and not is_open:
                 schedule = self.manager.db.personal_release_schedule(anime.media_id)
                 if schedule is not None and schedule.enabled:
-                    display_episode = self._display_episode_number(anime, item.episode)
                     next_item = next((row for row in schedule.items if row.watched_at is None), None)
                     if (
-                        display_episode is None
-                        or next_item is None
-                        or int(display_episode) != int(next_item.episode)
+                        next_item is None
+                        or int(next_item.episode) not in self._displayed_episodes(anime, item)
                         or not next_item.unlocked
                     ):
                         continue
@@ -3526,6 +3527,7 @@ class WebAppApi(IPhoneApiMixin):
                 if item.get("video_path")
             }
         except Exception:  # noqa: BLE001 - Home never fails over the player state
+            log_ignored()
             return set()
 
     def _library_payloads(
@@ -3648,7 +3650,7 @@ class WebAppApi(IPhoneApiMixin):
             subtitle_optional = bool(
                 item.media_id is not None and not self._build_japanese_subtitles_required(item.media_id)
             )
-            if self._silent_local_file(item):
+            if self._silent_local_file(item) or item.state in {"watched", "dropped"}:
                 continue
             if (
                 (item.state != "ready" and not subtitle_optional)
@@ -3678,9 +3680,11 @@ class WebAppApi(IPhoneApiMixin):
                 key = ("title", item.title.casefold())
             episode_map = groups.setdefault(key, {})
             if item.media_episode_end is not None:
-                # A two-episode file is ready for both numbers, until its
-                # first episode is counted (audit 17А).
-                if not self._watched_on_anilist(anime, item.episode):
+                # A two-episode file is ready for both numbers, until its first episode
+                # is counted (audit 17А; a title watched to its end shows both again).
+                if not (
+                    self._progress_hides_local_files(anime) and self._watched_on_anilist(anime, item.episode)
+                ):
                     episode_map.setdefault(item.episode, item)
                 episode_map.setdefault(item.media_episode_end, item)
             else:
@@ -3730,7 +3734,7 @@ class WebAppApi(IPhoneApiMixin):
                     "format": anime.format if anime is not None else "",
                     "season_year": anime.season_year if anime is not None else None,
                     "start_date": anime.start_date if anime is not None else None,
-                    "relations": self._relation_payload(anime) if anime is not None else {},
+                    "relations": {},  # drawn on Planning cards only
                     "user_score": anime.user_score if anime is not None else None,
                     "is_final_episode": bool(
                         anime is not None
@@ -4250,21 +4254,8 @@ class WebAppApi(IPhoneApiMixin):
         return sections
 
     @staticmethod
-    def _is_future_unreleased(
-        anime: LibraryAnime | None,
-        *,
-        today: date | None = None,
-    ) -> bool:
-        if anime is None:
-            return False
-        if str(anime.media_status or "").strip().upper() == "NOT_YET_RELEASED":
-            return True
-        if anime.start_date:
-            try:
-                return date.fromisoformat(str(anime.start_date)) > (today or date.today())
-            except ValueError:
-                pass
-        return False
+    def _is_future_unreleased(anime: LibraryAnime | None, *, today: date | None = None) -> bool:
+        return anime is not None and not_yet_released(anime.media_status, anime.start_date, today=today)
 
     @staticmethod
     def _ended_within_days(
@@ -4553,7 +4544,7 @@ class WebAppApi(IPhoneApiMixin):
             ready = ready_by_media.get(anime.media_id)
             ready_episodes = set(ready.get("ready_episodes", [])) if ready else set()
             next_is_ready = anime.next_episode in ready_episodes
-            if anime.format == "MOVIE" and None in ready_episodes:
+            if None in ready_episodes and single_unit_title(anime.format, anime.episodes):
                 next_is_ready = True
 
             card = dict(base)
@@ -4602,10 +4593,12 @@ class WebAppApi(IPhoneApiMixin):
             anime = anime_by_id.get(int(media_id)) if media_id is not None else None
             if self._is_future_unreleased(anime):
                 continue
+            if anime is not None and anime.status == "DROPPED":
+                continue  # its files have their card under Dropped (dropped on AniList itself)
             if anime is not None:
                 ready_episodes = set(item.get("ready_episodes") or [])
                 next_is_ready = anime.next_episode in ready_episodes
-                if anime.format == "MOVIE" and None in ready_episodes:
+                if None in ready_episodes and single_unit_title(anime.format, anime.episodes):
                     next_is_ready = True
                 finished_not_watching = bool(
                     not self._progress_hides_local_files(anime)
@@ -4812,6 +4805,7 @@ class WebAppApi(IPhoneApiMixin):
                     try:
                         enabled = bool(checker())
                     except Exception:
+                        log_ignored()
                         enabled = True
                 else:
                     # Lightweight callers may construct WebAppApi without a
@@ -5003,7 +4997,7 @@ class WebAppApi(IPhoneApiMixin):
             "upgrade_check_hours": cfg.nyaa.upgrade_check_hours,
             "max_upgrade_checks_per_run": cfg.nyaa.max_upgrade_checks_per_run,
             "qbt_enabled": cfg.qbittorrent.enabled,
-            "qbt_url": cfg.qbittorrent.base_url,
+            "qbt_url": mask_url_password(cfg.qbittorrent.base_url),
             "qbt_user": cfg.qbittorrent.username,
             "qbt_password": masked_secret(cfg.qbittorrent.password),
             "qbt_api_key": masked_secret(cfg.qbittorrent.api_key),
@@ -5608,18 +5602,8 @@ class WebAppApi(IPhoneApiMixin):
             "weekly_load": weekly_load,
             "library": library,
             "downloads": downloads,
-            "queued_releases": queued_releases,
-            "torrent_waiting_count": sum(
-                1
-                for item in downloads
-                if str(item.get("state") or "").casefold() in {"waiting", "queued", "stalled"}
-            ),
             "subtitle_jobs": jobs,
-            "release_upgrades": self.manager.db.upgrade_jobs(limit=50),
-            "subtitle_history": self.manager.db.subtitle_history(limit=80),
-            "playlists": self._playlist_payloads(),
             "active_playbacks": self._active_playbacks_payload(),
-            "integrity_last_run": self.manager.db.get_state("integrity_last_run", ""),
             "settings": settings,
             "synced_at": self.manager.db.get_state("anilist_synced_at", ""),
             "anilist_status": self._anilist_status_payload(),
@@ -5639,6 +5623,7 @@ class WebAppApi(IPhoneApiMixin):
         try:
             summary = pending_summary(db)
         except Exception:  # noqa: BLE001 - a status line must never break the window
+            log_ignored()
             summary = {"episodes": 0, "titles": 0, "statuses": 0}
         token = str(self.config.anilist.access_token or "").strip()
         return {
@@ -5715,6 +5700,7 @@ class WebAppApi(IPhoneApiMixin):
         try:
             fresh = snapshot.fresh(self.manager.db.get_state("ui_state_version", ""))
         except Exception:  # noqa: BLE001 - a first paint never fails the window
+            log_ignored()
             fresh = False
         settings = snapshot.payload.get("settings")
         if isinstance(settings, dict):
@@ -5985,6 +5971,7 @@ class WebAppApi(IPhoneApiMixin):
         with self._torrent_start_guard():
             if not self._torrent_enabled_state():
                 return 0
+            self._cancel_downloads_dropped_while_off()
             return self._resume_incomplete_torrent_jobs_impl()
 
     def _resume_incomplete_torrent_jobs_impl(self) -> int:
@@ -5996,6 +5983,7 @@ class WebAppApi(IPhoneApiMixin):
         try:
             rows = [item for item in loader() if not download_complete(item)]
         except Exception:
+            log_ignored()
             return 0
         resumed = self._resume_unfinished_torrents(rows, clients) if rows else 0
         return resumed + self._resume_torrents_paused_by_pudge(clients)
@@ -6510,30 +6498,32 @@ class WebAppApi(IPhoneApiMixin):
                 client.close()
             raise ValueError(err("web.torrentBackendDisabled"))
         try:
-            for name, client in selected:
-                if command == "pause":
+            if command == "remove":
+                self.manager.remove_download(selected, known, delete_files=bool(delete_files))
+            elif command == "pause":
+                for _name, client in selected:
                     self._note_pudge_torrent_pause([value], reason="window_pause")
                     client.pause(value)
-                elif command == "resume":
+            elif command == "resume":
+                for _name, client in selected:
                     client.start(value)
                     self._note_pudge_torrent_resume([value])
-                elif command == "reconnect":
+            else:
+                for _name, client in selected:
                     reconnect = getattr(client, "reconnect", None)
                     if not callable(reconnect):
                         raise ValueError(err("web.reconnectBuiltinOnly"))
                     reconnect(value)
-                else:
-                    client.delete(value, delete_files=bool(delete_files))
         finally:
             for _name, client in clients:
                 client.close()
         if command == "remove":
-            self.manager.db.delete_torrent_records(value)
+            self.manager.db.delete_torrent_records(value, files_too=bool(delete_files))
         else:
             try:
                 self.manager.sync_downloads()
             except Exception:
-                pass
+                log_ignored()
         return self.torrent_downloads(refresh=False)
 
     def _sync_anilist(self) -> dict[str, Any]:
@@ -6594,13 +6584,33 @@ class WebAppApi(IPhoneApiMixin):
             rows.append((str(path.resolve()), int(stat.st_mtime_ns), int(stat.st_size)))
         return hashlib.sha1(json.dumps(rows, ensure_ascii=False).encode("utf-8")).hexdigest()
 
-    def _watched_import_changed(self, kind: str, path: Path, signature: str) -> bool:
+    @staticmethod
+    def _watched_import_key(kind: str, path: Path) -> str:
         digest = hashlib.sha1(str(path.resolve()).encode("utf-8")).hexdigest()
-        return self.manager.db.get_state(f"watched_media:{kind}:{digest}", "") != signature
+        return f"watched_media:{kind}:{digest}"
+
+    def _watched_import_changed(self, kind: str, path: Path, signature: str) -> bool:
+        return self.manager.db.get_state(self._watched_import_key(kind, path), "") != signature
 
     def _mark_watched_import(self, kind: str, path: Path, signature: str) -> None:
-        digest = hashlib.sha1(str(path.resolve()).encode("utf-8")).hexdigest()
-        self.manager.db.set_state(f"watched_media:{kind}:{digest}", signature)
+        self.manager.db.set_state(self._watched_import_key(kind, path), signature)
+
+    def _watched_audiobook_folder(self, folder: Path, files: list[Path], root: Path) -> Path:
+        """The folder of the audiobook that ``files`` of ``folder`` belong to: the one above for a
+        disc (CD1/, CD2/), as when that folder is dropped on the window. A disc (or its only file)
+        that an earlier scan made a book of stays one."""
+        book = folder.parent
+        if folder == root or book == root or not self.audiobooks.is_disc_folder(folder):
+            return folder
+        if any(
+            self.manager.db.get_state(self._watched_import_key("audiobooks", path), "")
+            for path in (folder, *files)
+        ):
+            return folder
+        try:
+            return book if self.audiobooks.folder_import_targets(book) == [book] else folder
+        except ValueError:
+            return folder
 
     def scan_watched_media_folders(self) -> dict[str, int]:
         """Cheap first-pass import of mixed watched folders before Refresh work."""
@@ -6688,10 +6698,15 @@ class WebAppApi(IPhoneApiMixin):
                         return True
                 return False
 
-            audio_by_parent: dict[Path, list[Path]] = {}
+            audio_by_folder: dict[Path, list[Path]] = {}
             for path in candidates:
                 if path.suffix.casefold() in AUDIOBOOK_EXTENSIONS:
-                    audio_by_parent.setdefault(path.parent.resolve(), []).append(path.resolve())
+                    audio_by_folder.setdefault(path.parent.resolve(), []).append(path.resolve())
+            audio_by_parent: dict[Path, list[Path]] = {}
+            for folder, files in audio_by_folder.items():
+                audio_by_parent.setdefault(self._watched_audiobook_folder(folder, files, root), []).extend(
+                    files
+                )
             for parent, audio_files in audio_by_parent.items():
                 if inside_video_release(parent):
                     continue
@@ -6700,8 +6715,8 @@ class WebAppApi(IPhoneApiMixin):
                     # are books already. Imported again, every episode book lost its title and
                     # chapter name to the file name and the folder became one more book.
                     continue
-                audio_files.sort(key=lambda item: item.name.casefold())
-                grouped = parent != root and len(audio_files) > 1
+                audio_files.sort(key=lambda item: str(item.relative_to(parent)).casefold())
+                grouped = parent != root and (len(audio_files) > 1 or audio_files[0].parent != parent)
                 targets = [(parent, audio_files)] if grouped else [(item, [item]) for item in audio_files]
                 for target, files in targets:
                     signature = self._watched_import_signature(files)
@@ -7231,6 +7246,7 @@ class WebAppApi(IPhoneApiMixin):
         try:
             hint = self.manager.db.subtitle_job_poll_hint()
         except Exception:
+            log_ignored()
             hint = {}
         return self._poll_state_answer(
             {
@@ -7290,6 +7306,7 @@ class WebAppApi(IPhoneApiMixin):
             try:
                 return self.manager.db.subtitle_job_poll_hint()
             except Exception:
+                log_ignored()
                 return {
                     "active_count": 0,
                     "due_count": 0,
@@ -7739,7 +7756,6 @@ class WebAppApi(IPhoneApiMixin):
                             irodori.irodori_tts_enabled
                             and irodori.irodori_tts_auto_generate
                             and self.manager.work_scheduler.background_wait_reason() is None
-                            and self.manager.work_scheduler.background_wait_reason() is None
                             and self._audiobook_link_kind(book_id) == "none"
                             and not self._irodori_install_running()
                         ):
@@ -7777,6 +7793,7 @@ class WebAppApi(IPhoneApiMixin):
                     try:
                         known_episode = self.manager.db.episode_by_path(path) is not None
                     except Exception:
+                        log_ignored()
                         known_episode = False
                     episode = self.manager.import_local_video(path)
                     record(
@@ -8159,6 +8176,7 @@ class WebAppApi(IPhoneApiMixin):
             # The series as shown (a volume moved to another series by hand stays).
             ids = self.manga.series_member_ids(target_id)
         except Exception:
+            log_ignored()
             ids = [target_id]
         self._cancel_manga_ocr_for_deleted(ids)
         removed = self.manga.remove_series(target_id)
@@ -8311,6 +8329,7 @@ class WebAppApi(IPhoneApiMixin):
         try:
             on_battery = scheduler.power_snapshot().get("on_battery")
         except Exception:
+            log_ignored()
             on_battery = None
         if on_battery is not False:
             return "on_battery"  # on battery, or the power source is unknown
@@ -8347,6 +8366,7 @@ class WebAppApi(IPhoneApiMixin):
             try:
                 complete = bool(self.manga.ocr_cache_status(book_id).get("complete"))
             except Exception:
+                log_ignored()
                 continue
             if complete:
                 tried[book_id] = now + 12 * 3600
@@ -8989,6 +9009,7 @@ class WebAppApi(IPhoneApiMixin):
                 try:
                     wait_reason = str(scheduler.background_wait_reason() or "")
                 except Exception:
+                    log_ignored()
                     wait_reason = ""
         # ``parsing`` is post-OCR Jiten preparation. It must not make a persisted
         # OCR page look queued/processing again.
@@ -9178,6 +9199,7 @@ class WebAppApi(IPhoneApiMixin):
             try:
                 cache = cache_status(book_id) if callable(cache_status) else {}
             except Exception:
+                log_ignored()
                 cache = {}
             with self._manga_book_ocr_lock:
                 self._manga_book_ocr_state[book_id] = {
@@ -9206,7 +9228,7 @@ class WebAppApi(IPhoneApiMixin):
                     self._manga_book_ocr_state.pop(book_id, None)
                     self._manga_ocr_job_ids.pop(book_id, None)
             except Exception:
-                pass
+                log_ignored()
 
     def _manga_auto_ocr_skip_reason(self, book_id: int) -> str:
         scheduler = getattr(getattr(self, "manager", None), "work_scheduler", None)
@@ -9214,7 +9236,7 @@ class WebAppApi(IPhoneApiMixin):
             if scheduler is not None and scheduler.power_snapshot().get("on_battery") is True:
                 return "on_battery"
         except Exception:
-            pass
+            log_ignored()
         status = self.manga.ocr_cache_status(int(book_id))
         if (
             int(status.get("total_pages") or 0)
@@ -9326,6 +9348,7 @@ class WebAppApi(IPhoneApiMixin):
                 try:
                     title = str(self.manga._book(book_id)["title"] or f"Manga {book_id}")
                 except Exception:
+                    log_ignored()
                     title = f"Manga {book_id}"
                 self._manga_ocr_job_ids[book_id] = self.job_center.start(
                     "ocr",
@@ -9585,9 +9608,11 @@ class WebAppApi(IPhoneApiMixin):
             payload["source_revision"] = media.source_revision
         return payload
 
-    def manga_set_position(self, book_id: int, page_index: int) -> dict[str, Any]:
-        self.manga.set_position(int(book_id), int(page_index))
-        return {"book_id": int(book_id), "page_index": int(page_index)}
+    def manga_set_position(
+        self, book_id: int, page_index: int, read_at: float | None = None
+    ) -> dict[str, Any]:
+        saved = self.manga.set_position(int(book_id), int(page_index), read_at=read_at)
+        return {"book_id": int(book_id), "page_index": int(page_index), "saved": saved}
 
     def manga_reset_progress(self, book_id: int) -> dict[str, Any]:
         return self.manga.reset_progress(int(book_id))
@@ -9694,6 +9719,7 @@ class WebAppApi(IPhoneApiMixin):
                 try:
                     rows = self.light_novels.jiten_live_states(pairs[start : start + 500], force=False)
                 except Exception:
+                    log_ignored()
                     rows = []
                 for row in rows or []:
                     if isinstance(row, dict) and row.get("wordId") is not None:
@@ -10500,6 +10526,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                     f"SELECT path FROM audiobook_files WHERE book_id IN ({marks})", ids
                 ).fetchall()
         except Exception:  # noqa: BLE001 - deletion goes on without the clean-up
+            log_ignored()
             return []
         return [str(row["path"]) for row in rows if is_anime_audiobook_path(str(row["path"]))]
 
@@ -10584,6 +10611,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                         for segment in segments_for_video(Path(self.config.paths.cache_dir), video)
                     ]
                 except Exception:  # noqa: BLE001 - without them the whole episode is kept
+                    log_ignored()
                     source.segments = []
             sources[int(number)] = source
         return sources, total
@@ -10654,6 +10682,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
         try:
             cover = self.manager.cached_cover_path(anime)
         except Exception:  # noqa: BLE001 - a book without a cover is still a book
+            log_ignored()
             cover = None
         self._anime_audiobook_maker().start(
             media_id=anime.media_id,
@@ -10890,6 +10919,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
         try:
             scope = str(self.light_novels.study_provider_capabilities("jiten").get("account_key") or "")
         except Exception:
+            log_ignored()
             scope = ""
         if scope:
             result["account_scope"] = scope
@@ -10938,6 +10968,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
         try:
             scope = str(self.light_novels.study_provider_capabilities("jiten").get("account_key") or "")
         except Exception:
+            log_ignored()
             scope = ""
         if scope:
             result["account_scope"] = scope
@@ -10949,13 +10980,14 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
             try:
                 result.update(stats())
             except Exception:
-                pass
+                log_ignored()
         return result
 
     def _jpdb_account_scope(self) -> str:
         try:
             return str(self.light_novels.study_provider_capabilities("jpdb").get("account_key") or "")
         except Exception:
+            log_ignored()
             return ""
 
     def _jpdb_study_states(self, pairs: list[tuple[int, int]]) -> dict[str, Any]:
@@ -11064,6 +11096,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                 try:
                     incomplete = tuple(self.manager.incomplete_download_paths())
                 except Exception:
+                    log_ignored()
                     incomplete = ()
             ready_media: set[int] = set()
             schedule_cache = {
@@ -11082,12 +11115,10 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                 scheduled_target = False
                 if anime is not None and schedule is not None:
                     next_item = next((row for row in schedule.items if row.watched_at is None), None)
-                    display_episode = self._display_episode_number(anime, item.episode)
                     scheduled_target = bool(
                         next_item is not None
                         and next_item.unlocked
-                        and display_episode is not None
-                        and int(display_episode) == int(next_item.episode)
+                        and int(next_item.episode) in self._displayed_episodes(anime, item)
                     )
                     if not scheduled_target:
                         continue
@@ -11106,6 +11137,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                                 self.manager.japanese_subtitles_required(media_id)
                             )
                         except Exception:
+                            log_ignored()
                             subtitle_optional_by_media[media_id] = False
                     subtitle_optional = subtitle_optional_by_media[media_id]
                 effective_state = "ready" if scheduled_target and item.state == "watched" else item.state
@@ -11134,7 +11166,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                         if self.manager._path_within(item.video_path, incomplete):
                             continue
                     except Exception:
-                        pass
+                        log_ignored()
                 ready_media.add(media_id)
             return len(ready_media)
         except Exception as exc:
@@ -11480,6 +11512,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
         try:
             path = Path(self._play_key(video_path))
         except Exception:
+            log_ignored()
             return None
         episode = self.manager.db.episode_by_path(path)
         if episode is None or episode.media_id is None:
@@ -11542,6 +11575,9 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
             scanned["subtitle_path"] = str(subtitle_path)
             cards = [dict(card) for card in (scanned.get("cards") or []) if isinstance(card, dict)]
             scan_ms = round((time.perf_counter() - scan_started) * 1000.0, 1)
+            note = getattr(self.light_novels, "note_offered", None)
+            if callable(note):
+                note(cards, time.time() - scan_ms / 1000.0)
         except Exception as exc:
             # Nothing can be issued (no subtitles, Jiten down or stale): the gate
             # only blocks when it can actually give the review, so playback goes on.
@@ -12005,6 +12041,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
         try:
             rows = self.manager.db.anime_list()
         except Exception:
+            log_ignored()
             return titles
         for anime in rows:
             for value in [
@@ -12145,6 +12182,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
             caps = self.light_novels.study_provider_capabilities("jiten")
             account = str(caps.get("account_key") or "") if bool(caps.get("configured", True)) else ""
         except Exception:  # noqa: BLE001 - a minimal service: no shared pool
+            log_ignored()
             account = ""
         trusted: set[str] = set()
         pool: list[dict[str, Any]] = []
@@ -12629,11 +12667,16 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                     # The authoritative membership check still happens in
                     # LightNovelService. Avoid failing review just because the
                     # optional preflight used for image compression failed.
+                    log_ignored()
                     should_prepare_media = False
             if should_prepare_media:
                 media_image, media_filename = self._study_card_image(media_context)
         context = payload.get("media_context") if isinstance(payload.get("media_context"), dict) else {}
-        media_source = str(context.get("kind") or "manga").casefold() if payload.get("media_context") else ""
+        if payload.get("media_context"):
+            media_source = str(context.get("kind") or "manga").casefold()
+        else:
+            # A subtitle line of the iPhone's player: its picture and audio follow (iphone_media).
+            media_source = "anime" if payload.get("media_source") == "anime" else ""
         result = self.light_novels.study_action(
             backend,
             action,
@@ -12648,6 +12691,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
             media_filename=media_filename,
             media_source=media_source,
             surface=str(payload.get("surface") or ""),
+            **({"recheck": True} if payload.get("recheck") is True else {}),
         )
         if (
             media_source == "vn"
@@ -12708,6 +12752,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
             subtitle=str(payload.get("subtitle") or "")[:4096],
             subtitle_sid=_optional_int(payload.get("subtitle_sid")),
             cache_dir=getattr(getattr(getattr(self, "config", None), "paths", None), "cache_dir", None),
+            sub_delay_changed=payload.get("sub_delay_changed") is True,
         )
         return {"ok": True}
 
@@ -13012,10 +13057,14 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
         self.light_novels.cancel_reader_background()
         return {"ok": True}
 
-    def light_novel_position(self, book_id: int, chapter_index: int, offset: float) -> dict[str, Any]:
+    def light_novel_position(
+        self, book_id: int, chapter_index: int, offset: float, read_at: float | None = None
+    ) -> dict[str, Any]:
         # The phone's place (iphone_media.ln_position moves the read marker for its device).
-        self.light_novels.set_position(int(book_id), int(chapter_index), float(offset))
-        return {"ok": True}
+        saved = self.light_novels.set_position(
+            int(book_id), int(chapter_index), float(offset), read_at=read_at
+        )
+        return {"ok": True, "saved": saved}
 
     def light_novel_bookmark(
         self,
@@ -13158,6 +13207,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
             try:
                 full = self.light_novels.book(int(row["id"]))
             except Exception:
+                log_ignored()
                 continue
             if str(full.get("series_key") or f"book:{int(full['id'])}") == series_key:
                 books.append(full)
@@ -13364,7 +13414,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
             return payload
         if path.suffix.lower() != ".zip":
             raise LightNovelError(err("ln.speakerFileChoose"))
-        with zipfile.ZipFile(path, "r") as zf:
+        with open_archive(path) as zf:
             candidates = [
                 name
                 for name in zf.namelist()
@@ -13409,6 +13459,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
             try:
                 known_characters.extend(self.light_novels.character_glossary(media_id))
             except Exception:
+                log_ignored()
                 continue
         identity_index = self._audiobook_character_identity_index(known_characters)
         canonical_by_id: dict[int, str] = {}
@@ -13632,7 +13683,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
         if normalized in {"novel", "light_novel", "ln"}:
             return self.light_novels.book(int(local_id))
         if normalized == "manga":
-            return self.manga._book(int(local_id))
+            return dict(self.manga._book(int(local_id)))  # a database row cannot be sent to the page
         with self.manager.db.connect() as conn:
             row = conn.execute(
                 "SELECT * FROM media_identities WHERE kind=? AND local_id=?", (normalized, int(local_id))
@@ -14276,18 +14327,20 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
         try:
             _backend, torrent = self._audiobook_torrent_client()
         except Exception:
+            log_ignored()
             return False
         try:
             if hasattr(torrent, "auto_start_app"):
                 torrent.auto_start_app = False
             rows = list(torrent.files(str(torrent_hash)) or [])
         except Exception:
+            log_ignored()
             return False
         finally:
             try:
                 torrent.close()
             except Exception:
-                pass
+                log_ignored()
         progress: dict[str, float] = {}
         for row in rows:
             name = self._normalized_audiobook_relative_path(row.get("name"))
@@ -14850,7 +14903,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                 try:
                     torrent.delete(torrent_hash, delete_files=True)
                 except Exception:
-                    pass
+                    log_ignored()
             elif torrent_hash:
                 self.logger.info(
                     "LN audiobook download failed; torrent left in the client (it may not be ours) hash=%s",
@@ -15313,7 +15366,9 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
             0, int(values.get("max_upgrade_checks_per_run", cfg.nyaa.max_upgrade_checks_per_run))
         )
         cfg.qbittorrent.enabled = bool(values.get("qbt_enabled", cfg.qbittorrent.enabled))
-        cfg.qbittorrent.base_url = str(values.get("qbt_url", cfg.qbittorrent.base_url)).strip().rstrip("/")
+        cfg.qbittorrent.base_url = restore_url_password(
+            str(values.get("qbt_url", cfg.qbittorrent.base_url)), cfg.qbittorrent.base_url
+        ).rstrip("/")
         cfg.qbittorrent.username = str(values.get("qbt_user", cfg.qbittorrent.username)).strip()
         cfg.qbittorrent.password = keep_masked_secret(
             values.get("qbt_password", cfg.qbittorrent.password), cfg.qbittorrent.password
@@ -15920,7 +15975,8 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
             return value, True
         finally:
             client.close()
-        clear_pending_score(self.manager.db, int(media_id))
+        # A queued score being sent right now would land after this one: this one is queued again.
+        clear_pending_score(self.manager.db, int(media_id), reached=value)
         return float(saved.get("score") or value), False
 
     def set_anilist_score(self, media_id: int, score: float, episode: int | None = None) -> dict[str, Any]:
@@ -16032,13 +16088,16 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
     def _cancel_running_anime_downloads(self, media_id: int) -> int:
         """Remove the dropped title's unfinished torrents (with their partial files)."""
         try:
-            if not self.manager.downloads_enabled():
-                return 0
             running = [
                 item
                 for item in self.manager.db.downloads()
                 if item.media_id == int(media_id) and not AnimeManager._download_is_complete(item)
             ]
+            if not self.manager.downloads_enabled():
+                # The torrent clients rest: the next Torrent On removes them instead of going on.
+                if running:
+                    self._set_dropped_while_off(self._dropped_while_off() | {int(media_id)})
+                return 0
         except Exception as exc:  # noqa: BLE001 - dropping must not fail on the torrent client
             self.logger.warning("FAIL step=anime.drop_cancel_downloads media_id=%s error=%r", media_id, exc)
             return 0
@@ -16054,6 +16113,39 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                     item.torrent_hash,
                     exc,
                 )
+        return cancelled
+
+    _DROPPED_WHILE_OFF_KEY = "anime_dropped_while_torrents_off"
+
+    def _dropped_while_off(self) -> set[int]:
+        """The titles dropped while torrents were off that still have an unfinished download."""
+        try:
+            values = json.loads(self.manager.db.get_state(self._DROPPED_WHILE_OFF_KEY, "") or "[]")
+        except (TypeError, ValueError):
+            return set()
+        return {value for value in values if isinstance(value, int)} if isinstance(values, list) else set()
+
+    def _set_dropped_while_off(self, media_ids: set[int]) -> None:
+        self.manager.db.set_state(self._DROPPED_WHILE_OFF_KEY, json.dumps(sorted(media_ids)))
+
+    def _cancel_downloads_dropped_while_off(self) -> int:
+        """Torrent On: a title dropped while torrents were off does not go on downloading."""
+        try:
+            waiting = self._dropped_while_off()
+            if not waiting:
+                return 0
+            self._set_dropped_while_off(set())
+            cancelled = 0
+            for media_id in sorted(waiting):
+                anime = self.manager.db.get_anime(media_id)
+                if anime is not None and str(anime.status or "").strip().upper() == "DROPPED":
+                    cancelled += self._cancel_running_anime_downloads(media_id)
+        except Exception as exc:  # noqa: BLE001 - the regular resume goes on
+            self.logger.warning("FAIL step=anime.drop_cancel_waiting error=%r", str(exc)[:200])
+            return 0
+        self.logger.info(
+            "DONE step=anime.drop_cancel_waiting titles=%s cancelled_downloads=%s", len(waiting), cancelled
+        )
         return cancelled
 
     def allow_redownload(self, media_id: int) -> dict[str, Any]:
@@ -16516,7 +16608,12 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
         depend on AniList answering right now. Without AniList (no token) the
         change is local only. ``"REMOVED"`` deletes the list entry.
         """
-        from .anilist_tracking import QUEUED_REMOVAL, clear_pending_status, queue_pending_status
+        from .anilist_tracking import (
+            QUEUED_REMOVAL,
+            clear_pending_status,
+            queue_pending_status,
+            send_queued_first,
+        )
 
         media_id = int(media_id)
         status = str(status or "").strip().upper()
@@ -16534,6 +16631,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                     status,
                 )
                 return False
+            send_queued_first(self.manager.db, client, self.config, self.logger, media_id)
             if status == QUEUED_REMOVAL:
                 client.delete_list_entry(media_id)
             else:
@@ -16550,7 +16648,8 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
         finally:
             if client is not None:
                 client.close()
-        clear_pending_status(self.manager.db, media_id)
+        # A queued status being sent right now would land after this one: this one is queued again.
+        clear_pending_status(self.manager.db, media_id, reached=status)
         return False
 
     def move_planned_to_watching(self, media_id: int) -> dict[str, Any]:
@@ -16603,16 +16702,17 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
         if anime is None:
             return False
         try:
-            local = {item.episode for item in db.episodes(int(media_id)) if Path(item.video_path).is_file()}
+            files = [item for item in db.episodes(int(media_id)) if Path(item.video_path).is_file()]
         except (OSError, TypeError, ValueError):
             return False
-        if not local:
+        if not files:
             return False
+        local = {number for item in files for number in item.held_episodes}
         if str(anime.media_status or "").upper() in {"RELEASING", "NOT_YET_RELEASED"}:
             return anime.next_episode in local
         if str(anime.format or "").upper() == "MOVIE" or not anime.episodes:
             return True
-        return {number for number in local if number} >= set(range(1, int(anime.episodes) + 1))
+        return local >= set(range(1, int(anime.episodes) + 1))
 
     def _download_after_watching(
         self,
@@ -16781,6 +16881,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                 if getattr(item, "media_id", None) is not None
             }
         except Exception:
+            log_ignored()
             downloading_ids = set()
 
         results: list[dict[str, Any]] = []
@@ -16812,14 +16913,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                 continue
             score, matched = _global_search_score(cleaned, names)
 
-            chosen = next(
-                (
-                    item
-                    for item in local_eps
-                    if item.episode is not None and int(item.episode) == int(anime.next_episode)
-                ),
-                None,
-            )
+            chosen = file_of_episode(local_eps, anime.next_episode)
             if chosen is None and local_eps:
                 chosen = max(
                     local_eps,
@@ -16859,14 +16953,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                     names,
                 )
                 if prefix_score >= 52.0:
-                    exact = next(
-                        (
-                            item
-                            for item in local_eps
-                            if item.episode is not None and int(item.episode) == episode_number
-                        ),
-                        None,
-                    )
+                    exact = file_of_episode(local_eps, episode_number)
                     if exact is not None:
                         results.append(
                             {
@@ -17440,6 +17527,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                 timeout=3,
             ).strip()
         except Exception:
+            log_ignored()
             return ""
 
     def _irodori_remote_revision(self, *, refresh: bool = False) -> str:
@@ -17465,6 +17553,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
             ).strip()
             revision = output.split()[0] if output else ""
         except Exception:
+            log_ignored()
             revision = ""
         self._irodori_remote_revision_checked_at = now
         if revision:
@@ -17494,6 +17583,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                     timeout=3,
                 ).strip()
             except Exception:
+                log_ignored()
                 local_full = ""
         # Update Irodori follows the project's main branch (a pin only chooses fresh installs).
         remote_full = "" if running or not installed else self._irodori_remote_revision(refresh=refresh)
@@ -18455,6 +18545,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
             series_key = str(book.get("series_key") or f"book:{book_id}")
             series_title = str(book.get("series_title") or book.get("title") or f"Light Novel {book_id}")
         except Exception:
+            log_ignored()
             book = {"id": book_id, "title": f"Light Novel {book_id}"}
             series_key = f"book:{book_id}"
             series_title = str(book["title"])
@@ -19737,7 +19828,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
     def test_qbittorrent(self, values: dict[str, Any] | None = None) -> dict[str, Any]:
         values = values or {}
         cfg = self.config.qbittorrent
-        url = str(values.get("qbt_url", cfg.base_url)).strip()
+        url = restore_url_password(str(values.get("qbt_url", cfg.base_url)), cfg.base_url)
         # The form holds the mask for a saved password or key: test the saved one, but
         # only against the saved address (an edited address never gets them).
         saved_address = same_web_ui_address(url, cfg.base_url)
@@ -19754,6 +19845,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
             pre_download_command=cfg.pre_download_command,
             auto_start_app=cfg.auto_start_app,
         )
+        client.tries_refused_login = True
         try:
             version = client.version()
             return {"ok": True, "version": version, "url": mask_url_password(client.base_url)}
@@ -20636,22 +20728,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                     if episode.media_id is not None:
                         anime = self.manager.db.get_anime(episode.media_id)
                         if anime is not None:
-                            command.extend(
-                                [
-                                    "--media-id",
-                                    str(anime.media_id),
-                                    "--media-title",
-                                    anime.title,
-                                    "--media-titles-json",
-                                    json.dumps(anime.titles, ensure_ascii=False),
-                                    "--media-synonyms-json",
-                                    json.dumps(anime.synonyms, ensure_ascii=False),
-                                ]
-                            )
-                            if anime.episodes is not None:
-                                command.extend(["--media-episodes", str(anime.episodes)])
-                            if anime.format:
-                                command.extend(["--media-format", anime.format])
+                            command.extend(media_arguments(anime))
                 command.append(key)
                 self.logger.info(
                     "EVENT play.fast video=%s prepared_subtitle=%s embedded_sid=%s media_id=%s episode=%s allow_image_subtitles=%s",
@@ -20885,6 +20962,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
         try:
             power = self.manager.work_scheduler.power_snapshot()
         except Exception:  # noqa: BLE001 - the report is best effort
+            log_ignored()
             power = {}
         rows = [
             f"Pudge {identity.get('display') or __version__}",
@@ -21323,7 +21401,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                         try:
                             note(path, message)
                         except Exception:  # noqa: BLE001 - the log already has the failure
-                            pass
+                            log_ignored()
 
         start = getattr(self.task_supervisor, "start_with_admission", None)
         name = f"{APP_SLUG}-{kind}-{key}"
@@ -21548,22 +21626,6 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
             result = self.manager.repair_library_integrity(automatic=False, scan=True)
         return {"ok": True, "busy": False, "result": result, "state": self.get_state()}
 
-    def _playlist_payloads(self) -> list[dict[str, Any]]:
-        result: list[dict[str, Any]] = []
-        for queue in self.manager.db.playlists():
-            payload = dict(queue)
-            items = []
-            for item in queue.get("items", []):
-                row = dict(item)
-                row["available"] = Path(str(row.get("video_path") or "")).is_file()
-                items.append(row)
-            payload["items"] = items
-            payload["remaining"] = sum(
-                1 for item in items if item.get("state") == "pending" and item.get("available")
-            )
-            result.append(payload)
-        return result
-
     def _ready_queue_items(
         self,
         media_ids: list[int],
@@ -21762,6 +21824,8 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
             return
         while not cancel_event.is_set():
             self._make_daily_snapshot()
+            # Downloaded releases an interrupted update left (only the next update removed them).
+            self.app_updater.prune_sources()
             if cancel_event.wait(3600.0):
                 return
 
@@ -21791,6 +21855,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                 Path(str(item.get("video_path") or "")).name for item in self._active_playbacks_payload()
             )
         except Exception:  # noqa: BLE001 - an unreadable registry is not a running player
+            log_ignored()
             return []
 
     def restore_full_backup(self, iphone_identity: str = "replace") -> dict[str, Any]:
@@ -21968,6 +22033,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                 return ""
             return str(result[0] if isinstance(result, (list, tuple)) else result)
         except Exception:
+            log_ignored()
             return ""
 
     def choose_watch_folder(self) -> dict[str, Any]:
@@ -22099,6 +22165,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
         try:
             entries = store.list() if store is not None else []
         except Exception:
+            log_ignored()
             entries = []
         seen: set[str] = set()
         for entry in entries:
@@ -22135,6 +22202,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                         )
                     ]
             except Exception:
+                log_ignored()
                 values = []
             # A journal entry outlives the episode it waited for (downloaded by hand,
             # or found locally): only episodes with no download and no file count.
@@ -22149,6 +22217,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                     and (item.media_episode is not None or item.episode is not None)
                 }
             except Exception:
+                log_ignored()
                 have = set()
             has_episode = getattr(db, "has_episode", None)
             for raw in values:
@@ -22179,7 +22248,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                         if callable(has_episode) and has_episode(*pair):
                             continue
                     except Exception:
-                        pass
+                        log_ignored()
                 seen.add(key)
                 rows.append(
                     {
@@ -22226,6 +22295,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                 and all(has_episode(media_id, number) for number in range(1, total + 1))
             )
         except Exception:
+            log_ignored()
             return False
 
     def cancel_queued_release(self, entry_id: str) -> dict[str, Any]:
@@ -22313,7 +22383,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                     # Empty/unfinished leftovers of a removed torrent are not local.
                     and not unfinished(item.video_path)
                     and (
-                        self._display_episode_number(anime, item.episode) == episode
+                        episode in self._displayed_episodes(anime, item)
                         or (single and episode == 1 and item.episode is None)
                     )
                 ),
@@ -22374,6 +22444,7 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
         try:
             return {str(item.torrent_hash or "").strip().casefold() for item in downloads()}
         except Exception:  # noqa: BLE001 - nothing to roll back against
+            log_ignored()
             return None
 
     def _planning_rollback(self, manager: Any, media_id: int, before: set[str] | None) -> int:
@@ -22721,6 +22792,8 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
             # this search added. Three random episodes of a season were of no use and
             # had to be removed by hand.
             found: dict[int, list[Any]] = {}
+            # Episode -> the one before it, whose two-episode file ("01-02") holds it.
+            held_by: dict[int, int] = {}
             failed = False
 
             def publish(episode: int | None, message_key: str = "web.episodeProgress") -> None:
@@ -22750,11 +22823,19 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                     results.append({"episode": episode, "status": "local", "error": ""})
                     publish(episode)
                     continue
+                # A two-episode file ("01-02") is offered for its first episode only. It is taken
+                # for both when either of them has no release of its own.
+                before = found.get(episode - 1) or []
+                doubles = AnimeManager.two_episode_releases(before)
+                eligible: list[Any] = []
                 self._set_planning_episode_phase("episodes", episode)
                 try:
-                    eligible = list(
-                        manager.release_candidates(media_id, episode=episode, batch=False, automatic=False)
-                    )
+                    if not doubles or len(doubles) < len(before):
+                        eligible = list(
+                            manager.release_candidates(
+                                media_id, episode=episode, batch=False, automatic=False
+                            )
+                        )
                 except Exception as exc:
                     if not isinstance(exc, NoReleaseSourceError):
                         self.logger.exception(
@@ -22764,6 +22845,14 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                     failed = True
                     publish(episode)
                     break
+                if doubles and not eligible:
+                    found[episode - 1] = doubles
+                    held_by[episode] = episode - 1
+                    title = str(doubles[0].title or "")
+                    results[-1]["release"] = title
+                    results.append({"episode": episode, "status": "found", "release": title, "error": ""})
+                    publish(episode)
+                    continue
                 if not eligible:
                     self.logger.warning(
                         "STOP step=planning_episode.search media_id=%s episode=%s reason=episode_not_found",
@@ -22792,6 +22881,10 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                 )
                 publish(episode)
 
+            for episode, eligible in found.items():
+                if episode not in held_by.values():
+                    doubles = AnimeManager.two_episode_releases(eligible)
+                    found[episode] = [item for item in eligible if item not in doubles] or eligible
             if found and not failed and not cancelled:
                 ensure_space = getattr(manager, "_ensure_download_space", None)
                 try:
@@ -22847,12 +22940,13 @@ code{{color:#a8d1ff}}@media(max-width:900px){{.grid{{grid-template-columns:1fr}}
                         failed = True
                         publish(episode, "web.episodeStarting")
                         break
-                    results[rows[episode]] = {
-                        "episode": episode,
-                        "status": "added",
-                        "release": str(release.title or ""),
-                        "error": "",
-                    }
+                    for number in (episode, *(held for held, by in held_by.items() if by == episode)):
+                        results[rows[number]] = {
+                            "episode": number,
+                            "status": "added",
+                            "release": str(release.title or ""),
+                            "error": "",
+                        }
                     publish(episode, "web.episodeStarting")
                 if failed or cancelled:
                     removed = self._planning_rollback(manager, media_id, before)
@@ -23198,6 +23292,12 @@ class _AssetServer(http.server.ThreadingHTTPServer):
     request_queue_size = 128
     daemon_threads = True
 
+    def server_bind(self) -> None:
+        # Not HTTPServer's: it asks DNS for the name of 127.0.0.1, which nobody reads. Where DNS does
+        # not answer the window opened half a minute later.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
 
 def _write_index_page(api: WebAppApi, source: Path, target: Path) -> None:
     """index.html with this session's token and the UI preferences as they are now."""
@@ -23516,6 +23616,7 @@ def _set_app_activation_policy(*, accessory: bool) -> bool:
             AppHelper.callAfter(application.setActivationPolicy_, policy)
         return True
     except Exception:  # noqa: BLE001 - cosmetics
+        log_ignored()
         return False
 
 
@@ -23544,6 +23645,7 @@ def _yield_activation_to(pid: int) -> bool:
             AppHelper.callAfter(hand_over)
         return True
     except Exception:  # noqa: BLE001 - cosmetics
+        log_ignored()
         return False
 
 
@@ -23559,17 +23661,34 @@ def _run_cocoa_loop() -> None:
     application.run()
 
 
-def _start_window_at_launch(host: Any, lifecycle: Any, logger: Any, environ: Any = None) -> bool:
+def _start_window_at_launch(
+    host: Any,
+    lifecycle: Any,
+    logger: Any,
+    environ: Any = None,
+    *,
+    window_inactive: Callable[[], Any] | None = None,
+) -> bool:
     """Start the main window's process at launch (True), or not after a background launch.
 
     An installer relaunch (``--pudge-background``) starts no window at all: a new window, even
     one that is never activated, took the screen from a full-screen game. Pudge stays in the Dock
     and the menu bar; the first reopen (Dock click, menu, a second launch) starts the window.
+
+    ``window_inactive`` then says that no window is in use. The session marker starts as "in
+    use" (the agent does not compete with the first page load) and only the page said
+    otherwise: with no page, the scheduled agent left every download check, subtitle and
+    maintenance step waiting until the window was opened.
     """
     environ = os.environ if environ is None else environ
     if environ.pop("PUDGE_LAUNCH_BACKGROUND", "") == "1":
         if lifecycle.unloader is not None:
             lifecycle.unloader.page_gone()  # like a window let go: the next reopen starts one
+        if window_inactive is not None:
+            try:
+                window_inactive()
+            except Exception as exc:  # noqa: BLE001 - the launch goes on; the next window reports
+                logger.warning("FALLBACK step=window_process.activity error=%r", str(exc))
         logger.info("EVENT app.background_launch window=deferred")
         return False
     if lifecycle.unloader is not None:
@@ -23659,7 +23778,9 @@ def _launch_with_window_process(api: "WebAppApi", webview: Any, server: Any, bas
         api.start_global_shortcuts()
         api.resume_torrents_after_update()
         try:
-            _start_window_at_launch(host, lifecycle, api.logger)
+            _start_window_at_launch(
+                host, lifecycle, api.logger, window_inactive=lambda: api.set_window_activity(False)
+            )
         except Exception:
             api.logger.exception("FAIL step=window_process.start")
         _request_notification_permission_after_launch(api)
@@ -23682,7 +23803,7 @@ def _launch_with_window_process(api: "WebAppApi", webview: Any, server: Any, bas
         try:
             host.stop("app_exit")
         except Exception:  # noqa: BLE001
-            pass
+            log_ignored()
         api.close()
         api.logger.info("APP session_stop")
         server.shutdown()
@@ -23811,7 +23932,7 @@ def _install_macos_app_delegate_proxy(
                     try:
                         return handler(app, has_visible_windows)
                     except Exception:
-                        pass
+                        log_ignored()
                 return YES
 
         proxy = PudgeApplicationDelegateV41.alloc().init()

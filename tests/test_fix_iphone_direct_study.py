@@ -180,6 +180,7 @@ def test_the_phone_asks_the_provider_itself_only_without_the_mac():
     assert "case .confirmed, .unknown: logDirectGrade(" in media
     study = _flat("ios/Pudge/Features/Media/MediaModel.swift", "func study(_ action: String", "let request")
     assert 'if app.macOffline, action == "review", let grade, let direct = directClient() {' in study
+    assert 'if action == "add" { return await addToDeck(add) }' in study
     positions = _flat(
         "ios/Pudge/Features/Media/MediaModel.swift", "func sendReadingPositions()", "let records"
     )

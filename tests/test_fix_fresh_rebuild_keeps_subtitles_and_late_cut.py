@@ -31,7 +31,7 @@ from test_fix_timeline_late_crossover_and_tail_offset import FIXTURE, _srt
 def _failing_preparation(monkeypatch, commands: list[list[str]]) -> None:
     import subprocess
 
-    import pudge.manager as manager_module
+    from pudge import prepare_worker
 
     class Preparation:
         def __init__(self, command, **_kwargs):
@@ -45,7 +45,7 @@ def _failing_preparation(monkeypatch, commands: list[list[str]]) -> None:
             return "Anime: 'Show' episode=1\n", "Error: Jimaku API error: timed out"
 
     monkeypatch.setattr(
-        manager_module, "subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": Preparation})
+        prepare_worker, "subprocess", SimpleNamespace(**{**vars(subprocess), "Popen": Preparation})
     )
 
 

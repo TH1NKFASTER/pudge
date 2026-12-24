@@ -13,7 +13,8 @@ priority.
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping, MutableMapping
+import shutil
+from collections.abc import Mapping, MutableMapping, Sequence
 
 BACKGROUND_NICE = 15
 BACKGROUND_PRIORITY_ENV = "PUDGE_BACKGROUND_PRIORITY"
@@ -27,6 +28,18 @@ def mark_background(environment: MutableMapping[str, str]) -> MutableMapping[str
 
 def background_environment(base: Mapping[str, str] | None = None) -> dict[str, str]:
     return dict(mark_background(dict(os.environ if base is None else base)))
+
+
+def background_command(command: Sequence[str]) -> list[str]:
+    """``command`` behind everything else: in macOS's background state (taskpolicy: only the
+    efficiency cores, at their low clock, and throttled disk access), where a video re-encode
+    takes nine times as long as at nice 15 and is not felt beside a game or a video. For work
+    nobody waits for; elsewhere at nice 15. The tool becomes the command (same process id)."""
+    policy = shutil.which("taskpolicy", path="/usr/sbin")
+    if policy:
+        return [policy, "-b", *command]
+    nice = shutil.which("nice")
+    return [nice, "-n", str(BACKGROUND_NICE), *command] if nice else list(command)
 
 
 def lower_current_process(nice: int = BACKGROUND_NICE) -> bool:

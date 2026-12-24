@@ -14,6 +14,7 @@ CACHE = "ios/PudgeCore/Sources/PudgeCore/StreamCache.swift"
 CORE_TESTS = "ios/PudgeCore/Tests/PudgeCoreTests/PlaybackBufferTests.swift"
 STREAM = "ios/Pudge/Networking/MacVideoStream.swift"
 MEDIA = "ios/Pudge/Features/Media/MediaModel.swift"
+FILES = "ios/Pudge/Features/Transfers/FileTransfer.swift"
 WATCH = "ios/Pudge/UI/WatchScreen.swift"
 
 
@@ -46,11 +47,11 @@ def test_the_player_reads_the_downloaded_part_before_the_cache_and_the_mac() -> 
 
 def test_the_download_tells_the_player_what_is_written_and_when_it_starts_over() -> None:
     media = source(MEDIA)
-    delegate = _between(media, "private final class RangedFileDelegate", "struct VideoJob")
-    restart = _between(delegate, "case .restart:", "case .complete:")
+    writer = _between(source(FILES), "final class PartialFileWriter", "final class RangedFileDelegate")
+    restart = _between(writer, "case .restart:", "case .complete:")
     assert restart.index("PartialFileShare.shared.reset(key, url: target)") < restart.index("createFile(")
-    assert "PartialFileShare.shared.advance(key, url: target, to: written)" in delegate
-    assert "key: sha256, report:" in media
+    assert "PartialFileShare.shared.advance(key, url: target, to: written)" in writer
+    assert "PartialFileWriter(target: target, offset: offset, total: total, key: sha256)" in media
     finish = _between(
         media, "try FileManager.default.moveItem(at: partial, to: target)", "Self.removePartial(partial)"
     )
@@ -60,12 +61,16 @@ def test_the_download_tells_the_player_what_is_written_and_when_it_starts_over()
     assert "downloadingCopies[episode.id]?.quality ?? videoQuality(nil, key: VideoQuality.streamKey)" in media
 
 
-def test_play_is_offered_while_downloading_and_download_and_play_now() -> None:
+def test_play_is_offered_while_downloading_and_waiting_for_it() -> None:
     watch = source(WATCH)
-    assert "func downloadAndWatch(_ item: EpisodeItem, media: MediaModel" in watch
     assert watch.count("media.downloadingCopies[item.id] != nil") >= 3
-    # "Download and play now" was removed (user: not needed); play-while-downloading stays.
-    assert "launcher.downloadAndWatch(item, media: media)" not in watch
+    row = _between(watch, "struct EpisodeAction: View {", "struct DownloadQualityChoices")
+    assert "if media.downloadingCopies[item.id] != nil { playNow }" in row
+    # Behind another download: it plays from the Mac meanwhile.
+    waiting = _between(row, "} else if media.videoQueue.contains", "} else {")
+    assert "playNow" in waiting and "media.cancelDownload(item.id)" in waiting
+    # "Download and play now" was removed (user: not needed).
+    assert "downloadAndWatch" not in watch
 
 
 def test_the_core_logic_has_its_xctests() -> None:

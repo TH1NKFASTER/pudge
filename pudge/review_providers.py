@@ -185,6 +185,11 @@ def _error_detail(response: httpx.Response) -> str:
     return ""
 
 
+# Clock difference allowed between this Mac and Jiten when a review's time is compared with the
+# moment a grade was sent (or a card was offered).
+REVIEW_CLOCK_SLACK_SECONDS = 120.0
+
+
 def _jiten_time(value: Any) -> float | None:
     """Jiten's UTC timestamps ("2026-11-21T18:55:02.1234567Z") as epoch seconds."""
     text = str(value or "").strip()
@@ -197,6 +202,13 @@ def _jiten_time(value: Any) -> float | None:
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
     return moment.timestamp()
+
+
+def reviewed_after(state: dict[str, Any], moment: float) -> bool:
+    """Whether Jiten holds a review of the card (``state``: its history) later than ``moment`` on
+    this Mac's clock, beyond what the two clocks may differ by."""
+    last = _jiten_time(state.get("last_review"))
+    return last is not None and last > float(moment) + REVIEW_CLOCK_SLACK_SECONDS
 
 
 def _json_or_error(response: httpx.Response, provider: str) -> Any:
@@ -473,10 +485,6 @@ class JitenReviewProvider:
             "review_times": review_times,
         }
 
-    # Clock difference allowed between this Mac and Jiten when a review's time is
-    # compared with the moment a grade was sent.
-    REVIEW_CLOCK_SLACK_SECONDS = 120.0
-
     def reviewed_since(
         self, word_id: int, reading_index: int, *, since: float, review_count_before: int | None = None
     ) -> bool:
@@ -486,7 +494,7 @@ class JitenReviewProvider:
         state = self.lookup_state(int(word_id), int(reading_index))
         if review_count_before is not None and int(state.get("review_count") or 0) > int(review_count_before):
             return True
-        floor = float(since) - self.REVIEW_CLOCK_SLACK_SECONDS
+        floor = float(since) - REVIEW_CLOCK_SLACK_SECONDS
         moments = list(state.get("review_times") or [])
         last = _jiten_time(state.get("last_review"))
         if last is not None:

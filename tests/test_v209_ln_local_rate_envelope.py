@@ -283,3 +283,53 @@ def test_rate_prune_rejoin_uses_wall_clock_so_vad_cannot_restore_runaway() -> No
     # 19.999@313.027 and was already around 15 chars at the same audio time.
     assert state["chapter_char_offset_exact"] == pytest.approx(11.683, abs=0.02)
     assert state["anchor_window"]["right_time"] == pytest.approx(319.928)
+
+
+def _read_aloud(music_after: tuple[int, ...], rate: float) -> tuple[str, list[dict], list[tuple[float, int]]]:
+    """An invented chapter read at ``rate`` characters a second after its title, with music after
+    some of its lines: (text, transcript, when each line begins and where it is in the text)."""
+    letters = (
+        "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわ山川空海猫森"
+    )
+    seed, clock, offset = 7, 30.0, 0
+    lines: list[str] = []
+    segments: list[dict] = [{"start": 27.0, "end": 28.2, "text": "第一章"}]
+    begins: list[tuple[float, int]] = []
+    for number in range(24):
+        line = ""
+        for _ in range(28):
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            line += letters[(seed >> 12) % len(letters)]
+        lines.append(line + "。")
+        words = [
+            {"word": line[i : i + 2], "start": clock + i / rate, "end": clock + (i + 2) / rate}
+            for i in range(0, len(line), 2)
+        ]
+        segments.append({"start": clock, "end": clock + len(line) / rate, "text": line, "words": words})
+        begins.append((clock, offset))
+        offset += len(line)
+        clock += len(line) / rate + (0.5 if number not in music_after else 17.0)
+    return "".join(lines), segments, begins
+
+
+@pytest.mark.parametrize("rate", [6.0, 9.0])
+@pytest.mark.parametrize("music_after", [(), (1,), (1, 4), (3, 5, 7)])
+def test_music_between_the_first_lines_does_not_hold_the_place_back(music_after, rate) -> None:
+    # The opening music after the first lines counted as reading time: the rate of the chapter's
+    # beginning came out at half of the narrator's, his own lines looked impossibly fast, and the
+    # place shown ran up to 16 s behind the voice until the music was over.
+    text, segments, begins = _read_aloud(music_after, rate)
+    alignment = raa.align_light_novel_to_transcript(
+        [{"chapter_index": 0, "title": "第一章", "text": text}],
+        segments,
+        duration=segments[-1]["end"] + 5.0,
+        model="test-model",
+        speech_regions=[{"start": row["start"], "end": row["end"]} for row in segments],
+    )
+    for start, offset in begins:
+        for second in (0.4, 1.5, 2.6):
+            shown = light_novel_position_for_audio(alignment, start + second)
+            assert shown is not None
+            assert shown["chapter_char_offset_exact"] == pytest.approx(offset + second * rate, abs=5.0)
+        sought = raa.audio_position_for_light_novel_offset(alignment, 0, offset + 1)
+        assert sought == pytest.approx(start, abs=1.0)

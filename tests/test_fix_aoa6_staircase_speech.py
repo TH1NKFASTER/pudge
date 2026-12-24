@@ -170,6 +170,8 @@ def test_rebuild_rule_takes_unchecked_reference_staircases_only():
     rule = RULES_BY_ID["staircase_speech"]
     assert rule.kind == "generation" and rule.scope == "unwatched" and rule.available is not None
     assert _staircase_map_unchecked(_selection(ALIGNMENT))
+    trusted = {**ALIGNMENT, "engine": "embedded-reference+alass+reference-piecewise+trusted-clock"}
+    assert _staircase_map_unchecked(_selection(trusted))
     assert not _staircase_map_unchecked(
         _selection({**ALIGNMENT, "staircase_speech_check": {"decision": "alass"}})
     )

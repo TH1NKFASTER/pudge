@@ -96,6 +96,10 @@ struct ReaderStyle: Equatable {
     var shadow = false
     /// The user's JitenMPV word styles (subtitles): per-state colour, outline, bold, underline.
     var subtitleLook: SubtitleLook?
+    /// New words in colours of their own, and the only new word of a sentence.
+    var wordMarks = WordMarks()
+    /// A subtitle line is one sentence (WordMarks.onlyNewWords).
+    var oneSentence = false
 
     func uiFont(_ size: CGFloat, bold: Bool = false) -> UIFont {
         // Subtitles: the JitenMPV theme's font when this device has it (CoreText falls back to a
@@ -108,12 +112,16 @@ struct ReaderStyle: Equatable {
             : font == "gothic" || font.contains("sans") ? ["HiraginoSans-W3", "HiraKakuProN-W3"] : ["HiraMinProN-W3", "HiraMinProN-W6"]
         return JapaneseType.uiFont(names, size: size)
     }
-    func stateColor(_ token: StudyToken) -> UIColor { look.color(for: token).flatMap { UIColor(hex: $0) } ?? text }
+    func stateColor(_ token: StudyToken) -> UIColor {
+        (wordMarks.color(for: token) ?? look.color(for: token)).flatMap { UIColor(hex: $0) } ?? text
+    }
     /// Colour of a word in colour/highlight mode.
     func color(for token: StudyToken) -> UIColor {
         guard palette == .jiten else { return stateColor(token) }
         // A newer Mac sends the word's Jiten state: Jiten's own default colours.
-        if token.wordState != nil { return ReaderLook().color(for: token).flatMap { UIColor(hex: $0) } ?? text }
+        if token.wordState != nil {
+            return (wordMarks.color(for: token) ?? ReaderLook().color(for: token)).flatMap { UIColor(hex: $0) } ?? text
+        }
         if token.state == 4 { return UIColor(hex: "#9ca3af")! }
         if token.isMature { return UIColor(hex: ReaderLook.defaultColors["mature"]!)! }
         switch token.state {
@@ -130,6 +138,13 @@ struct ReaderStyle: Equatable {
 }
 
 extension UIColor {
+    /// "#rrggbb" of the colour in sRGB.
+    var hexString: String {
+        var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0
+        getRed(&red, green: &green, blue: &blue, alpha: nil)
+        let parts = [red, green, blue].map { Int((min(1, max(0, $0)) * 255).rounded()) }
+        return String(format: "#%02x%02x%02x", parts[0], parts[1], parts[2])
+    }
     convenience init?(hex: String) {
         var value = hex.trimmingCharacters(in: .whitespaces)
         if value.hasPrefix("#") { value.removeFirst() }
@@ -210,10 +225,23 @@ final class JapaneseTextView: UIView, UIGestureRecognizerDelegate {
     /// drag goes on when this paragraph scrolls out of the window.
     private weak var pressRecognizer: UILongPressGestureRecognizer?
 
+    /// The same text laid out for each layer: its words, under them the outlines of the JitenMPV
+    /// look, and at the bottom the glow of a sentence's only new word.
+    private enum Pass { case fill, outline, glow }
+    private struct Laid { let width: CGFloat; let frame: CTFrame; let height: CGFloat; let outline: CTFrame?; let glow: CTFrame? }
     private var framesetter: CTFramesetter?
     /// Laid-out text per width: the view's own width and the widths SwiftUI asks about while
     /// sizing (a probe never replaces the layout that drawing and touches use).
-    private var frameCache: [(width: CGFloat, frame: CTFrame, height: CGFloat, outline: CTFrame?)] = []
+    private var frameCache: [Laid] = []
+    /// Which words glow (WordMarks; none in the reader without word marks), found once per text and style.
+    private var glowing: Set<Int>?
+    private var glowingWords: Set<Int> {
+        if let glowing { return glowing }
+        let unmarked = style.subtitleLook == nil && style.marks == .off
+        let found = unmarked ? [] : style.wordMarks.onlyNewWords(in: paragraph, wholeText: style.oneSentence)
+        glowing = found
+        return found
+    }
     /// What the last draw put on screen: its text, CoreText frame and CoreText origin (flipY).
     /// Touches map to characters with exactly this geometry until the next draw (a rotation, a
     /// new size or font is on screen only once it is drawn); another text uses the current layout.
@@ -279,7 +307,7 @@ final class JapaneseTextView: UIView, UIGestureRecognizerDelegate {
     }
 
     private func invalidate() {
-        framesetter = nil; frameCache = []
+        framesetter = nil; frameCache = []; glowing = nil
         invalidateIntrinsicContentSize(); setNeedsDisplay()
         setNeedsLayout()
     }
@@ -289,17 +317,24 @@ final class JapaneseTextView: UIView, UIGestureRecognizerDelegate {
         return base.withAlphaComponent(CGFloat(min(255, max(0, opacity ?? 255))) / 255).cgColor
     }
 
-    /// JitenMPV look: fill pass (colours, bold) or outline pass (stroke only, same layout).
-    private func applySubtitleLook(_ look: SubtitleLook, to result: NSMutableAttributedString, full: NSRange, outline: Bool) {
+    /// JitenMPV look: fill pass (colours, bold), outline pass (stroke only, same layout) or the
+    /// glow of the words that have one (outline and all).
+    private func applySubtitleLook(_ look: SubtitleLook, to result: NSMutableAttributedString, full: NSRange, pass: Pass) {
         let fontKey = NSAttributedString.Key(kCTFontAttributeName as String)
         let colorKey = NSAttributedString.Key(kCTForegroundColorAttributeName as String)
         let strokeWidthKey = NSAttributedString.Key(kCTStrokeWidthAttributeName as String)
         let strokeColorKey = NSAttributedString.Key(kCTStrokeColorAttributeName as String)
-        func apply(_ word: JitenWordStyle, _ range: NSRange) {
+        func apply(_ word: JitenWordStyle, _ range: NSRange, glows: Bool = false) {
             let bold = word.bold == true
             result.addAttribute(fontKey, value: style.uiFont(style.fontSize, bold: bold), range: range)
-            if outline {
-                let width = max(0, word.outlineSize) / max(1, look.fontSize) * 200
+            let width = max(0, word.outlineSize) / max(1, look.fontSize) * 200
+            if pass == .glow {
+                guard glows else { return }
+                result.addAttribute(colorKey, value: glowColor, range: range)
+                // Below zero: the characters and their outline.
+                result.addAttribute(strokeWidthKey, value: -width, range: range)
+                result.addAttribute(strokeColorKey, value: glowColor, range: range)
+            } else if pass == .outline {
                 result.addAttribute(colorKey, value: UIColor.clear.cgColor, range: range)
                 result.addAttribute(strokeWidthKey, value: width, range: range)
                 // The outline stays solid; only the text takes the style's opacity. This assumes
@@ -313,13 +348,15 @@ final class JapaneseTextView: UIView, UIGestureRecognizerDelegate {
             }
         }
         apply(look.unparsed, full)
-        for token in paragraph.tokens where token.hasEntry {
+        for (index, token) in paragraph.tokens.enumerated() where token.hasEntry {
             guard let range = clamp(token.start, token.end, full.length) else { continue }
-            apply(look.style(token), range)
+            apply(look.style(token, marks: style.wordMarks), range, glows: glowingWords.contains(index))
         }
     }
 
-    private func attributed(outline: Bool = false) -> NSAttributedString {
+    private var glowColor: CGColor { (style.wordMarks.single.flatMap { UIColor(hex: $0) } ?? .systemBlue).cgColor }
+
+    private func attributed(_ pass: Pass = .fill) -> NSAttributedString {
         let text = paragraph.text
         let result = NSMutableAttributedString(string: text)
         let full = NSRange(location: 0, length: (text as NSString).length)
@@ -327,7 +364,7 @@ final class JapaneseTextView: UIView, UIGestureRecognizerDelegate {
         let fontKey = NSAttributedString.Key(kCTFontAttributeName as String)
         let colorKey = NSAttributedString.Key(kCTForegroundColorAttributeName as String)
         result.addAttribute(fontKey, value: font, range: full)
-        result.addAttribute(colorKey, value: style.text.cgColor, range: full)
+        result.addAttribute(colorKey, value: pass == .glow ? UIColor.clear.cgColor : style.text.cgColor, range: full)
         // Japanese: kanji the font lacks fall back to a Japanese font, not PingFang (Chinese forms).
         JapaneseType.tag(result)
         var minimum = style.fontSize * max(1.2, style.lineHeight)
@@ -343,7 +380,12 @@ final class JapaneseTextView: UIView, UIGestureRecognizerDelegate {
         }
         result.addAttribute(NSAttributedString.Key(kCTParagraphStyleAttributeName as String), value: paragraphStyle, range: full)
         if let look = style.subtitleLook {
-            applySubtitleLook(look, to: result, full: full, outline: outline)
+            applySubtitleLook(look, to: result, full: full, pass: pass)
+        } else if pass == .glow {
+            for index in glowingWords {
+                guard let range = clamp(paragraph.tokens[index].start, paragraph.tokens[index].end, full.length) else { continue }
+                result.addAttribute(colorKey, value: glowColor, range: range)
+            }
         } else if style.marks == .color {
             // As on the Mac: colour mode colours every word by its state.
             for token in paragraph.tokens where token.hasEntry {
@@ -362,7 +404,7 @@ final class JapaneseTextView: UIView, UIGestureRecognizerDelegate {
                 // Furigana in the colour of its word when the word's state colours it (subtitles,
                 // colour mode); otherwise as before.
                 let ownColor = owner.flatMap { paragraph.tokens[safe: $0] }.flatMap { wordColor($0) }
-                let rubyColor = outline ? UIColor.clear.cgColor : ownColor ?? style.text.withAlphaComponent(0.85).cgColor
+                let rubyColor = pass != .fill ? UIColor.clear.cgColor : ownColor ?? style.text.withAlphaComponent(0.85).cgColor
                 let attributes: [String: Any] = [kCTRubyAnnotationSizeFactorAttributeName as String: 0.5,
                                                  kCTForegroundColorAttributeName as String: rubyColor,
                                                  kCTLanguageAttributeName as String: JapaneseType.languageCode]
@@ -377,7 +419,7 @@ final class JapaneseTextView: UIView, UIGestureRecognizerDelegate {
     /// mode); nil when they are in the text colour (underline, highlight, no entry).
     private func wordColor(_ token: StudyToken) -> CGColor? {
         guard token.hasEntry else { return nil }
-        if let look = style.subtitleLook { return style.subtitleFill(look.style(token)) }
+        if let look = style.subtitleLook { return style.subtitleFill(look.style(token, marks: style.wordMarks)) }
         return style.marks == .color ? style.color(for: token).cgColor : nil
     }
 
@@ -386,9 +428,9 @@ final class JapaneseTextView: UIView, UIGestureRecognizerDelegate {
         return high > low ? NSRange(location: low, length: high - low) : nil
     }
 
-    private func layout(width: CGFloat) -> (frame: CTFrame, height: CGFloat, outline: CTFrame?)? {
+    private func layout(width: CGFloat) -> Laid? {
         guard width > 1 else { return nil }
-        if let cache = frameCache.first(where: { abs($0.width - width) < 0.5 }) { return (cache.frame, cache.height, cache.outline) }
+        if let cache = frameCache.first(where: { abs($0.width - width) < 0.5 }) { return cache }
         let setter = framesetter ?? CTFramesetterCreateWithAttributedString(attributed() as CFAttributedString)
         framesetter = setter
         let size = CTFramesetterSuggestFrameSizeWithConstraints(setter, CFRange(location: 0, length: 0), nil,
@@ -396,19 +438,20 @@ final class JapaneseTextView: UIView, UIGestureRecognizerDelegate {
         let height = ceil(size.height) + 2
         let path = CGPath(rect: CGRect(x: 0, y: 0, width: width, height: height), transform: nil)
         let frame = CTFramesetterCreateFrame(setter, CFRange(location: 0, length: 0), path, nil)
-        var outline: CTFrame?
-        if style.subtitleLook != nil {
-            // Same text, fonts and ruby: the stroke-only frame lays out exactly like the fill frame.
-            let outlineSetter = CTFramesetterCreateWithAttributedString(attributed(outline: true) as CFAttributedString)
-            outline = CTFramesetterCreateFrame(outlineSetter, CFRange(location: 0, length: 0), path, nil)
+        // Same text, fonts and ruby: the other layers lay out exactly like the fill frame.
+        func layer(_ pass: Pass) -> CTFrame {
+            CTFramesetterCreateFrame(CTFramesetterCreateWithAttributedString(attributed(pass) as CFAttributedString),
+                                     CFRange(location: 0, length: 0), path, nil)
         }
         // The view's own width stays cached next to a few recent ones.
         if frameCache.count >= 3 {
             let own = bounds.width
             if let stale = frameCache.firstIndex(where: { abs($0.width - own) >= 0.5 }) { frameCache.remove(at: stale) } else { frameCache.removeFirst() }
         }
-        frameCache.append((width, frame, height, outline))
-        return (frame, height, outline)
+        let laid = Laid(width: width, frame: frame, height: height, outline: style.subtitleLook == nil ? nil : layer(.outline),
+                        glow: glowingWords.isEmpty ? nil : layer(.glow))
+        frameCache.append(laid)
+        return laid
     }
 
     func height(for width: CGFloat) -> CGFloat { (layout(width: width)?.height ?? style.fontSize * style.lineHeight) + handleRoom * 2 }
@@ -510,9 +553,17 @@ final class JapaneseTextView: UIView, UIGestureRecognizerDelegate {
             // caps follow the glyph's shape, as mpv/libass outlines do.
             context.setLineJoin(.round)
             context.setLineCap(.round)
+            if let glow = laid.glow {
+                // JitenMPV's N+1 mark: a solid shadow of the outlined word, 3 of 48 points off.
+                let depth = style.fontSize / 16
+                context.saveGState()
+                context.translateBy(x: depth, y: -depth)
+                CTFrameDraw(glow, context)
+                context.restoreGState()
+            }
             if let outline = laid.outline { CTFrameDraw(outline, context) }
             for (index, token) in paragraph.tokens.enumerated() where token.hasEntry {
-                let word = look.style(token)
+                let word = look.style(token, marks: style.wordMarks)
                 let boxes = rects(token, in: items)
                 if index == current {
                     context.setFillColor(UIColor(red: 0.43, green: 0.55, blue: 1, alpha: 0.38).cgColor)
@@ -553,6 +604,13 @@ final class JapaneseTextView: UIView, UIGestureRecognizerDelegate {
                 }
                 context.strokePath()
             }
+        }
+        if let glow = laid.glow {
+            // A light around the word (the Jiten Reader's); drawn twice, it stays strong near the characters.
+            context.saveGState()
+            context.setShadow(offset: .zero, blur: style.fontSize * 0.45, color: glowColor)
+            for _ in 0..<2 { CTFrameDraw(glow, context) }
+            context.restoreGState()
         }
         if style.shadow { context.setShadow(offset: .zero, blur: 4, color: UIColor.black.cgColor) }
         CTFrameDraw(frame, context)
@@ -1717,10 +1775,11 @@ struct JapaneseText: UIViewRepresentable {
 
 extension ReaderStyle {
     /// The Mac's reader settings plus the iPhone's choices ("mac" keeps the Mac's).
-    static func make(_ look: ReaderLook?, fontSize: Double, marks: String, furigana: String) -> ReaderStyle {
+    static func make(_ look: ReaderLook?, fontSize: Double, marks: String, furigana: String, wordMarks: WordMarks) -> ReaderStyle {
         let look = look ?? ReaderLook()
         var style = ReaderStyle()
         style.look = look
+        style.wordMarks = wordMarks
         style.fontSize = CGFloat(fontSize)
         style.lineHeight = CGFloat(min(2.6, max(1.4, look.lineHeight)))
         style.font = look.font

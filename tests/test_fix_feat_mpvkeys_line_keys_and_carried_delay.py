@@ -179,7 +179,13 @@ def test_carried_then_reset_remembers_zero(tmp_path: Path, results) -> None:
     assert _suggest(db, rows, rows[3]) == (0.35, 2, RELEASE)
     # The reset key sends zero: remembered as zero, logged, never suggested again.
     save_playback(
-        db, target.video_path, position=40, duration=1400, sub_delay=0.0, subtitle=str(target.subtitle_path)
+        db,
+        target.video_path,
+        position=40,
+        duration=1400,
+        sub_delay=0.0,
+        subtitle=str(target.subtitle_path),
+        sub_delay_changed=True,
     )
     assert results[-1] == ("reset", {"previous": 0.35, "seconds": 0.0})
     assert remembered_subtitle_delay(db, target.video_path, subtitle=target.subtitle_path) is None
@@ -356,6 +362,7 @@ def test_process_video_starts_mpv_with_the_carried_delay(tmp_path: Path, monkeyp
             sub_delay=0.35,
             subtitle=launch(row)[1]["PUDGE_SUBTITLE_PATH"],
             cache_dir=cfg.paths.cache_dir,
+            sub_delay_changed=True,
         )
     command, env = launch(rows[0])
     assert "--sub-delay=0.350" in command and "PUDGE_SUBTITLE_DELAY_CARRIED" not in env  # its own
@@ -374,6 +381,7 @@ def test_process_video_starts_mpv_with_the_carried_delay(tmp_path: Path, monkeyp
         sub_delay=0.0,
         subtitle=played,
         cache_dir=cfg.paths.cache_dir,
+        sub_delay_changed=True,
     )
     assert results[-1][0] == "reset"
     command, env = launch(rows[2])

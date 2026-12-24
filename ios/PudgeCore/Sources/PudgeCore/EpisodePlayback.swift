@@ -40,13 +40,34 @@ public enum SkipSegments {
     public static func targetMs(_ segment: SkipSegment) -> Int64 { Int64((segment.end * 1000).rounded()) }
 }
 
+/// How an episode file is named in lists and buttons ("Episode 4", "Play ep 1–2").
+public enum EpisodeNumbers {
+    public static func label(_ number: Int, end: Int?) -> String {
+        guard let end, end > number else { return "\(number)" }
+        return "\(number)–\(end)"
+    }
+}
+
+/// The place is at the episode's end: its last 2 minutes, in a short one (under 13 minutes) its
+/// last 15 % (the last 2 minutes of a 3-minute episode are most of it: it was shown as watched
+/// after the first minute, and the card went on to the next one).
+public enum EpisodeEnd {
+    public static func reached(positionMs: Int64, durationMs: Int64) -> Bool {
+        durationMs > 0 && positionMs >= max(durationMs - 120_000, durationMs / 100 * 85)
+    }
+}
+
 /// The subtitle timing of each episode (ms, + shows the subtitles later), kept on the device and
 /// sent to the Mac (its mpv delay for the same subtitle). A change made here and not sent yet
 /// wins over the Mac's value; once sent, the Mac's value (set in mpv meanwhile) is taken.
+/// Each change keeps the Mac's subtitle it was set for (`EpisodeItem.subtitleSource`): the Mac
+/// refuses it for a subtitle replaced meanwhile, and the timing stays here.
 public struct SubtitleDelays: Codable, Equatable, Sendable {
     public struct Entry: Codable, Equatable, Sendable {
         public var ms: Int
         public var unsent: Bool
+        /// The subtitle the timing was set for (nil: an older Mac, or kept before this was sent).
+        public var source: String?
     }
 
     public private(set) var entries: [String: Entry]
@@ -55,16 +76,16 @@ public struct SubtitleDelays: Codable, Equatable, Sendable {
 
     public func ms(_ id: Int) -> Int { entries[String(id)]?.ms ?? 0 }
 
-    /// Set on this device; false when nothing changed.
+    /// Set on this device for the Mac's subtitle `source`; false when nothing changed.
     @discardableResult
-    public mutating func set(_ ms: Int, for id: Int) -> Bool {
+    public mutating func set(_ ms: Int, for id: Int, source: String? = nil) -> Bool {
         let key = String(id)
         if let entry = entries[key] {
             guard entry.ms != ms else { return false }
         } else if ms == 0 {
             return false
         }
-        entries[key] = Entry(ms: ms, unsent: true)
+        entries[key] = Entry(ms: ms, unsent: true, source: source)
         return true
     }
 
@@ -76,17 +97,17 @@ public struct SubtitleDelays: Codable, Equatable, Sendable {
         return true
     }
 
-    /// The Mac has `ms` now (a newer change made meanwhile stays unsent).
+    /// The Mac has `ms` now, or kept it here for good (a newer change made meanwhile stays unsent).
     public mutating func sent(_ ms: Int, for id: Int) {
         guard let entry = entries[String(id)], entry.ms == ms else { return }
-        entries[String(id)] = ms == 0 ? nil : Entry(ms: ms, unsent: false)
+        entries[String(id)] = ms == 0 ? nil : Entry(ms: ms, unsent: false, source: entry.source)
     }
 
-    /// Changes waiting for the Mac, by episode id.
-    public var unsent: [(id: Int, ms: Int)] {
-        var result: [(id: Int, ms: Int)] = []
+    /// Changes waiting for the Mac, by episode id, with the subtitle each was set for.
+    public var unsent: [(id: Int, ms: Int, source: String?)] {
+        var result: [(id: Int, ms: Int, source: String?)] = []
         for (key, entry) in entries where entry.unsent {
-            if let id = Int(key) { result.append((id: id, ms: entry.ms)) }
+            if let id = Int(key) { result.append((id: id, ms: entry.ms, source: entry.source)) }
         }
         return result.sorted { $0.id < $1.id }
     }
@@ -105,6 +126,15 @@ public enum EpisodeCopies {
             best[item.number] = item
         }
         let chosen = Set(best.values.map(\.id))
+        var seen = Set<Int>()
+        return items.filter { chosen.contains($0.id) && seen.insert($0.id).inserted }
+    }
+
+    /// The same for episodes of several titles: episode 6 of one is no copy of episode 6 of another
+    /// (of downloads that go on after a start only one of the two did).
+    public static func uniqueByTitle(_ items: [EpisodeItem]) -> [EpisodeItem] {
+        let titles = Dictionary(grouping: items) { $0.mediaId > 0 ? String($0.mediaId) : "-" + $0.title }
+        let chosen = Set(titles.values.flatMap { unique($0).map(\.id) })
         var seen = Set<Int>()
         return items.filter { chosen.contains($0.id) && seen.insert($0.id).inserted }
     }
@@ -135,5 +165,17 @@ public enum MacWatchedEpisodes {
                               positionUnsent: Bool, playing: Bool) -> Bool {
         guard !watchedHere, !positionUnsent, !playing else { return false }
         return watchedOnMac(number: number, listed: listed, progress: progress)
+    }
+}
+
+/// "Reset progress" of a title on the Mac takes back what this device kept of its episodes from
+/// before: the parts played (sent with the next place, they counted the episode again after a
+/// minute) and the mark of a watch (a copy marked watched never counted a second time).
+public enum ProgressReset {
+    /// Times in seconds. `countedAt`: when it counted as watched; `partsSince`: when its first
+    /// part was played (nil: a record of an older build); `placeAt`: when its place was saved.
+    public static func forgets(resetAt: Double?, watched: Bool, countedAt: Double?, partsSince: Double?, placeAt: Double) -> Bool {
+        guard let resetAt, resetAt.isFinite, resetAt > 0 else { return false }
+        return (watched ? countedAt : partsSince) ?? placeAt < resetAt
     }
 }

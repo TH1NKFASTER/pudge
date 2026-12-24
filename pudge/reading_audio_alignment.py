@@ -14,6 +14,7 @@ from typing import Any
 from rapidfuzz import fuzz
 from rapidfuzz.distance import Levenshtein
 from .i18n import err
+from .reading_pauses import book_clock, pause_marks
 
 
 _IGNORED_CATEGORIES = {"Pc", "Pd", "Pe", "Pf", "Pi", "Po", "Ps", "Zl", "Zp", "Zs"}
@@ -684,6 +685,10 @@ def _chapter_title_plateau_story_start(
     return None, None
 
 
+# A silence this long between two neighbouring lines of a chapter's beginning is not its narrator's.
+_PREFIX_MUSIC_SECONDS = 4.0
+
+
 def _recover_leading_prefix_clock(
     chapter_text: str,
     segments: Iterable[dict[str, Any]],
@@ -1129,7 +1134,17 @@ def _recover_leading_prefix_clock(
     # Since image placeholders are zero-width in the audiobook coordinate
     # system, a non-zero unmatched prefix from a multi-segment opening chain is
     # prose. Rebuild its timing instead of preserving the old clock.
-    verified_rate = span / max(0.25, duration)
+
+    # Music between the first lines is no reading: with it the rate came out so low that the real
+    # anchors of the lines around the music looked impossibly fast and were dropped. (Text between
+    # the two lines: they were read there, only not recognized.)
+    music = sum(
+        max(0.0, float(right["start"]) - float(left["end"]) - 1.0)
+        for left, right in pairwise(best_chain)
+        if float(right["start"]) - float(left["end"]) > _PREFIX_MUSIC_SECONDS
+        and int(right["offset_start"]) - int(left["offset_end"]) <= 4
+    )
+    verified_rate = span / max(0.25, duration - music)
     local_rate = max(2.0, min(10.0, verified_rate))
     recovered_start = max(
         prose_floor if marker is not None else 0.0,
@@ -3054,6 +3069,67 @@ def _matched_span_density(anchors: list[tuple[int, int]], anchor_size: int) -> f
     return len(kept) * 100.0 / max(1, span)
 
 
+# The name of a file of the EPUB, or the number Pudge gave a chapter without a title.
+_UNNAMED_CHAPTER_RE = re.compile(r"(?:part|chapter|section|text|page|split|index)?\d*")
+
+
+def _chapters_by_pauses(
+    chapters: list[dict[str, Any]],
+    ranges: dict[int, tuple[dict[str, Any], list[tuple[int, int]]]],
+    *,
+    anchor_size: int,
+    transcript_times: list[float],
+    speech_regions: list[dict[str, Any]],
+    duration: float,
+) -> list[dict[str, Any]]:
+    """The chapters on the clock of ``reading_pauses.book_clock``. ``ranges``: of each chapter long
+    enough to be looked for in the transcript, its place in the text and its matches."""
+    rows: list[dict[str, Any]] = []
+    for chapter in sorted(chapters, key=lambda row: int(row["chapter_index"])):
+        spoken_text = chapter_audio_text(str(chapter.get("text") or ""))
+        text = normalize_reading_text(spoken_text)
+        _range, local = ranges.get(int(chapter["chapter_index"]), ({}, []))
+        if len(text) < 2:
+            continue
+        clock = _dense_anchor_clock(
+            local, anchor_size=anchor_size, transcript_times=transcript_times, chapter_length=len(text)
+        )
+        title = normalize_reading_text(str(chapter.get("title") or ""))
+        if title in text[: 2 * len(title) + 8] or _UNNAMED_CHAPTER_RE.fullmatch(title):
+            title = ""
+        rows.append(
+            {
+                "chapter": chapter,
+                "title": title,
+                "text": text,
+                "marks": pause_marks(spoken_text),
+                "heard": [(int(point["offset"]), float(point["time"])) for point in clock],
+                "span": local[-1][0] - local[0][0] + anchor_size if local else 0,
+            }
+        )
+    aligned: list[dict[str, Any]] = []
+    for row, clock in zip(rows, book_clock(rows, speech_regions, duration)):
+        if clock is None:
+            continue
+        heard = bool(row["span"])
+        aligned.append(
+            {
+                "chapter_index": int(row["chapter"]["chapter_index"]),
+                "title": str(row["chapter"].get("title") or ""),
+                "normalized_length": len(row["text"]),
+                "confidence": round(min(1.0, row["span"] / len(row["text"])), 4) if heard else 0.35,
+                **({} if heard else {"interpolated": True}),
+                "exact_pauses": True,
+                "start": clock["start"],
+                "end": clock["end"],
+                "anchors": clock["anchors"],
+                "speech_regions": _clip_activity_regions(speech_regions, clock["start"], clock["end"]),
+                "punctuation_pause_count": clock["pauses"],
+            }
+        )
+    return aligned
+
+
 def align_light_novel_to_transcript(
     chapters: list[dict[str, Any]],
     segments: list[dict[str, Any]],
@@ -3064,8 +3140,13 @@ def align_light_novel_to_transcript(
     chapter_start_segments: dict[int, list[dict[str, Any]]] | None = None,
     chapter_start_reading_hints: dict[int, list[dict[str, Any]]] | None = None,
     minimum_anchor_density: float = 0.0,
+    exact_regions: bool = False,
 ) -> dict[str, Any]:
     """Align a book's chapters to the speech-to-text of its audio.
+
+    ``exact_regions``: ``speech_regions`` were measured in the audio itself, so that every
+    silence between them is one (not a gap between a transcript's words): the text goes by the
+    narrator's pauses.
 
     ``minimum_anchor_density`` (exact anchors per 100 characters; the audiobook
     pairing passes MIN_ANCHORS_PER_100_CHARACTERS) refuses audio that is not a
@@ -3111,18 +3192,18 @@ def align_light_novel_to_transcript(
     if alignment_method == "exact-ngram" and anchor_density < float(minimum_anchor_density):
         raise ValueError(err("audiobook.audioDoesNotMatchText"))
 
-    aligned: list[dict[str, Any]] = []
-    for chapter in chapter_ranges:
+    def heard_in(chapter: dict[str, Any]) -> list[tuple[int, int]]:
+        """The matches of a chapter the audio reads; none of one with a few chance matches."""
         local = [
             (novel_index - chapter["global_start"], transcript_index_)
             for novel_index, transcript_index_ in anchors
             if chapter["global_start"] <= novel_index < chapter["global_end"]
         ]
         if len(local) < 2:
-            continue
+            return []
         span = local[-1][0] - local[0][0] + anchor_size
         if len(local) < 4 and span < chapter["length"] * 0.20:
-            continue
+            return []
         if (
             alignment_method == "exact-ngram"
             and int(chapter["length"]) >= _CHAPTER_DENSITY_MIN_LENGTH
@@ -3130,7 +3211,50 @@ def align_light_novel_to_transcript(
         ):
             # A chapter the audio does not read (an audiobook of part of the book):
             # its few chance matches must not place it on the timeline.
+            return []
+        return local
+
+    def result(aligned: list[dict[str, Any]]) -> dict[str, Any]:
+        return {
+            "schema": "reading-audio-v3",
+            "model": str(model),
+            "duration": round(float(duration), 3),
+            "transcript_characters": len(transcript),
+            "novel_characters": len(novel),
+            "anchor_count": sum(len(row.get("anchors") or []) for row in aligned),
+            "matched_anchor_count": len(anchors),
+            "anchor_density": round(anchor_density, 3),
+            "punctuation_pause_count": sum(int(row.get("punctuation_pause_count") or 0) for row in aligned),
+            "anchor_size": anchor_size,
+            "alignment_method": alignment_method,
+            "fuzzy_similarity": round(float(fuzzy_similarity), 4) if fuzzy_similarity is not None else None,
+            "leading_prefix_recovered": bool(
+                aligned
+                and isinstance(aligned[0].get("leading_prefix_debug"), dict)
+                and aligned[0]["leading_prefix_debug"].get("recovered")
+            ),
+            "chapters": aligned,
+            "confidence": round(sum(float(row["confidence"]) for row in aligned) / len(aligned), 4),
+        }
+
+    if exact_regions and alignment_method == "exact-ngram":
+        by_pauses = _chapters_by_pauses(
+            chapters,
+            {int(row["chapter_index"]): (row, heard_in(row)) for row in chapter_ranges},
+            anchor_size=anchor_size,
+            transcript_times=transcript_times,
+            speech_regions=speech_regions or [],
+            duration=float(duration),
+        )
+        if by_pauses:
+            return result(by_pauses)
+
+    aligned: list[dict[str, Any]] = []
+    for chapter in chapter_ranges:
+        local = heard_in(chapter)
+        if not local:
             continue
+        span = local[-1][0] - local[0][0] + anchor_size
         clock = _dense_anchor_clock(
             local,
             anchor_size=anchor_size,
@@ -3438,27 +3562,7 @@ def align_light_novel_to_transcript(
         ):
             chapter.pop(key, None)
 
-    return {
-        "schema": "reading-audio-v3",
-        "model": str(model),
-        "duration": round(float(duration), 3),
-        "transcript_characters": len(transcript),
-        "novel_characters": len(novel),
-        "anchor_count": sum(len(row.get("anchors") or []) for row in aligned),
-        "matched_anchor_count": len(anchors),
-        "anchor_density": round(anchor_density, 3),
-        "punctuation_pause_count": sum(int(row.get("punctuation_pause_count") or 0) for row in aligned),
-        "anchor_size": anchor_size,
-        "alignment_method": alignment_method,
-        "fuzzy_similarity": round(float(fuzzy_similarity), 4) if fuzzy_similarity is not None else None,
-        "leading_prefix_recovered": bool(
-            aligned
-            and isinstance(aligned[0].get("leading_prefix_debug"), dict)
-            and aligned[0]["leading_prefix_debug"].get("recovered")
-        ),
-        "chapters": aligned,
-        "confidence": round(sum(float(row["confidence"]) for row in aligned) / len(aligned), 4),
-    }
+    return result(aligned)
 
 
 _MIN_SPOKEN_CHAR_SECONDS = 0.08
@@ -3647,6 +3751,11 @@ def _runtime_anchors_for_chapter(chapter: dict[str, Any]) -> list[dict[str, Any]
     cached = chapter.get("_runtime_enriched_anchors")
     if isinstance(cached, list) and cached:
         return cached
+    if chapter.get("exact_pauses"):
+        # Made by the narrator's own pauses: nothing to repair.
+        chapter["_runtime_enriched_anchors"] = [dict(row) for row in chapter.get("anchors") or []]
+        chapter["_runtime_punctuation_pause_count"] = 0
+        return chapter["_runtime_enriched_anchors"]
 
     leading_debug = chapter.get("leading_prefix_debug")
     if isinstance(leading_debug, dict) and bool(leading_debug.get("chapter_marker")):

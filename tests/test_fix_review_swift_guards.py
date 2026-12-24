@@ -56,11 +56,11 @@ MEDIA = "ios/Pudge/Features/Media/MediaModel.swift"
 def test_episode_downloads_resume_and_place_sync_go_on() -> None:
     model = re.sub(r"\s+", " ", source(MEDIA))
     assert "let resumable: Set<Int> = bound.map { Self.interrupted($0) } ?? []" in model
-    assert "!resumable.contains(Int(file.deletingPathExtension().lastPathComponent) ?? -1)" in model
+    assert "!resumable.contains(Int(partial.deletingPathExtension().lastPathComponent) ?? -1)" in model
     assert "dropStale(item, after: error); return }" not in model
     assert "Int64(episode.position * 1000)" not in model and "Int64(episode.duration * 1000)" not in model
     transfers = source("ios/Pudge/Features/Transfers/TransferManager.swift")
     assert (
-        "if let data = (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data { record.resumeData = data }"
-        in transfers
-    )
+        "if let data = (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data { "
+        "record.resumeData = data; record.resumeBytes = record.receivedBytes }"
+    ) in re.sub(r"\s+", " ", transfers)

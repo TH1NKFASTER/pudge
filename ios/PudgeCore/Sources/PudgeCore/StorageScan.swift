@@ -3,7 +3,7 @@ import Foundation
 /// One file Pudge keeps on this iPhone/iPad. `path` is relative to its root: `store/…` (the
 /// app's data folder, Application Support/PudgeAudio), `tmp/…` (the temporary folder, where
 /// URLSession leaves the file of a download cut off when the app ends) or `sessions/…`
-/// (Library/Caches/com.apple.nsurlsessiond: the background audio downloads' files).
+/// (Library/Caches/com.apple.nsurlsessiond: the background downloads' files).
 public struct StoredFile: Equatable, Sendable {
     public let path: String
     public let bytes: Int64
@@ -32,8 +32,8 @@ public struct StorageReferences: Equatable, Sendable {
     public var audioFiles: Set<String>
     /// Something downloads now (episode, volume, OCR or audiobook): its partial files are not other files.
     public var downloading: Bool
-    /// An audiobook transfer can resume (queued, running or paused with resume data): the
-    /// background session's files belong to it.
+    /// An audiobook transfer can resume (queued, running or paused with resume data), or iOS
+    /// carries a cut episode download on: the background sessions' files belong to it.
     public var audioResumable: Bool
     public init(episodes: Set<Int> = [], episodeMarks: Set<Int> = [], readingFolders: Set<String> = [], audioFiles: Set<String> = [],
                 downloading: Bool = false, audioResumable: Bool = false) {
@@ -93,9 +93,9 @@ public enum StorageScan {
         switch rest[0] {
         case "video":
             guard rest.count == 2 else { return leftover(blocked: refs.downloading) }
-            if name.hasSuffix(".part") || name.hasSuffix(".part.json") {
-                // A cut episode download (and its marker) kept so that it resumes where it stopped:
-                // removed at launch only once it is days old (an hour-old one started over).
+            if [".part", ".part.json", ".part.rest", ".part.rest.json"].contains(where: name.hasSuffix) {
+                // A cut episode download (its marker, what iOS brought of it) kept so that it resumes
+                // where it stopped: removed at launch only once it is days old (an hour-old one started over).
                 let stale = now - file.modified >= resumableAge
                 return StorageVerdict(kind: .other, clearable: !refs.downloading, onLaunch: !refs.downloading && stale)
             }

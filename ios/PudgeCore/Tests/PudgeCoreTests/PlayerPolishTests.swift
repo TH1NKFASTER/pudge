@@ -91,6 +91,18 @@ final class PlayerPolishTests: XCTestCase {
         XCTAssertEqual(EpisodeDownloadOrder.nextToWatch((1...12).map { (number: $0, watched: true) }), 13)
     }
 
+    func testTappedEpisodesGoBeforeDownloadAllInTheOrderOfTheTaps() {
+        let ascending: ([Int]) -> [Int] = { $0.sorted() }
+        func queue(_ items: [Int], running: Bool, tapped: [Int]) -> [Int] {
+            EpisodeDownloadOrder.queue(items, running: running, tapped: tapped, id: { $0 }, arrange: ascending)
+        }
+        XCTAssertEqual(queue([7, 5, 6], running: false, tapped: []), [5, 6, 7], "nothing downloads yet: the nearest first")
+        XCTAssertEqual(queue([7, 5, 6], running: true, tapped: []), [7, 5, 6], "the one downloading stays")
+        XCTAssertEqual(queue([7, 5, 6, 12, 3], running: true, tapped: [12, 3]), [7, 12, 3, 5, 6])
+        XCTAssertEqual(queue([7, 12, 5, 6], running: true, tapped: [7, 12]), [7, 12, 5, 6], "a tapped one downloads")
+        XCTAssertEqual(queue([], running: false, tapped: []), [])
+    }
+
     /// REVIEW (intro #1): the end notice of a stream cut short mid-episode does not close the player.
     func testTheEndNoticeEndsTheEpisodeOnlyAtItsEnd() {
         XCTAssertTrue(PlaybackEnd.noticeIsEnd(positionMs: 1_440_000, durationMs: 1_440_000))

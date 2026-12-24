@@ -7,6 +7,8 @@ import time
 from dataclasses import asdict, dataclass
 from typing import Any, Callable
 
+from .logging_utils import log_ignored
+
 
 @dataclass(frozen=True, slots=True)
 class PowerSnapshot:
@@ -111,6 +113,7 @@ class PowerPolicy:
         try:
             self._system_energy_saving, native_thermal = (self._native_probe or self._native_power_state)()
         except Exception:
+            log_ignored()
             self._system_energy_saving, native_thermal = None, None
         battery_ok = False
         thermal_ok = False

@@ -240,7 +240,7 @@ def test_entry_gone_from_anilist_does_not_block_the_queue(tmp_path, mocked):
             )
         return httpx.Response(200, json=_media_entry(200, "CURRENT", 4))
 
-    assert tr.flush_pending_progress(db, mocked(handler), CFG, LOG) == 1
+    assert tr.flush_pending(db, mocked(handler), CFG, LOG) == 1
     assert saved == [200]
     assert tr.pending_progress(db) == []
 
@@ -259,8 +259,9 @@ def test_queue_flush_sends_one_request_while_anilist_refuses(tmp_path, mocked):
         )
 
     client = mocked(handler)
-    assert tr.flush_pending_statuses(db, client, LOG) == 0
-    assert tr.flush_pending_progress(db, client, CFG, LOG) == 0
+    for _ in range(2):
+        with pytest.raises(al.AniListError):
+            tr.flush_pending(db, client, CFG, LOG)
     assert len(hits) == 1  # the 403 cool-down answers every later call without a request
     assert len(tr.pending_progress(db)) == 2 and tr.pending_statuses(db) == {300: "CURRENT"}
 
@@ -281,10 +282,10 @@ def test_entry_rejected_by_anilist_is_skipped_then_given_up(tmp_path, mocked):
         return httpx.Response(200, json=_media_entry(200, "CURRENT", 4))
 
     client = mocked(handler)
-    assert tr.flush_pending_progress(db, client, CFG, LOG) == 1  # 200 is not held back
+    assert tr.flush_pending(db, client, CFG, LOG) == 1  # 200 is not held back
     assert [(item["media_id"], item.get("rejections")) for item in tr.pending_progress(db)] == [(100, 1)]
     for _ in range(tr.PENDING_MAX_REJECTIONS - 1):
-        tr.flush_pending_progress(db, client, CFG, LOG)
+        tr.flush_pending(db, client, CFG, LOG)
     assert tr.pending_progress(db) == []
 
 
@@ -304,7 +305,7 @@ def test_queued_status_is_sent_only_while_anilist_still_has_the_old_one(tmp_path
             )
         return httpx.Response(200, json=_media_entry(variables["mediaId"], remote[variables["mediaId"]]))
 
-    assert tr.flush_pending_statuses(db, mocked(handler), LOG) == 1
+    assert tr.flush_pending(db, mocked(handler), CFG, LOG) == 1
     assert saved == [(301, "CURRENT")]
     assert tr.pending_statuses(db) == {}
 
@@ -321,7 +322,7 @@ def test_queued_removal_deletes_the_list_entry(tmp_path, mocked):
             return httpx.Response(200, json={"data": {"DeleteMediaListEntry": {"deleted": True}}})
         return httpx.Response(200, json=_media_entry(300, "PLANNING"))
 
-    assert tr.flush_pending_statuses(db, mocked(handler), LOG) == 1
+    assert tr.flush_pending(db, mocked(handler), CFG, LOG) == 1
     assert deleted == [3000] and tr.pending_statuses(db) == {}
 
 
@@ -352,8 +353,7 @@ def test_watched_episodes_never_expire_and_old_statuses_are_deleted(tmp_path, mo
         def set_list_status(self, media_id, status):
             statuses.append(media_id)
 
-    assert tr.flush_pending_statuses(db, Client(), LOG) == 0
-    assert tr.flush_pending_progress(db, Client(), CFG, LOG) == 1
+    assert tr.flush_pending(db, Client(), CFG, LOG) == 1
     assert sent == [(1, 2)] and statuses == []
     assert db.get_state(tr.PENDING_STATUS_KEY, "") == ""  # the expired key is gone from storage
 
@@ -375,7 +375,7 @@ def test_offline_binge_sends_only_the_newest_episode(tmp_path):
             sent.append(episode)
             return {"updated": True, "progress": episode, "status": "CURRENT", "reason": "updated"}
 
-    assert tr.flush_pending_progress(db, Client(), CFG, LOG) == 3
+    assert tr.flush_pending(db, Client(), CFG, LOG) == 3
     assert sent == [4]
     assert tr.pending_progress(db) == []
     assert {db.episode_by_path(video).state for video in videos} == {"watched"}
@@ -409,7 +409,7 @@ def test_rewatch_that_must_start_at_episode_one_is_sent_one_by_one(tmp_path):
                 "reason": "updated_rewatching",
             }
 
-    assert tr.flush_pending_progress(db, Client(), CFG, LOG) == 2
+    assert tr.flush_pending(db, Client(), CFG, LOG) == 2
     assert sent == [2, 1, 2] and remote["progress"] == 2
     assert tr.pending_progress(db) == []
 
@@ -492,3 +492,21 @@ def test_status_queued_by_an_older_version_gets_no_guessed_previous(tmp_path):
     tr.queue_pending_status(db, 7, "DROPPED", previous="CURRENT")  # the local status is the unsent one
     entry = json.loads(db.get_state(tr.PENDING_STATUS_KEY))["7"]
     assert entry["status"] == "DROPPED" and "previous" not in entry
+
+
+def test_an_old_first_episode_does_not_begin_a_finished_title_again() -> None:
+    from pudge.providers.anilist import AniListClient
+
+    saved: list[tuple] = []
+    entry = {"id": 1, "status": "COMPLETED", "progress": 12, "updatedAt": 2_000}
+    client = AniListClient.__new__(AniListClient)
+    client._post = lambda _query, _variables: {"Media": {"id": 7, "episodes": 12, "mediaListEntry": entry}}
+    client._save_progress = lambda *values: saved.append(values) or {"progress": 1, "status": "REPEATING"}
+    options = {"completed_to_rewatching_on_episode_one": True}
+    # Watched offline, then the title was finished on AniList: the queue came later than that.
+    late = client.update_progress(7, 1, 12, watched_at=1_000.0, **options)
+    assert (late["updated"], late["reason"], saved) == (False, "status_not_modifiable", [])
+    # Watched after it was finished: begun again, as the setting says.
+    again = client.update_progress(7, 1, 12, watched_at=3_000.0, **options)
+    assert again["reason"] == "started_rewatching" and len(saved) == 2
+    assert client.update_progress(7, 1, 12, **options)["reason"] == "started_rewatching"

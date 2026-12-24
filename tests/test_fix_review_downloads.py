@@ -531,7 +531,7 @@ def test_failed_speech_verification_ends_the_upgrade_check(tmp_path: Path, monke
             "PREPARE_STATUS=waiting_verification\n"
         )
 
-    monkeypatch.setattr("pudge.manager.subprocess.Popen", Prepare)
+    monkeypatch.setattr("pudge.prepare_worker.subprocess.Popen", Prepare)
     manager.process_subtitle_jobs(limit=1)
     manager._restore_interrupted_subtitle_upgrades()
 
@@ -596,16 +596,18 @@ def test_subtitle_child_is_stopped_and_logs_closed_when_the_poll_loop_fails(
             raise sqlite3.OperationalError("database is locked")
         return real_stage(video, stage, **kwargs)
 
-    monkeypatch.setattr("pudge.manager.subprocess.Popen", Running)
-    monkeypatch.setattr("pudge.manager.read_job_report", lambda _path: {"stage": "searching"})
+    monkeypatch.setattr("pudge.prepare_worker.subprocess.Popen", Running)
+    monkeypatch.setattr("pudge.prepare_worker.read_job_report", lambda _path: {"stage": "searching"})
     monkeypatch.setattr(manager.db, "update_subtitle_job_stage", flaky_stage)
 
-    with pytest.raises(sqlite3.OperationalError):
-        manager.process_subtitle_jobs(limit=1)
+    # It ends this job, not the run: the jobs claimed with it go on.
+    manager.process_subtitle_jobs(limit=1)
 
     [child] = Running.instances
     assert child.killed
     assert child.kwargs["stdout"].closed and child.kwargs["stderr"].closed
+    [job] = manager.db.subtitle_jobs()
+    assert (job["state"], job["last_error"]) == ("pending", "database is locked")
 
 
 def test_claimed_job_taken_by_another_worker_does_not_start(tmp_path: Path, monkeypatch) -> None:
@@ -627,7 +629,7 @@ def test_claimed_job_taken_by_another_worker_does_not_start(tmp_path: Path, monk
         stdout = "PREPARE_STATUS=waiting_verification\n"
         on_start = staticmethod(other_worker_claims_the_rest)
 
-    monkeypatch.setattr("pudge.manager.subprocess.Popen", Prepare)
+    monkeypatch.setattr("pudge.prepare_worker.subprocess.Popen", Prepare)
     manager.process_subtitle_jobs(limit=2)
 
     assert [child.command[-1] for child in Prepare.instances] == [str(first)]

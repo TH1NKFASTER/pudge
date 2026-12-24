@@ -2,10 +2,11 @@
 
 mpv forgets ``sub-delay`` when it closes, so a correction made during one
 episode was needed again on every launch. The mpv script sends the delay with
-each playback save; it is stored per video together with the identity of the
-subtitle it was set for (the file mpv played and its size, or the embedded
-track). The next launch passes ``--sub-delay`` only while that same subtitle is
-played: a re-prepared subtitle is another file, so its delay starts at zero.
+each playback save where the viewer changed it; it is stored per video together
+with the identity of the subtitle it was set for (the file mpv played and its
+content, or the embedded track of that video file). The next launch passes
+``--sub-delay`` only while that same subtitle is played: a re-prepared subtitle
+is another file, so its delay starts at zero.
 The playback copy mpv gets is named after its source's stat, so the same
 prepared subtitle keeps one name even when the copy is made again.
 
@@ -50,21 +51,81 @@ def _state_key(video: Path) -> str:
 state_key = _state_key
 
 
-def subtitle_identity(subtitle: Path | str | None, embedded_sid: int | None = None) -> str:
-    """What the delay belongs to: an external file (path and size), or an embedded track number."""
+def subtitle_identity(
+    subtitle: Path | str | None, embedded_sid: int | None = None, *, video: Path | str | None = None
+) -> str:
+    """What the delay belongs to: an external file (path, size and content), or an embedded track
+    of this video file (its number and the video's size and time).
+
+    Path and size alone kept a delay for a re-timed subtitle of the same size, and a track
+    number alone kept it for another video put in place of the episode's file."""
     text = str(subtitle or "").strip()
     if text:
         path = Path(text).expanduser()
         try:
-            return f"file:{path.resolve()}:{int(path.stat().st_size)}"
+            stat = path.stat()
+            return f"file:{path.resolve()}:{int(stat.st_size)}:{_content_hash(path, stat)}"
         except OSError:
             return ""
     if embedded_sid is not None:
         try:
-            return f"sid:{int(embedded_sid)}"
+            identity = f"sid:{int(embedded_sid)}"
         except (TypeError, ValueError):
             return ""
+        if video is not None and str(video).strip():
+            try:
+                stat = Path(str(video)).expanduser().stat()
+                identity += f":video:{int(stat.st_size)}:{int(stat.st_mtime_ns)}"
+            except OSError:
+                pass
+        return identity
     return ""
+
+
+# A subtitle's content hash by (path, size, time): the episode list asks for every episode.
+_CONTENT_HASHES: dict[tuple[str, int, int], str] = {}
+_HASH_RE = re.compile(r"[0-9a-f]{16}")
+
+
+def _content_hash(path: Path, stat: Any) -> str:
+    key = (str(path), int(stat.st_size), int(stat.st_mtime_ns))
+    known = _CONTENT_HASHES.get(key)
+    if known is None:
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 16), b""):
+                digest.update(chunk)
+        known = digest.hexdigest()[:16]
+        if len(_CONTENT_HASHES) >= 4096:
+            _CONTENT_HASHES.clear()
+        _CONTENT_HASHES[key] = known
+    return known
+
+
+def _identity_before_versions(identity: str) -> str:
+    """``identity`` as earlier versions wrote it (no content hash, no video)."""
+    if identity.startswith("file:"):
+        head, _, tail = identity.rpartition(":")
+        return head if _HASH_RE.fullmatch(tail) else identity
+    if identity.startswith("sid:"):
+        return identity.split(":video:", 1)[0]
+    return identity
+
+
+def identity_matches(stored: Any, current: str) -> bool:
+    """A record's subtitle (or source) ``stored`` belongs to the subtitle ``current``.
+
+    A record written before identities carried the content or the video matches by path and
+    size, or by track, as it did then (what it was set for is not known any better)."""
+    if not current or not isinstance(stored, str) or not stored:
+        return False
+    return stored == current or stored == _identity_before_versions(current)
+
+
+def subtitle_source_token(identity: str) -> str:
+    """A short token of a subtitle identity for the iPhone/iPad (no paths leave the Mac): sent
+    back with a timing set there, it tells which subtitle the timing was set for."""
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16] if identity else ""
 
 
 def remember_subtitle_delay(
@@ -75,12 +136,17 @@ def remember_subtitle_delay(
     subtitle: Path | str | None = None,
     embedded_sid: int | None = None,
     source: str = "",
+    changed: bool = True,
 ) -> None:
     """Store (or, at zero, forget) the delay mpv reported for ``video``.
 
     ``source``: ``subtitle_identity`` of the library row's subtitle the played one was made
     from (mpv plays a cleaned copy): the iPhone/iPad player shows that subtitle, so it takes
     the same delay, and a delay set there reaches the next mpv launch of the same subtitle.
+
+    ``changed``: the viewer set this delay (z/x, the phone's wheel). False: an mpv heartbeat
+    repeating the delay it has, which changes nothing stored (its zero erased a delay set on
+    the phone meanwhile); only a carried delay still shown is marked kept.
     """
     if seconds is None:
         return
@@ -88,7 +154,7 @@ def remember_subtitle_delay(
     if not math.isfinite(value):
         return
     key = _state_key(video)
-    identity = subtitle_identity(subtitle, embedded_sid)
+    identity = subtitle_identity(subtitle, embedded_sid, video=video)
     if not identity:
         return
     try:
@@ -97,8 +163,16 @@ def remember_subtitle_delay(
         previous = {}
     if not isinstance(previous, dict):
         previous = {}
-    same_subtitle = previous.get("subtitle") == identity or bool(source and previous.get("source") == source)
+    same_subtitle = identity_matches(previous.get("subtitle"), identity) or bool(
+        source and identity_matches(previous.get("source"), source)
+    )
     origin = str(previous.get("origin") or "") if same_subtitle else ""
+    if not changed:
+        if abs(value) >= 0.0005:
+            value = round(max(-MAX_SUBTITLE_DELAY_SECONDS, min(MAX_SUBTITLE_DELAY_SECONDS, value)), 3)
+            if origin == ORIGIN_CARRIED and previous.get("seconds") == value:
+                _note_carried_kept(db, key, video, previous, value)
+        return
     if abs(value) < 0.0005:
         # Zero for this subtitle forgets its delay; a delay stored for another
         # subtitle (the next launch may play it again) stays.
@@ -122,12 +196,7 @@ def remember_subtitle_delay(
         return
     value = round(max(-MAX_SUBTITLE_DELAY_SECONDS, min(MAX_SUBTITLE_DELAY_SECONDS, value)), 3)
     if origin == ORIGIN_CARRIED and previous.get("seconds") == value:
-        # Heartbeats repeat the carried delay: it stays "carried" (not the viewer's own).
-        carried_at = _number(previous.get("carried_at"))
-        if not previous.get("kept") and time.time() - carried_at >= CARRY_KEPT_AFTER_SECONDS:
-            previous["kept"] = True
-            db.set_state(key, json.dumps(previous, ensure_ascii=False, sort_keys=True))
-            _log_result(video, "kept", seconds=value)
+        _note_carried_kept(db, key, video, previous, value)
         return
     if (
         previous.get("subtitle") == identity
@@ -143,6 +212,16 @@ def remember_subtitle_delay(
         _log_result(video, "adjusted", previous=_number(previous.get("seconds")), seconds=value)
 
 
+def _note_carried_kept(db: Any, key: str, video: Path, previous: dict[str, Any], value: float) -> None:
+    """Heartbeats repeat the carried delay: it stays "carried" (not the viewer's own), and is
+    marked kept once it was shown long enough."""
+    carried_at = _number(previous.get("carried_at"))
+    if not previous.get("kept") and time.time() - carried_at >= CARRY_KEPT_AFTER_SECONDS:
+        previous["kept"] = True
+        db.set_state(key, json.dumps(previous, ensure_ascii=False, sort_keys=True))
+        _log_result(video, "kept", seconds=value)
+
+
 def remembered_subtitle_delay(
     db: Any,
     video: Path,
@@ -156,10 +235,12 @@ def remembered_subtitle_delay(
     payload = _stored(db, video)
     if payload is None:
         return None
-    identity = subtitle_identity(subtitle, embedded_sid)
-    matches = bool(identity) and payload.get("subtitle") == identity
+    identity = subtitle_identity(subtitle, embedded_sid, video=video)
+    matches = identity_matches(payload.get("subtitle"), identity)
     if not matches and source:
-        matches = source in {payload.get("source"), payload.get("subtitle")}
+        matches = identity_matches(payload.get("source"), source) or identity_matches(
+            payload.get("subtitle"), source
+        )
     if not matches:
         return None
     try:
@@ -259,7 +340,9 @@ def _row_subtitle_identity(row: Any) -> str:
     subtitle = getattr(row, "subtitle_path", None)
     if subtitle is not None:
         return subtitle_identity(subtitle)
-    return subtitle_identity(None, getattr(row, "embedded_subtitle_id", None))
+    return subtitle_identity(
+        None, getattr(row, "embedded_subtitle_id", None), video=getattr(row, "video_path", None)
+    )
 
 
 def carried_delay_suggestion(
@@ -298,7 +381,10 @@ def carried_delay_suggestion(
         if origin == ORIGIN_CARRIED:
             continue
         identity = _row_subtitle_identity(row)
-        if not identity or identity not in {payload.get("source"), payload.get("subtitle")}:
+        if not (
+            identity_matches(payload.get("source"), identity)
+            or identity_matches(payload.get("subtitle"), identity)
+        ):
             continue  # set for a subtitle the episode no longer has
         try:
             seconds = float(payload.get("seconds"))
@@ -326,7 +412,7 @@ def remember_carried_delay(
     release: str = "",
 ) -> bool:
     """Store the delay this launch carries; False when the subtitle has no identity."""
-    identity = subtitle_identity(subtitle, embedded_sid)
+    identity = subtitle_identity(subtitle, embedded_sid, video=video)
     if not identity:
         return False
     now = time.time()

@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .fsutil import atomic_write_json
+from .logging_utils import log_ignored
 
 CACHE_VERSION = 1
 _KEY = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
@@ -148,6 +149,7 @@ class ScreenCache:
                 if not self.idle_ok():
                     return []
             except Exception:  # noqa: BLE001 - not knowing means not idle
+                log_ignored()
                 return []
         rebuilt = []
         for key in self.wanted():
@@ -213,6 +215,7 @@ class ScreenCache:
         try:
             return str(stamp_of())
         except Exception:  # noqa: BLE001 - an unreadable stamp never matches: rebuilt
+            log_ignored()
             return "unknown:" + str(time.monotonic())
 
     def _try_build(self, key: str, stamp: str | None = None) -> bool:

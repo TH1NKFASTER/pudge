@@ -10,6 +10,23 @@ final class CoreTests: XCTestCase {
         """
         return try AudioManifest.decode(Data(json.utf8))
     }
+    /// The Mac put the files of an audiobook in another order: the older edition on the phone has
+    /// nothing of its own (PudgeModel.reloadLocal lists it no more).
+    func testAnOlderEditionOfTheSameFilesIsPartOfTheNewOne() throws {
+        var older = try manifest()
+        older.parts = older.parts.enumerated().map { index, part in
+            AudioPart(partId: part.partId, resourceId: part.resourceId, sha256: "file \(index)", sizeBytes: 1,
+                      fileName: part.fileName, offsetMs: part.offsetMs, durationMs: part.durationMs, playbackDurationMs: nil)
+        }
+        var newer = older
+        newer.editionId = "00000000-0000-0000-0000-000000000009"
+        newer.parts.reverse()
+        XCTAssertTrue(older.isPart(of: newer))
+        XCTAssertFalse(older.isPart(of: older))
+        newer.parts.removeLast()  // a file of its own: it stays
+        XCTAssertFalse(older.isPart(of: newer))
+        XCTAssertTrue(newer.isPart(of: older))
+    }
     func testTimelineAtBoundaryAndEnd() throws {
         let book = try manifest()
         let timeline = AudioTimeline(book)
@@ -52,10 +69,13 @@ final class CoreTests: XCTestCase {
         XCTAssertFalse(StoragePolicy.canEvict(copy, receipt: receipt, expectedGeneration: 3, nowMs: 100000))
         XCTAssertFalse(StoragePolicy.canEvict(copy, receipt: receipt, expectedGeneration: 4, nowMs: 160001))
     }
-    func testDiskReserveAndPeakSpace() {
-        XCTAssertEqual(StoragePolicy.reserve(totalBytes: 100 * 1024 * 1024 * 1024), 5 * 1024 * 1024 * 1024)
-        XCTAssertEqual(StoragePolicy.reserve(totalBytes: 16 * 1024 * 1024 * 1024), 2 * 1024 * 1024 * 1024)
-        XCTAssertFalse(StoragePolicy.canDownload(totalBytes: 16 * 1024 * 1024 * 1024, freeBytes: 3 * 1024 * 1024 * 1024, queuedBytes: 0, newBytes: 1024 * 1024 * 1024))
+    /// An audiobook of 450 MB was refused with 5 GB free (twice its size and 5 GB to spare were asked for).
+    func testADownloadNeedsItsOwnBytesAndALittleToSpare() {
+        XCTAssertTrue(StoragePolicy.fits(450_000_000, free: 5_000_000_000))
+        XCTAssertTrue(StoragePolicy.fits(450_000_000, free: 950_000_000))
+        XCTAssertFalse(StoragePolicy.fits(450_000_001, free: 950_000_000))
+        XCTAssertFalse(StoragePolicy.fits(0, free: 400_000_000))
+        XCTAssertTrue(StoragePolicy.fits(30_000_000_000, free: Int64.max))  // iOS did not say how much
     }
     func testOfflineBookmarkEditsUseConsecutiveRevisions() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -215,6 +235,13 @@ final class CoreTests: XCTestCase {
             sequence: 2, revision: 1, positionMs: 2000, reason: "seek")
         try store.enqueue(newer); try store.acknowledge(newer.checkpointId, revision: 2)
         XCTAssertEqual(SynchronizationStatus.evaluate(pending: false, checkpointId: try store.latestCheckpointId(book), progress: remote), .awaiting)
+        // An older receipt answered again never sets the revision back (as text "9" was above 12).
+        for (sequence, revision) in [(Int64(3), Int64(12)), (4, 9)] {
+            let event = try AudioCheckpoint.make(book: book, deviceId: asset, sessionId: edition,
+                sequence: sequence, revision: 2, positionMs: 3000, reason: "pause")
+            try store.enqueue(event); try store.acknowledge(event.checkpointId, revision: revision)
+        }
+        XCTAssertEqual(try store.revision(assetId: asset), 12)
     }
 
     func testBackgroundTransferStateAndResumeIdentitySurviveRestart() throws {
@@ -611,6 +638,7 @@ final class CoreTests: XCTestCase {
         XCTAssertTrue(TransferRetry.shouldRetry(lost, attempt: 1))
         XCTAssertTrue(TransferRetry.shouldRetry(stalled, attempt: 2))
         XCTAssertTrue(TransferRetry.shouldRetry(restarting, attempt: 3))
+        XCTAssertTrue(TransferRetry.shouldRetry(URLError(.backgroundSessionWasDisconnected), attempt: 1))
         XCTAssertFalse(TransferRetry.shouldRetry(lost, attempt: TransferRetry.attempts))
         XCTAssertFalse(TransferRetry.shouldRetry(URLError(.cancelled), attempt: 1))
         XCTAssertFalse(TransferRetry.shouldRetry(URLError(.serverCertificateUntrusted), attempt: 1))

@@ -533,7 +533,7 @@ def test_continue_watching_card_menu_and_play_do_not_block_each_other(page) -> N
         const out = {menu: menuOpen(), playsAfterMenu: __apiCalls.filter(c => c.name === 'play').length};
         await __fire(card, 'pointerup', {button: 0, ctrlKey: true}, 'PointerEvent'); await __tick(20);   // Ctrl+click is a secondary click
         out.playsAfterCtrl = __apiCalls.filter(c => c.name === 'play').length;
-        await __fire('#scroll', 'pointerdown', {button: 0}, 'PointerEvent');
+        await __fire(card, 'pointerdown', {button: 0}, 'PointerEvent');
         await __fire(card, 'pointerup', {button: 0}, 'PointerEvent'); await __tick(20);    // right after the menu
         out.plays = __apiCalls.filter(c => c.name === 'play').map(c => c.args[0]);
         await __click('#scroll'); await __tick(20);

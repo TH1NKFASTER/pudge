@@ -752,8 +752,10 @@ class OllamaClient:
                                 result.get("accepted"),
                             )
                             return result
-            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            except OSError:
                 cache_path = None
+            except (ValueError, TypeError):
+                pass  # an unreadable cache file is written again below
 
         samples = build_subtitle_semantic_samples(
             japanese_path,
@@ -972,8 +974,10 @@ class OllamaClient:
                             cached = dict(result)
                             cached["cached"] = True
                             return cached
-            except (OSError, TypeError, ValueError, json.JSONDecodeError):
+            except OSError:
                 cache_path = None
+            except (TypeError, ValueError):
+                pass  # an unreadable cache file is written again below
 
         system = (
             "The Japanese and English subtitle tracks are already verified to belong to the same episode. "
@@ -1064,13 +1068,7 @@ class OllamaClient:
         if cache_path is not None:
             try:
                 cache_path.parent.mkdir(parents=True, exist_ok=True)
-                cache_path.write_text(
-                    json.dumps(
-                        {"cached_at": time.time(), "result": final},
-                        ensure_ascii=False,
-                    ),
-                    encoding="utf-8",
-                )
+                atomic_write_json(cache_path, {"cached_at": time.time(), "result": final}, ensure_ascii=False)
             except OSError:
                 pass
         return final

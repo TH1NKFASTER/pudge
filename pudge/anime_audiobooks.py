@@ -33,6 +33,7 @@ from typing import Any, Callable, Iterable
 from . import library_overrides
 from .fsutil import atomic_write_json
 from .i18n import err, t
+from .logging_utils import log_ignored
 
 LOGGER = logging.getLogger(__name__)
 
@@ -487,7 +488,7 @@ class AnimeAudiobookMaker:
                     message=str(snapshot.get("message") or ""),
                 )
             except Exception:  # noqa: BLE001 - the journal is informational
-                pass
+                log_ignored()
 
     # -- jobs
 
@@ -520,6 +521,7 @@ class AnimeAudiobookMaker:
                         total=100,
                     )
                 except Exception:  # noqa: BLE001
+                    log_ignored()
                     job_id = ""
             self._jobs[media_id] = {
                 "media_id": media_id,

@@ -123,7 +123,7 @@ def _phone(tmp_path: Path, db: Database, manga: MangaService, calls: list) -> ob
     phone = IPhoneService(db, tmp_path / "mobile")
     phone.api = SimpleNamespace(
         manga=manga,
-        manga_set_position=lambda book, page: calls.append(("position", book, page)),
+        manga_set_position=lambda book, page, read_at: calls.append(("position", book, page)),
         manga_mark_read=lambda book, page: calls.append(("read", book, page)),
     )
     return phone
@@ -179,7 +179,7 @@ def test_the_last_pair_finishes_the_volume(tmp_path: Path) -> None:
     phone = IPhoneService(db, tmp_path / "mobile")
     phone.api = SimpleNamespace(
         manga=manga,
-        manga_set_position=lambda book, page: manga.set_position(book, page),
+        manga_set_position=lambda book, page, read_at: manga.set_position(book, page, read_at=read_at),
         manga_mark_read=lambda book, page: manga.mark_read(book, page),
     )
     _call(phone, "POST", f"manga/{book_id}/position", {"page": 3, "read": True, "readThrough": 4})

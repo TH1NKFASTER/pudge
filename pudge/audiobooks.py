@@ -28,11 +28,7 @@ from rapidfuzz import fuzz
 from .alignment_quality import build_alignment_report
 from .cache_management import AUDIOBOOK_CACHE_NAMES_PREFIX
 from .fsutil import atomic_write_json, temporary_sibling
-from .audio_activity import (
-    analyze_audio_activity as analyze_audio_activity,
-    gate_activity_regions as gate_activity_regions,
-    merge_activity_regions,
-)
+from .audio_activity import merge_activity_regions
 from .database import Database
 from .database_storage import unpack_json
 from .i18n import err, t
@@ -55,6 +51,7 @@ from .reading_audio_alignment import (
     light_novel_position_for_audio,
     _punctuation_boundaries,
 )
+from .logging_utils import log_ignored
 
 LOGGER = logging.getLogger(__name__)
 
@@ -172,7 +169,9 @@ class _SttWorker:
                 pass
 
 
-_READING_AUDIO_ALIGNMENT_REVISION = "reading-audio-v3-leading-prefix-v22"
+_READING_AUDIO_ALIGNMENT_REVISION = "reading-audio-v3-measured-pauses-v23"
+# Until a book is aligned again, the text follows by its alignment of one of these.
+_EARLIER_ALIGNMENT_REVISIONS = ("reading-audio-v3-leading-prefix-v22",)
 _CHAPTER_START_PRECISION_MODEL = "mlx-community/whisper-small-mlx"
 _CHAPTER_START_PRECISION_BEFORE_SECONDS = 24.0
 _CHAPTER_START_PRECISION_AFTER_SECONDS = 48.0
@@ -307,6 +306,7 @@ def terminate_legacy_audiobook_stt_workers(*, grace_seconds: float = 0.6) -> lis
             check=False,
         )
     except Exception:
+        log_ignored()
         return []
     if completed.returncode != 0:
         return []
@@ -471,6 +471,7 @@ def terminate_orphaned_audiobook_players(
             check=False,
         )
     except Exception:
+        log_ignored()
         return []
     if completed.returncode != 0:
         return []
@@ -1080,6 +1081,56 @@ def _natural_key(value: str) -> list[object]:
     return [int(part) if part.isdigit() else part.casefold() for part in re.split(r"(\d+)", value)]
 
 
+_KANJI_NUMBER = "〇一二三四五六七八九"
+_KANJI_NUMBER_RE = re.compile(r"[〇一二三四五六七八九十百]+(?=[章話幕部巻節回編篇夜]|[\s・._\-]|$)")
+_PART_OF_THREE_RE = re.compile(r"[上中下](?=[巻編篇\s・._\-\d)]|$)|[前中後](?=[編篇])")
+# What a part without a number is, by the word its name begins with: before or after the chapters.
+_PART_RANKS = (
+    (-2, r"タイトル|オープニング|イントロ|はじめに|まえがき|前書き|序文|opening|intro|title|foreword"),
+    (-1, r"プロローグ|序章|序幕|序$|prologue"),
+    (1, r"エピローグ|終章|終幕|最終章|最終話|epilogue"),
+    (2, r"あとがき|後書き|解説|著者|訳者|奥付|クレジット|エンディング|特典|afterword|credits|ending|outro"),
+)
+
+
+def _kanji_number(value: str) -> int:
+    total = current = 0
+    for character in value:
+        if character in "十百":
+            total += max(1, current) * (10 if character == "十" else 100)
+            current = 0
+        else:
+            current = current * 10 + _KANJI_NUMBER.index(character)
+    return total + current
+
+
+def _spoken_part_key(name: str) -> tuple[int, list[object]]:
+    """Order of the parts of an audiobook by their names: 第二幕 before 第三幕 (by code point 三
+    comes first), 上 中 下, a prologue before the chapters and an afterword behind them."""
+    text = unicodedata.normalize("NFKC", name).strip()
+    rank = next((rank for rank, words in _PART_RANKS if re.match(words, text, re.IGNORECASE)), 0)
+    text = _KANJI_NUMBER_RE.sub(lambda match: str(_kanji_number(match[0])), text)
+    text = _PART_OF_THREE_RE.sub(lambda match: str("上中下前中後".index(match[0]) % 3 + 1), text)
+    return rank, _natural_key(text)
+
+
+def audio_file_order(names: list[str], tracks: list[tuple[int, int] | None]) -> list[int]:
+    """The order in which the files of one audiobook are heard, as indexes. ``names``: relative
+    paths; ``tracks``: the disc and track number each file carries, if any.
+
+    Names that are told apart by a number go by it. Names like 序幕, 第一幕・1 go by the track
+    numbers when every file has its own, or by what the words say."""
+    stems = [str(Path(name).with_suffix("")) for name in names]
+    shared = os.path.commonprefix(stems).rstrip("0123456789")
+    if all(stem[len(shared) : len(shared) + 1].isdigit() for stem in stems):
+        return sorted(range(len(names)), key=lambda index: _natural_key(names[index]))
+    if None not in tracks and len(set(tracks)) == len(tracks):
+        return sorted(range(len(names)), key=lambda index: tracks[index] or (0, 0))
+    title = re.match(r".*[\s・._\-/]", shared)  # "書名 第一章", "書名 あとがき": the book's own name
+    own = [Path(stem[title.end() if title else 0 :]).parts for stem in stems]
+    return sorted(range(len(names)), key=lambda index: [_spoken_part_key(part) for part in own[index]])
+
+
 class AudiobookService:
     """Resumable mpv audiobook playback with chapters, bookmarks and paired reading."""
 
@@ -1111,6 +1162,7 @@ class AudiobookService:
         self.job_center = job_center
         self.work_scheduler = work_scheduler
         self._probe_cache = MetadataCache(self.cache_dir, "audiobook-probe", schema="v2")
+        self._tracks: dict[str, tuple[int, int] | None] = {}  # disc and track of the files probed
         self._players: dict[int, subprocess.Popen[Any]] = {}
         self._ipc_paths: dict[int, Path] = {}
         self._playback_sessions: dict[int, str] = {}
@@ -1290,7 +1342,8 @@ class AudiobookService:
         stat = path.stat()
         key = {"path": str(path.resolve()), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
         cached = self._probe_cache.get(key, ttl_seconds=180 * 24 * 3600)
-        if isinstance(cached, dict):
+        if isinstance(cached, dict) and "track" in cached:
+            self._tracks[str(path)] = tuple(cached["track"]) if cached["track"] else None
             return float(cached.get("duration") or 0.0), [
                 dict(item) for item in cached.get("chapters") or [] if isinstance(item, dict)
             ]
@@ -1324,7 +1377,13 @@ class AudiobookService:
                     "end": end,
                 }
             )
-        self._probe_cache.put(key, {"duration": duration, "chapters": chapters})
+        tags = payload.get("format", {}).get("tags")
+        numbers = {str(name).casefold(): str(value) for name, value in (tags or {}).items()}
+        track = re.match(r"\s*(\d+)", numbers.get("track") or numbers.get("tracknumber") or "")
+        disc = re.match(r"\s*(\d+)", numbers.get("disc") or numbers.get("discnumber") or "")
+        place = (int(disc[1]) if disc else 1, int(track[1])) if track and int(track[1]) else None
+        self._tracks[str(path)] = place
+        self._probe_cache.put(key, {"duration": duration, "chapters": chapters, "track": place})
         self._probe_cache.prune(
             older_than_seconds=365 * 24 * 3600, max_entries=2000, min_interval_seconds=600
         )
@@ -1465,7 +1524,7 @@ class AudiobookService:
         return [path.resolve() for path in found]
 
     @staticmethod
-    def _looks_like_disc_folder(path: Path) -> bool:
+    def is_disc_folder(path: Path) -> bool:
         name = unicodedata.normalize("NFKC", path.name).strip().casefold()
         return bool(re.match(r"^(?:cd|disc|disk|part|track|chapter|chap)[ ._-]*\d+(?:\D.*)?$", name))
 
@@ -1497,7 +1556,7 @@ class AudiobookService:
             return [folder]
         groups = [child for child in children if self._folder_files(child)]
         groups.sort(key=lambda path: _natural_key(path.name))
-        if len(groups) >= 2 and not all(self._looks_like_disc_folder(path) for path in groups):
+        if len(groups) >= 2 and not all(self.is_disc_folder(path) for path in groups):
             return groups
         return [folder]
 
@@ -1512,6 +1571,7 @@ class AudiobookService:
     ) -> dict[str, Any]:
         now = time.time()
         with self.db.connect() as conn:
+            path = self._stored_path(conn, path)
             conn.execute(
                 """
                 INSERT INTO audiobooks(path,title,duration,position,finished,created_at,updated_at)
@@ -1524,6 +1584,7 @@ class AudiobookService:
             row = conn.execute("SELECT * FROM audiobooks WHERE path=?", (str(path),)).fetchone()
             assert row is not None
             book_id = int(row["id"])
+            self._keep_places(conn, book_id, float(row["position"] or 0.0), files)
             conn.execute("DELETE FROM audiobook_chapters WHERE book_id=?", (book_id,))
             conn.execute("DELETE FROM audiobook_files WHERE book_id=?", (book_id,))
             conn.executemany(
@@ -1561,6 +1622,85 @@ class AudiobookService:
                 ],
             )
         return self.book(book_id)
+
+    @staticmethod
+    def _stored_path(conn: sqlite3.Connection, path: Path) -> Path:
+        """The path under which the library has this file or folder: macOS gives a Japanese name
+        composed (a scan) or decomposed (a drop), and the same folder became two audiobooks."""
+        name = unicodedata.normalize("NFC", str(path))
+        if name.isascii():
+            return path
+        stored = [str(row["path"]) for row in conn.execute("SELECT path FROM audiobooks ORDER BY id")]
+        if str(path) in stored:
+            return path
+        return next((Path(other) for other in stored if unicodedata.normalize("NFC", other) == name), path)
+
+    @staticmethod
+    def _keep_places(
+        conn: sqlite3.Connection, book_id: int, position: float, files: list[dict[str, Any]]
+    ) -> None:
+        """Move the place and the bookmarks of a book with its files, when these get another order
+        or a file is added before them: they are seconds from the beginning of the first one."""
+        before = conn.execute(
+            "SELECT path,start,end FROM audiobook_files WHERE book_id=? ORDER BY file_index", (book_id,)
+        ).fetchall()
+        starts = {str(item["path"]): float(item["start"]) for item in files}
+        if all(starts.get(str(row["path"]), row["start"]) == float(row["start"]) for row in before):
+            return
+
+        def moved(place: float) -> float:
+            for row in before:
+                if float(row["start"]) <= place < float(row["end"]) and str(row["path"]) in starts:
+                    return starts[str(row["path"])] + place - float(row["start"])
+            return place
+
+        conn.execute("UPDATE audiobooks SET position=? WHERE id=?", (moved(position), book_id))
+        marks = conn.execute(
+            "SELECT id,position FROM audiobook_bookmarks WHERE book_id=?", (book_id,)
+        ).fetchall()
+        conn.executemany(
+            "UPDATE audiobook_bookmarks SET position=? WHERE id=?",
+            [(moved(float(mark["position"])), int(mark["id"])) for mark in marks],
+        )
+
+    def restore_file_order(self) -> list[int]:
+        """Put right the books whose files were taken in the order of their names' code points
+        (第一幕, 第三幕, 第二幕 …): the narrator went on with another chapter."""
+        with self.db.connect() as conn:
+            books = conn.execute(
+                "SELECT b.id,b.path,b.title FROM audiobooks b JOIN audiobook_files f ON f.book_id=b.id "
+                "GROUP BY b.id HAVING COUNT(*)>1"
+            ).fetchall()
+        changed: list[int] = []
+        for book in books:
+            book_id, folder = int(book["id"]), Path(str(book["path"]))
+            files = [str(row["path"]) for row in self._file_rows(book_id)]
+            try:
+                names = [str(Path(path).relative_to(folder)) for path in files]
+            except ValueError:
+                continue  # not a folder of the library (an archive of the phone)
+            if (
+                is_anime_audiobook_path(folder)
+                or (folder / ".pudge-audiobook-profile.json").is_file()
+                or self.is_playing(book_id)
+                or not all(Path(path).is_file() for path in files)
+            ):
+                continue
+            try:
+                for path in files:
+                    self._probe(Path(path))
+                order = audio_file_order(names, [self._tracks.get(path) for path in files])
+                if order == list(range(len(files))):
+                    continue
+                self.import_folder(
+                    folder, auto_link=False, prepare_transcription=False, title_override=str(book["title"])
+                )
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                LOGGER.warning("SKIP audiobook.file_order book=%s error=%r", book_id, str(exc)[:300])
+                continue
+            changed.append(book_id)
+            LOGGER.info("DONE step=audiobook.file_order book=%s files=%s", book_id, len(files))
+        return changed
 
     def _queue_metadata_refresh(
         self,
@@ -1751,15 +1891,20 @@ class AudiobookService:
         cursor = 0.0
         chapter_index = 0
         first_error: Exception | None = None
+        readable: list[tuple[Path, float, list[dict[str, Any]]]] = []
         for path in paths:
             try:
-                duration, embedded = self._probe(path)
+                readable.append((path, *self._probe(path)))
             except (OSError, ValueError, subprocess.SubprocessError) as exc:  # a hung ffprobe: skipped too
                 # One damaged or mislabelled file (ffprobe cannot read it) is left
                 # out instead of failing the whole book.
                 LOGGER.warning("SKIP audiobook.unreadable_file path=%s error=%r", path, str(exc)[:300])
                 first_error = first_error or exc
-                continue
+        order = audio_file_order(
+            [os.path.relpath(path, folder) for path, _duration, _embedded in readable],
+            [self._tracks.get(str(path)) for path, _duration, _embedded in readable],
+        )
+        for path, duration, embedded in (readable[index] for index in order):
             index = len(files)
             start = cursor
             end = start + max(0.0, duration)
@@ -1922,10 +2067,15 @@ class AudiobookService:
     def _chapter_for_position(chapters: list[dict[str, Any]], position: float) -> dict[str, Any] | None:
         if not chapters:
             return None
-        return next(
+        inside = next(
             (chapter for chapter in chapters if float(chapter["start"]) <= position < float(chapter["end"])),
-            chapters[-1],
+            None,
         )
+        if inside is not None:
+            return inside
+        # A pause between two chapters belongs to the one before it (not to the book's last one).
+        started = [chapter for chapter in chapters if float(chapter["start"]) <= position]
+        return max(started, key=lambda chapter: float(chapter["start"])) if started else chapters[0]
 
     def _bookmarks(self, book_id: int) -> list[dict[str, Any]]:
         with self.db.connect() as conn:
@@ -2522,6 +2672,7 @@ class AudiobookService:
 
     def resume_pending_transcriptions(self) -> int:
         """Resume only analysis needed by an explicit LN↔audiobook link."""
+        self.restore_file_order()
         self._drop_invalid_managed_links()
         with self.db.connect() as conn:
             links = conn.execute(
@@ -2547,9 +2698,11 @@ class AudiobookService:
             try:
                 self.prepare_alignment(int(row["ln_book_id"]), priority=WorkPriority.BACKGROUND)
             except Exception:
+                log_ignored()
                 continue
         try:
             self.touch_book_caches()
+            self.prune_alignments()
         except (OSError, sqlite3.Error) as exc:
             LOGGER.debug("SKIP step=audiobook.cache_touch error=%r", str(exc))
         return resumed
@@ -3049,6 +3202,7 @@ class AudiobookService:
             try:
                 self.stop(book_id)
             except Exception:
+                log_ignored()
                 continue
         for process in [*alignment_processes, *transcription_processes]:
             if process.poll() is None:
@@ -3319,12 +3473,18 @@ class AudiobookService:
                 time.sleep(0.04)
             if not applied:
                 position = self._global_position(book_id, ipc_path)
-                self.play(
-                    book_id,
-                    start=float(position if position is not None else self.book(book_id)["position"]),
-                    speed=value,
-                )
-                restarted = True
+                with self._playback_lock:
+                    with self._lock:
+                        same_player = self._ipc_paths.get(book_id) == ipc_path
+                    # Stopped (or another book started) while mpv did not answer: the book must
+                    # not start again by itself; the speed is saved for its next start.
+                    if same_player and self.is_playing(book_id):
+                        self.play(
+                            book_id,
+                            start=float(position if position is not None else self.book(book_id)["position"]),
+                            speed=value,
+                        )
+                        restarted = True
         LOGGER.info(
             "Audiobook speed applied book=%s requested=%.3f live=%r restarted=%s",
             book_id,
@@ -3773,11 +3933,10 @@ class AudiobookService:
         atomic_write_json(target, migrated, ensure_ascii=False)
         return target
 
-    def _activity_fingerprint(self, audiobook_id: int, *, legacy: bool = False) -> str:
-        digest = hashlib.sha256(b"audiobook-activity-v1\0" if legacy else b"audiobook-activity-v2-content\0")
+    def _activity_fingerprint(self, audiobook_id: int) -> str:
+        digest = hashlib.sha256(b"audiobook-activity-v3-loudness\0")
         for row in self._file_rows(int(audiobook_id)):
-            path = Path(str(row["path"]))
-            identity = self._file_identity(path, legacy=legacy)
+            identity = self._content_identity(Path(str(row["path"])))
             digest.update(
                 f"{int(row['file_index'])}:{identity}:{row['start']}:{row['end']}\0".encode(
                     "utf-8", errors="replace"
@@ -3817,35 +3976,22 @@ class AudiobookService:
                 regions.append({"start": start, "end": end})
         return merge_activity_regions(regions, bridge_seconds=0.10)
 
-    def _load_or_analyze_activity(
-        self,
-        audiobook_id: int,
-        transcript_segments: list[dict[str, Any]],
-    ) -> tuple[list[dict[str, float]], str]:
-        """Load precise cached activity without blocking first alignment on full-book FFT.
-
-        Whisper word timestamps already provide a good speech mask.  Older code decoded
-        every audiobook file and ran FFT before the first text alignment, which could
-        keep the UI process busy for minutes on multi-file books.  Reuse FFT when it
-        already exists; otherwise align immediately from STT activity.
-        """
-        output = self._activity_path(int(audiobook_id))
-        if not output.is_file():
-            self._adopt_cache_file(
-                self.cache_dir
-                / "audiobook-activity"
-                / f"{self._activity_fingerprint(int(audiobook_id), legacy=True)}.json",
-                output,
-            )
+    def _activity_plan(self, audiobook_id: int) -> dict[str, Any] | None:
+        """What the alignment process needs to measure where the narrator speaks (seconds for a
+        whole book). A transcript's word times slide by half a second around a pause, and the
+        text followed them."""
         try:
-            cached = json.loads(output.read_text(encoding="utf-8"))
-        except (OSError, ValueError, TypeError, json.JSONDecodeError):
-            cached = None
-        if isinstance(cached, dict) and cached.get("schema") == "audiobook-activity-v1":
-            regions = merge_activity_regions(cached.get("regions") or [], bridge_seconds=0.0)
-            if regions:
-                return regions, "fft"
-        return self._transcript_activity_regions(transcript_segments), "stt"
+            ffmpeg = self._resolved_ffmpeg()
+        except OSError:
+            return None
+        return {
+            "files": [
+                {"path": str(row["path"]), "start": float(row["start"]), "end": float(row["end"])}
+                for row in self._file_rows(int(audiobook_id))
+            ],
+            "ffmpeg": ffmpeg,
+            "output": str(self._activity_path(int(audiobook_id))),
+        }
 
     def _load_transcript(self, audiobook_id: int) -> dict[str, Any] | None:
         path = self._transcript_path(int(audiobook_id))
@@ -4593,6 +4739,7 @@ class AudiobookService:
                 try:
                     self.prepare_alignment(int(row["ln_book_id"]), priority=requested_priority)
                 except Exception:
+                    log_ignored()
                     continue
         except InterruptedError:
             self._set_transcription_job(audiobook_id, {"status": "cancelled", "ready": False, "error": ""})
@@ -4747,6 +4894,36 @@ class AudiobookService:
             self._transcription_dispatcher = thread
         thread.start()
 
+    # A waiting transcription asks again this often whether it may run.
+    TRANSCRIPTION_WAIT_SECONDS = 1.0
+
+    def _transcription_waits(
+        self,
+        audiobook_id: int,
+        phase: str,
+        reason: str,
+        *,
+        priority: WorkPriority,
+        said: tuple[int, str] | None,
+    ) -> tuple[int, str]:
+        """The first book of the queue may not run yet: its state says why, once per reason (it
+        was written to the library four times a second for as long as a book waited, a night on
+        battery for example)."""
+        if said != (audiobook_id, reason):
+            self._set_transcription_job(
+                audiobook_id,
+                {"status": "queued", "ready": False, "phase": phase, "wait_reason": reason},
+            )
+            LOGGER.info(
+                "Audiobook STT waiting audio=%s reason=%s priority=%s",
+                audiobook_id,
+                reason,
+                priority.name.casefold(),
+            )
+        wake = self._transcription_cancel_events.get(audiobook_id) or self._closed_event
+        wake.wait(self.TRANSCRIPTION_WAIT_SECONDS)
+        return audiobook_id, reason
+
     def _transcription_dispatch_loop(self) -> None:
         last_wait: tuple[int, str] | None = None
         while True:
@@ -4790,27 +4967,9 @@ class AudiobookService:
             if self.work_scheduler is not None:
                 block_reason = self.work_scheduler.background_wait_reason(priority=priority, resource="cpu")
                 if block_reason is not None:
-                    self._set_transcription_job(
-                        audiobook_id,
-                        {
-                            "status": "queued",
-                            "ready": False,
-                            "phase": "waiting_for_policy",
-                            "wait_reason": block_reason,
-                        },
+                    last_wait = self._transcription_waits(
+                        audiobook_id, "waiting_for_policy", block_reason, priority=priority, said=last_wait
                     )
-                    if last_wait != (audiobook_id, block_reason):
-                        LOGGER.info(
-                            "Audiobook STT waiting audio=%s reason=%s priority=%s",
-                            audiobook_id,
-                            block_reason,
-                            priority.name.casefold(),
-                        )
-                        last_wait = (audiobook_id, block_reason)
-                    if cancel_event is not None:
-                        cancel_event.wait(0.5)
-                    else:
-                        time.sleep(0.5)
                     continue
                 heavy_lease = self.work_scheduler.acquire_heavy(
                     "audiobook-stt",
@@ -4820,26 +4979,9 @@ class AudiobookService:
                     resource="cpu",
                 )
                 if heavy_lease is None:
-                    self._set_transcription_job(
-                        audiobook_id,
-                        {
-                            "status": "queued",
-                            "ready": False,
-                            "phase": "waiting_for_worker",
-                            "wait_reason": "heavy_work",
-                        },
+                    last_wait = self._transcription_waits(
+                        audiobook_id, "waiting_for_worker", "heavy_work", priority=priority, said=last_wait
                     )
-                    if last_wait != (audiobook_id, "heavy_work"):
-                        LOGGER.info(
-                            "Audiobook STT waiting audio=%s reason=heavy_work priority=%s",
-                            audiobook_id,
-                            priority.name.casefold(),
-                        )
-                        last_wait = (audiobook_id, "heavy_work")
-                    if cancel_event is not None:
-                        cancel_event.wait(0.5)
-                    else:
-                        time.sleep(0.5)
                     continue
 
             with self._lock:
@@ -4901,6 +5043,8 @@ class AudiobookService:
 
     @staticmethod
     def _alignment_chapter_needs_precision(row: dict[str, Any]) -> bool:
+        if row.get("exact_pauses"):
+            return False
         title = normalize_reading_text(str(row.get("title") or ""))
         if not (title.startswith("第") and title.endswith("幕")):
             return False
@@ -5076,6 +5220,7 @@ class AudiobookService:
         try:
             self.prepare_alignment(ln_book_id, force=True, priority=WorkPriority.USER)
         except Exception:
+            log_ignored()
             with self._lock:
                 self._reader_parse_alignment_refresh_seen.discard(refresh_key)
             return False
@@ -5118,6 +5263,7 @@ class AudiobookService:
                     (digest,),
                 ).fetchone()
             except Exception:
+                log_ignored()
                 cached = None
         if cached is not None:
             try:
@@ -5158,6 +5304,7 @@ class AudiobookService:
             try:
                 row = conn.execute("SELECT value FROM ln_settings WHERE key='jiten_api_key'").fetchone()
             except Exception:
+                log_ignored()
                 row = None
         from . import study_secrets
 
@@ -5497,9 +5644,12 @@ class AudiobookService:
         finally:
             shutil.rmtree(work, ignore_errors=True)
 
-    def _alignment_fingerprint(self, ln_book_id: int, audiobook_id: int, *, legacy: bool = False) -> str:
+    def _alignment_fingerprint(
+        self, ln_book_id: int, audiobook_id: int, *, legacy: bool = False, revision: str = ""
+    ) -> str:
         ln_book_id, audiobook_id = int(ln_book_id), int(audiobook_id)
-        cache_key = ("alignment-legacy" if legacy else "alignment", ln_book_id, audiobook_id)
+        revision = revision or _READING_AUDIO_ALIGNMENT_REVISION
+        cache_key = (f"alignment-legacy {revision}" if legacy else revision, ln_book_id, audiobook_id)
         now = time.monotonic()
         with self._lock:
             cached = self._fingerprint_cache.get(cache_key)
@@ -5509,8 +5659,7 @@ class AudiobookService:
         # a better Contents title was discovered must not invalidate hours of
         # audiobook STT/alignment when the actual chapter text is unchanged.
         digest = hashlib.sha256(
-            f"{_READING_AUDIO_ALIGNMENT_REVISION}-text-only\0{self.stt_model}\0".encode()
-            + (b"" if legacy else b"content-files\0")
+            f"{revision}-text-only\0{self.stt_model}\0".encode() + (b"" if legacy else b"content-files\0")
         )
         with self.db.connect() as conn:
             chapters = conn.execute(
@@ -5542,11 +5691,56 @@ class AudiobookService:
         fingerprint = self._alignment_fingerprint(int(ln_book_id), int(audiobook_id))
         return self.cache_dir / "reading-audio-alignment" / f"{fingerprint}.json"
 
+    def _readable_alignment_path(self, ln_book_id: int, audiobook_id: int) -> Path:
+        """The alignment in use: the current one, or the one of an earlier revision until the
+        book is aligned again (an update took the text away for as long as that ran)."""
+        path = self._alignment_path(int(ln_book_id), int(audiobook_id))
+        if not path.is_file():
+            for revision in _EARLIER_ALIGNMENT_REVISIONS:
+                name = self._alignment_fingerprint(int(ln_book_id), int(audiobook_id), revision=revision)
+                if (earlier := path.with_name(f"{name}.json")).is_file():
+                    return earlier
+        return path
+
+    @staticmethod
+    def _of_another_revision(raw: bytes) -> bool:
+        """Told without reading its JSON (megabytes): with twenty books to align again after an
+        update, each looked through a hundred old alignments, two minutes of Pudge's own time."""
+        return _READING_AUDIO_ALIGNMENT_REVISION.encode() not in raw
+
+    def prune_alignments(self, *, now: float | None = None) -> int:
+        """Remove alignments of earlier revisions that no linked book reads any more: every change
+        of the revision left 3-4 MB of each book behind."""
+        moment = float(time.time() if now is None else now)
+        with self.db.connect() as conn:
+            links = conn.execute("SELECT ln_book_id,audiobook_id FROM reading_audio_links").fetchall()
+        used = {
+            self._readable_alignment_path(int(row["ln_book_id"]), int(row["audiobook_id"])).stem
+            for row in links
+        }
+        removed = 0
+        for path in (self.cache_dir / "reading-audio-alignment").glob("*.json"):
+            if path.name.startswith(".") or path.name.endswith(".report.json") or path.stem in used:
+                continue
+            try:
+                if moment - path.stat().st_mtime < 7 * 86400 or not self._of_another_revision(
+                    path.read_bytes()
+                ):
+                    continue
+                path.unlink()
+                path.with_suffix(".report.json").unlink(missing_ok=True)
+            except OSError:
+                continue
+            removed += 1
+        if removed:
+            LOGGER.info("DONE step=audiobook.alignment_prune removed=%s", removed)
+        return removed
+
     def _alignment_report_path(self, ln_book_id: int, audiobook_id: int) -> Path:
         return self._alignment_path(int(ln_book_id), int(audiobook_id)).with_suffix(".report.json")
 
     def _load_alignment_report(self, ln_book_id: int, audiobook_id: int) -> dict[str, Any] | None:
-        path = self._alignment_report_path(int(ln_book_id), int(audiobook_id))
+        path = self._readable_alignment_path(int(ln_book_id), int(audiobook_id)).with_suffix(".report.json")
         cache_key = (int(ln_book_id), int(audiobook_id), path.stem)
         report_cache = getattr(self, "_alignment_report_cache", None)
         if not isinstance(report_cache, dict):
@@ -5688,6 +5882,7 @@ class AudiobookService:
             )
             if self._adopt_cache_file(legacy, path):
                 self._adopt_cache_file(legacy.with_suffix(".report.json"), path.with_suffix(".report.json"))
+            path = self._readable_alignment_path(ln_book_id, audiobook_id)
         cache_key = (ln_book_id, audiobook_id, path.stem)
         with self._lock:
             self._alignment_cache_used_at = time.monotonic()
@@ -5783,7 +5978,10 @@ class AudiobookService:
         )[:96]
         for candidate in candidates:
             try:
-                cached = json.loads(candidate.read_text(encoding="utf-8"))
+                raw = candidate.read_bytes()
+                if self._of_another_revision(raw):
+                    continue
+                cached = json.loads(raw)
             except (OSError, ValueError, TypeError, json.JSONDecodeError):
                 continue
             if not isinstance(cached, dict) or cached.get("schema") != "reading-audio-v3":
@@ -5791,8 +5989,7 @@ class AudiobookService:
             processing = cached.get("processing") if isinstance(cached.get("processing"), dict) else {}
             if str(processing.get("transcript_fingerprint") or "") not in transcript_fingerprints:
                 continue
-            revision = str(processing.get("alignment_algorithm_revision") or "")
-            if revision and revision != _READING_AUDIO_ALIGNMENT_REVISION:
+            if processing.get("alignment_algorithm_revision") != _READING_AUDIO_ALIGNMENT_REVISION:
                 continue
             aligned_rows = [row for row in cached.get("chapters") or [] if isinstance(row, dict)]
             if len(aligned_rows) < 2:
@@ -6119,6 +6316,23 @@ class AudiobookService:
         requested_priority = WorkPriority(int(alignment_job.get("priority") or int(WorkPriority.BACKGROUND)))
         try:
             self._require_alignment_attempt(ln_book_id, audiobook_id, generation, cancel_event)
+            if not alignment_job.get("force"):
+                # One of the same text and audio under an older name is taken over, not made again.
+                kept = self._migrate_compatible_alignment(int(ln_book_id), int(audiobook_id), output)
+                if kept is not None:
+                    self._set_alignment_job(
+                        ln_book_id,
+                        audiobook_id,
+                        {
+                            "status": "ready",
+                            "ready": True,
+                            "confidence": float(kept.get("confidence") or 0.0),
+                            "matched_chapters": len(kept.get("chapters") or []),
+                        },
+                        generation=generation,
+                        cancel_event=cancel_event,
+                    )
+                    return
             with self.db.connect() as conn:
                 chapters = [
                     dict(row)
@@ -6142,7 +6356,8 @@ class AudiobookService:
             if transcript is None:
                 status = self.transcription_status(int(audiobook_id))
                 raise RuntimeError(str(status.get("error") or err("audiobook.transcriptionUnavailable")))
-            all_segments = [dict(item) for item in transcript.get("segments") or [] if isinstance(item, dict)]
+            # Not kept while other work has the slot: after an update every book waits for it (1 GB).
+            del transcript
             # The alignment child and the chapter-start speech-to-text run in the heavy-work
             # slot like the transcription: two MLX processes used to run side by side.
             heavy_lease = self._alignment_heavy_lease(
@@ -6157,12 +6372,12 @@ class AudiobookService:
             )
             self._require_alignment_attempt(ln_book_id, audiobook_id, generation, cancel_event)
             phase_at = time.monotonic()
-            speech_regions, timing_source = self._load_or_analyze_activity(
-                int(audiobook_id),
-                all_segments,
-            )
-            activity_seconds = time.monotonic() - phase_at
-            phase_at = time.monotonic()
+            transcript = self._load_transcript(int(audiobook_id))
+            if transcript is None:
+                raise RuntimeError(err("audiobook.transcriptionUnavailable"))
+            all_segments = [dict(item) for item in transcript.get("segments") or [] if isinstance(item, dict)]
+            speech_regions = self._transcript_activity_regions(all_segments)
+            activity = self._activity_plan(int(audiobook_id))
             book_duration = float(book["duration"] or 0.0)
             chapter_start_reading_hints = self._cached_chapter_start_reading_hints(int(ln_book_id))
             anchor_cache = output.parent / f".{output.stem}.g{int(generation)}.anchors.json"
@@ -6179,6 +6394,7 @@ class AudiobookService:
                 ln_book_id=int(ln_book_id),
                 cancel_event=cancel_event,
                 anchor_cache=anchor_cache,
+                activity=activity,
                 background=requested_priority >= WorkPriority.BACKGROUND,
             )
             precision_segments: dict[int, list[dict[str, Any]]] = {}
@@ -6269,6 +6485,7 @@ class AudiobookService:
                         ln_book_id=int(ln_book_id),
                         cancel_event=cancel_event,
                         anchor_cache=anchor_cache,
+                        activity=activity,
                         background=requested_priority >= WorkPriority.BACKGROUND,
                     )
                     for chapter_row in alignment.get("chapters") or []:
@@ -6310,7 +6527,7 @@ class AudiobookService:
                             ),
                         }
             alignment_seconds = time.monotonic() - phase_at
-            alignment["timing_source"] = timing_source
+            timing_source = str(alignment.setdefault("timing_source", "stt"))
             alignment["created_at"] = time.time()
             alignment["processing"] = {
                 "schema": "pudge-alignment-pipeline-v1",
@@ -6359,12 +6576,11 @@ class AudiobookService:
                 attempt_output.unlink(missing_ok=True)
                 report_temporary.unlink(missing_ok=True)
             LOGGER.info(
-                "LN audiobook alignment prepared ln=%s audio=%s generation=%s source=%s activity=%.3fs align=%.3fs total=%.3fs anchors=%s",
+                "LN audiobook alignment prepared ln=%s audio=%s generation=%s source=%s align=%.3fs total=%.3fs anchors=%s",
                 ln_book_id,
                 audiobook_id,
                 generation,
                 timing_source,
-                activity_seconds,
                 alignment_seconds,
                 time.monotonic() - started_at,
                 int(alignment.get("anchor_count") or 0),
@@ -6425,6 +6641,7 @@ class AudiobookService:
         ln_book_id: int,
         cancel_event: threading.Event,
         anchor_cache: Path,
+        activity: dict[str, Any] | None = None,
         background: bool = False,
     ) -> dict[str, Any]:
         """align_light_novel_to_transcript in a child process (result through a file).
@@ -6442,7 +6659,7 @@ class AudiobookService:
         try:
             with request_path.open("w", encoding="utf-8") as handle:
                 json.dump(
-                    {**arguments, "anchor_cache": str(anchor_cache)},
+                    {**arguments, "anchor_cache": str(anchor_cache), "activity": activity},
                     handle,
                     ensure_ascii=False,
                     separators=(",", ":"),
@@ -6553,6 +6770,7 @@ class AudiobookService:
                 "audiobook_id": audiobook_id,
                 "priority": int(requested_priority),
                 "generation": generation,
+                "force": bool(force),
             }
         thread = self._tracked_thread(
             target=self._prepare_alignment_worker,
@@ -7188,7 +7406,14 @@ class AudiobookService:
                 for name in ("_review_contexts", "_speeds", "_position_generations", "_last_positions"):
                     getattr(self, name, {}).pop(book_id, None)
         if delete_files:
+            with self.db.connect() as conn:
+                kept = {
+                    unicodedata.normalize("NFC", str(row["path"]))
+                    for row in conn.execute("SELECT path FROM audiobooks").fetchall()
+                }
             for source in found.values():
+                if unicodedata.normalize("NFC", str(source)) in kept:
+                    continue  # another audiobook of the same folder still plays it
                 try:
                     if source.is_dir():
                         shutil.rmtree(source)

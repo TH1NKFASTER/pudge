@@ -29,7 +29,7 @@ struct LibraryScreen: View {
     @AppStorage("pudge.librarySort") private var sortByRecent = true
     @State private var width: CGFloat = 390
     @State private var path = NavigationPath()
-    /// The Mac's lazy catalog: never on this device.
+    /// Only on the Mac so far (its lazy catalog): never on this device.
     var pending: [PendingBook] {
         model.pendingBooks.filter { filter.matches([$0.title, $0.seriesTitle], onDevice: false) }
     }
@@ -102,7 +102,6 @@ struct LibraryScreen: View {
                     }
                     let onMac = pendingGroups
                     if !onMac.isEmpty {
-                        // A lazy catalog: the Mac prepares these (hash, convert) only when asked.
                         LibrarySectionHeader(title: "On the Mac", count: onMac.reduce(0) { $0 + $1.pending.count })
                         LazyVGrid(columns: layout.columns, alignment: .leading, spacing: CGFloat(LibraryGrid.spacing)) {
                             ForEach(onMac) { group in
@@ -111,7 +110,7 @@ struct LibraryScreen: View {
                                         path.append(BookSeriesRoute(title: group.title))
                                     }
                                 } else if let item = group.pending.first {
-                                    PendingBookCard(model: model, item: item, width: layout.card)
+                                    PendingBookCard(model: model, item: item, width: layout.card) { path.append(item) }
                                 }
                             }
                         }.libraryGridIdentity(layout)
@@ -123,8 +122,10 @@ struct LibraryScreen: View {
             .background(PudgeTheme.background)
             .navigationTitle("Audiobooks").libraryFilterHeader($filter, prompt: "Book title", device: PudgeTheme.device)
             .navigationDestination(for: AudioManifest.self) { book in BookScreen(model: model, book: book) }
+            .navigationDestination(for: PendingBook.self) { item in PendingBookScreen(model: model, item: item) }
             .navigationDestination(for: BookSeriesRoute.self) { route in
-                BookSeriesScreen(model: model, title: route.title) { book in path.append(book) }
+                BookSeriesScreen(model: model, title: route.title, open: { book in path.append(book) },
+                                 openPending: { item in path.append(item) })
             }
             .refreshable { await model.refreshNow() }
             .popsToRootOnReselect($path)
@@ -281,7 +282,7 @@ struct BookCard: View {
             if let novel = model.novelToFinish(book) {
                 Button { Task { await model.markNovelFinished(novel) } } label: {
                     Label("Mark light novel read", systemImage: "book.closed")
-                }.disabled(!model.macAvailable)
+                }
             }
             if !ready && !downloading {
                 Button { model.download(book) } label: {
@@ -340,28 +341,86 @@ struct PendingSeriesCard: View {
     }
 }
 
-/// A book in the Mac's lazy catalog: the card asks the Mac to prepare it for download. The volume
-/// comes first in its title (a long series title hid it at the end); in its series, only the volume.
+/// A book only on the Mac so far; it opens and downloads as every other one. The volume comes
+/// first in its title (a long series title hid it at the end); in its series, only the volume.
 struct PendingBookCard: View {
     @ObservedObject var model: PudgeModel
     let item: PendingBook
     var inSeries = false
     let width: CGFloat
+    let open: () -> Void
     var body: some View {
-        let preparing = model.preparingBooks.contains(item.assetId)
-        let status = CardStatus(preparing ? "Preparing on the Mac…" : "Prepare on the Mac to download", preparing ? .warn : .accent)
+        let waiting = model.waitingText(item)
         let title = item.volume.map { inSeries ? "Volume \($0)" : "Vol. \($0) · \(item.seriesTitle ?? item.title)" } ?? item.title
-        LibraryCard(title: title,
-                    subtitle: item.durationMs.map { PudgeTheme.time($0) }, status: status, width: width,
-                    open: preparing || !model.macAvailable ? nil : prepare) {
+        LibraryCard(title: title, subtitle: item.durationMs.map { PudgeTheme.time($0) },
+                    status: CardStatus(waiting ?? "On the Mac", waiting == nil ? .accent : .warn), width: width,
+                    identifier: "pending-book-card", open: open) {
             PendingBookCover(store: model.store, cover: item.cover, generation: model.coverGeneration)
+        } actions: {
+            Button(action: open) { Label("Open", systemImage: "headphones") }
+            if waiting == nil {
+                Button { model.download(item) } label: {
+                    Label("Download to \(PudgeTheme.device)", systemImage: "arrow.down.circle")
+                }.disabled(model.paired == nil)
+            } else {
+                Button { model.cancelDownload(item) } label: { Label("Cancel download", systemImage: "xmark.circle") }
+            }
         }
         .opacity(model.macAvailable ? 1 : 0.6)
     }
-    private func prepare() { Task { await model.prepareOnMac(item) } }
 }
 
-/// The cover of a book still on the Mac (sent with the catalog), else the download symbol.
+/// The page of a book only on the Mac so far, with the Download of every other one. The Mac
+/// prepares it first; then its download begins, and this is the book's own page.
+struct PendingBookScreen: View {
+    @ObservedObject var model: PudgeModel
+    let item: PendingBook
+    /// Prepared since (an older edition of it may be here too).
+    private var book: AudioManifest? {
+        guard !model.pendingBooks.contains(where: { $0.assetId == item.assetId }) else { return nil }
+        return model.books.first { $0.assetId == item.assetId && model.retired[$0.id] == nil }
+    }
+    var body: some View {
+        if let book {
+            BookScreen(model: model, book: book)
+        } else {
+            List {
+                HStack {
+                    Spacer()
+                    PendingBookCover(store: model.store, cover: item.cover, generation: model.coverGeneration)
+                        .frame(width: 128, height: 128 * 1.35).clipShape(RoundedRectangle(cornerRadius: 10))
+                    Spacer()
+                }
+                Text(item.title).font(.title2.bold())
+                if let waiting = model.waitingText(item) {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text(waiting).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Cancel") { model.cancelDownload(item) }.buttonStyle(.borderless)
+                    }
+                } else {
+                    Button { model.download(item) } label: { BookDownloadLabel() }.disabled(model.paired == nil)
+                }
+                if let duration = item.durationMs { LabeledContent("Duration", value: PudgeTheme.time(duration)) }
+                LabeledContent("On \(PudgeTheme.device)", value: "Not downloaded")
+                LabeledContent("Mac", value: model.macLink.status)
+            }
+            .navigationTitle("Audiobook").navigationBarTitleDisplayMode(.inline)
+            .scrollContentBackground(.hidden).background(PudgeTheme.background)
+        }
+    }
+}
+
+struct BookDownloadLabel: View {
+    var retry = false
+    var body: some View {
+        Label(retry ? "Retry download" : "Download to \(PudgeTheme.device)", systemImage: "arrow.down.circle")
+            .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+    }
+}
+
+/// The cover of a book still on the Mac (sent with the catalog).
 struct PendingBookCover: View {
     let store: LocalStore
     let cover: CoverResource?
@@ -373,7 +432,7 @@ struct PendingBookCover: View {
                 if let image = image ?? BookCoverImages.cached(cover) {
                     Image(uiImage: image).resizable().scaledToFill()
                 } else {
-                    ZStack { PudgeTheme.panel; Image(systemName: "arrow.down.circle").font(.system(size: proxy.size.width * 0.3)).foregroundStyle(PudgeTheme.accent) }
+                    ZStack { PudgeTheme.panel; Image(systemName: "headphones").font(.system(size: proxy.size.width * 0.3)).foregroundStyle(PudgeTheme.accent) }
                 }
             }
             .frame(width: proxy.size.width, height: proxy.size.height).clipped()
@@ -390,21 +449,31 @@ struct BookSeriesScreen: View {
     @ObservedObject var model: PudgeModel
     let title: String
     let open: (AudioManifest) -> Void
+    let openPending: (PendingBook) -> Void
     @State private var width: CGFloat = 390
-    var books: [AudioManifest] {
-        model.books.filter { BookGroup.series($0.title, $0.seriesTitle) == title }
-            .sorted { ($0.volume ?? 0, $0.title) < ($1.volume ?? 0, $1.title) }
+    private enum Volume: Identifiable {
+        case book(AudioManifest), pending(PendingBook)
+        var id: String { switch self { case .book(let book): return book.id; case .pending(let item): return item.id } }
+        var place: (Int, String) {
+            switch self { case .book(let book): return (book.volume ?? 0, book.title); case .pending(let item): return (item.volume ?? 0, item.title) }
+        }
     }
-    /// Its volumes still on the Mac (prepared there on request).
-    var pending: [PendingBook] {
-        BookGroup.ordered(model.pendingBooks.filter { BookGroup.series($0.title, $0.seriesTitle) == title })
+    /// In their order, also the ones only on the Mac so far.
+    private var volumes: [Volume] {
+        let books = model.books.filter { BookGroup.series($0.title, $0.seriesTitle) == title }
+        let pending = model.pendingBooks.filter { BookGroup.series($0.title, $0.seriesTitle) == title }
+        return (books.map(Volume.book) + pending.map(Volume.pending)).sorted { $0.place < $1.place }
     }
     var body: some View {
         let layout = LibraryLayout(width: width)
         ScrollView {
             LazyVGrid(columns: layout.columns, alignment: .leading, spacing: CGFloat(LibraryGrid.spacing)) {
-                ForEach(books) { book in BookCard(model: model, book: book, showVolume: true, width: layout.card) { open(book) } }
-                ForEach(pending) { item in PendingBookCard(model: model, item: item, inSeries: true, width: layout.card) }
+                ForEach(volumes) { volume in
+                    switch volume {
+                    case .book(let book): BookCard(model: model, book: book, showVolume: true, width: layout.card) { open(book) }
+                    case .pending(let item): PendingBookCard(model: model, item: item, inSeries: true, width: layout.card) { openPending(item) }
+                    }
+                }
             }.libraryGridIdentity(layout)
             .padding(.horizontal, CGFloat(LibraryGrid.padding)).padding(.vertical, 12)
         }
@@ -507,6 +576,7 @@ struct BookScreen: View {
             Section {
                 HStack { Spacer(); BookCover(store: model.store, book: book, width: 128, generation: model.coverGeneration); Spacer() }
                 Text(book.title).font(.title2.bold())
+                mainAction
                 LabeledContent("Duration", value: PudgeTheme.time(book.durationMs))
                 LabeledContent("Size", value: PudgeTheme.size(book.sizeBytes))
                 LabeledContent("On \(PudgeTheme.device)", value: ready ? "Available offline" : "Not fully downloaded")
@@ -529,27 +599,8 @@ struct BookScreen: View {
                         } message: { Text("Finished shows on every device; the place stays.") }
                 }
             }
-            Section {
-                if ready {
-                    Button { Task { await model.continueListening(book); playerVisible = model.player.book != nil } } label: {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Label("Continue", systemImage: "play.fill")
-                            if let state = model.progress[book.assetId], let playing = state.playingOn, playing != model.deviceId {
-                                Text("Playing on \(state.playingOnName ?? (playing == "mac" ? "the Mac" : "another device")) now — it will pause")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                        }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                    }
-                    .accessibilityIdentifier("play-book").disabled(model.busy)
-                    .confirmationDialog("The other device did not confirm the pause",
-                                        isPresented: Binding(get: { model.continueFallback?.id == book.id }, set: { if !$0 { model.continueFallback = nil } }),
-                                        titleVisibility: .visible) {
-                        Button("Continue from saved position") {
-                            let saved = model.progress[book.assetId]?.selected
-                            model.continueFallback = nil
-                            Task { await model.play(book, position: saved?.editionId == book.editionId ? saved?.positionMs : nil); playerVisible = model.player.book != nil }
-                        }
-                    } message: { Text("It may still be playing.") }
+            if ready {
+                Section {
                     Toggle("Keep on \(PudgeTheme.device)", isOn: Binding(get: { pinned }, set: { model.pin(book, value: $0) }))
                     Button { Task { do { try await model.archive(book) } catch { model.message = error.localizedDescription } } } label: { Label("Save archive to Mac", systemImage: "externaldrive.badge.plus") }.disabled(model.paired == nil || model.archiving.contains(book.id))
                     if model.archiving.contains(book.id) { ProgressView("Sending… Keep the app open") }
@@ -558,20 +609,6 @@ struct BookScreen: View {
                         .confirmationDialog("Start over from the beginning?", isPresented: $startOverConfirmation, titleVisibility: .visible) {
                             Button("Start over") { Task { await model.play(book, position: 0); model.player.save("reset"); playerVisible = model.player.book != nil } }
                         } message: { Text("Listening starts again at 0:00 on every device. Finished stays as it is.") }
-                } else if let active = activeTransfers.first {
-                    // Visible feedback right after the tap; details are in «Загрузки».
-                    VStack(alignment: .leading, spacing: 6) {
-                        Label(active.status == "verifying" ? "Verifying…" : active.status == "queued" ? "Queued…" : "Downloading…",
-                              systemImage: "arrow.down.circle")
-                        ProgressView(value: Double(receivedBytes), total: Double(max(1, book.sizeBytes)))
-                        Text(PudgeTheme.size(receivedBytes) + " / " + PudgeTheme.size(book.sizeBytes)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                    }
-                } else {
-                    if let failed = failedTransfer, let text = failed.message { Text(text).font(.caption).foregroundStyle(.secondary) }
-                    Button { model.download(book) } label: {
-                        Label(failedTransfer == nil ? "Download to \(PudgeTheme.device)" : "Retry download", systemImage: "arrow.down.circle")
-                            .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                    }.disabled(model.paired == nil)
                 }
             }
             if let state = model.progress[book.assetId], !state.conflicts.isEmpty {
@@ -614,6 +651,45 @@ struct BookScreen: View {
             Button("Verify archive and free up space", role: .destructive) { Task { await model.offload(book) } }
         } message: { Text("Pudge verifies an exact copy on the Mac first. Position, chapters and bookmarks stay. Without the Mac's confirmation the files stay on this \(PudgeTheme.device).") }
     }
+    /// Right under the title (below the details it was hidden behind the tab bar): Continue, the
+    /// download's progress, or Download.
+    @ViewBuilder private var mainAction: some View {
+        if ready {
+            Button { Task { await model.continueListening(book); playerVisible = model.player.book != nil } } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    Label("Continue", systemImage: "play.fill")
+                    if let state = model.progress[book.assetId], let playing = state.playingOn, playing != model.deviceId {
+                        Text("Playing on \(state.playingOnName ?? (playing == "mac" ? "the Mac" : "another device")) now — it will pause")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+            }
+            .accessibilityIdentifier("play-book").disabled(model.busy)
+            .confirmationDialog("The other device did not confirm the pause",
+                                isPresented: Binding(get: { model.continueFallback?.id == book.id }, set: { if !$0 { model.continueFallback = nil } }),
+                                titleVisibility: .visible) {
+                Button("Continue from saved position") {
+                    let saved = model.progress[book.assetId]?.selected
+                    model.continueFallback = nil
+                    Task { await model.play(book, position: saved?.editionId == book.editionId ? saved?.positionMs : nil); playerVisible = model.player.book != nil }
+                }
+            } message: { Text("It may still be playing.") }
+        } else if let active = activeTransfers.first {
+            // Visible feedback right after the tap.
+            VStack(alignment: .leading, spacing: 6) {
+                Label(active.status == "verifying" ? "Verifying…" : active.status == "queued" ? "Queued…" : "Downloading…",
+                      systemImage: "arrow.down.circle")
+                ProgressView(value: Double(receivedBytes), total: Double(max(1, book.sizeBytes)))
+                Text(PudgeTheme.size(receivedBytes) + " / " + PudgeTheme.size(book.sizeBytes)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                if activeTransfers.contains(where: { $0.status == "running" }), let note = model.directLane.shown.note {
+                    Text(note).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        } else {
+            if let failed = failedTransfer, let text = failed.message { Text(text).font(.caption).foregroundStyle(.secondary) }
+            Button { model.download(book) } label: { BookDownloadLabel(retry: failedTransfer != nil) }.disabled(model.paired == nil)
+        }
+    }
 }
 
 /// A finished audiobook whose linked light novel (Read and listen) is not marked read: one tap
@@ -635,7 +711,7 @@ struct NovelFinishOffer: View {
                     } label: {
                         if busy { ProgressView() } else { Label("Mark light novel read", systemImage: "book.closed") }
                     }
-                    .buttonStyle(.borderedProminent).disabled(busy || !model.macAvailable)
+                    .buttonStyle(.borderedProminent).disabled(busy)
                     .accessibilityIdentifier("mark-novel-read")
                     Button("Not now") { model.dismissNovelOffer(book) }.buttonStyle(.bordered)
                 }

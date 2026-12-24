@@ -32,7 +32,8 @@ def _struct(source: str, name: str) -> str:
 def _required_fields(source: str, name: str) -> set[str]:
     """Stored properties the synthesized decoder needs (not optional, no default)."""
     fields = set()
-    for field, kind in re.findall(r"^\s+public (?:let|var) (\w+): ([^=\n{]+)$", _struct(source, name), re.M):
+    stored = r"^\s+public (?:internal\(set\) )?(?:let|var) (\w+): ([^=\n{]+)$"
+    for field, kind in re.findall(stored, _struct(source, name), re.M):
         if not kind.strip().endswith("?"):
             fields.add(field)
     return fields

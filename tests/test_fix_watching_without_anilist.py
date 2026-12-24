@@ -85,10 +85,10 @@ def test_watching_works_while_anilist_refuses_and_is_sent_later(api, monkeypatch
     assert searched == [195539]
 
     # The next list refresh sends it; a refreshed list still saying PLANNING does not undo it.
-    from pudge.anilist_tracking import flush_pending_statuses
+    from pudge.anilist_tracking import flush_pending
 
     _RefusingAniList.refuse = False
-    assert flush_pending_statuses(api.manager.db, _RefusingAniList(), logging.getLogger("t")) == 1
+    assert flush_pending(api.manager.db, _RefusingAniList(), api.config, logging.getLogger("t")) == 1
     assert pending_statuses(api.manager.db) == {}
     assert _RefusingAniList.calls[-1] == (195539, "CURRENT")
 

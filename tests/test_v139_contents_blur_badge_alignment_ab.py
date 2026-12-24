@@ -7,7 +7,7 @@ import zipfile
 from pathlib import Path
 
 from css_support import css_rules
-from pudge.audiobooks import AudiobookService
+from pudge.audiobooks import _READING_AUDIO_ALIGNMENT_REVISION, AudiobookService
 from pudge.config import AppConfig
 from pudge.database import Database
 from pudge.light_novels import LightNovelService, _epub_metadata
@@ -199,7 +199,10 @@ def test_pre_v139_alignment_cache_is_migrated_without_realigning(tmp_path: Path)
                 "confidence": 0.9,
                 "chapters": aligned,
                 "anchor_count": 6,
-                "processing": {"transcript_fingerprint": audio._transcript_fingerprint(aid)},
+                "processing": {
+                    "transcript_fingerprint": audio._transcript_fingerprint(aid),
+                    "alignment_algorithm_revision": _READING_AUDIO_ALIGNMENT_REVISION,
+                },
             },
             ensure_ascii=False,
         ),
@@ -276,7 +279,10 @@ def test_pre_v139_alignment_cache_migrates_after_contents_chapter_index_shift(tm
                 "confidence": 0.9,
                 "chapters": aligned,
                 "anchor_count": 8,
-                "processing": {"transcript_fingerprint": audio._transcript_fingerprint(aid)},
+                "processing": {
+                    "transcript_fingerprint": audio._transcript_fingerprint(aid),
+                    "alignment_algorithm_revision": _READING_AUDIO_ALIGNMENT_REVISION,
+                },
             },
             ensure_ascii=False,
         ),

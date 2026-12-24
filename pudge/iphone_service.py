@@ -18,8 +18,10 @@ from pathlib import Path
 from typing import Any
 
 from . import audiobook_finish, read_along
+from .app_nap import PhoneActivity
 from .database import Database
 from .fsutil import atomic_write_bytes, temporary_sibling
+from .logging_utils import log_ignored
 
 
 def now_ms() -> int:
@@ -199,6 +201,8 @@ CREATE TABLE IF NOT EXISTS iphone_prepare_requests(asset TEXT PRIMARY KEY,reques
 """
 
 
+# An allowed phone whose answer was lost asks for its token again within this after the code's end.
+_TOKEN_GRACE_MS = 10 * 60_000
 # After these the phone is not playing until its next checkpoint.
 _NOT_PLAYING_AFTER = {"pause", "stop", "finish", "reset", "interruption", "handoff"}
 
@@ -333,6 +337,8 @@ class IPhoneService:
         self.cover_dirs: list[Path] = []
         # The desktop app (WebAppApi): reading, study and statistics endpoints.
         self.api: Any = None
+        # Pudge without a window is not napped while a phone uses it.
+        self.activity = PhoneActivity()
         from .iphone_media import IPhoneMedia
 
         self.media = IPhoneMedia(self)
@@ -456,7 +462,7 @@ class IPhoneService:
                 "DELETE FROM iphone_listen_marks WHERE observed<?", (cutoff,)
             ).rowcount
             conn.execute("DELETE FROM iphone_prepare_requests WHERE requested<?", (now - 86_400_000,))
-        for operation in [key for key, start in self.device_handoffs.items() if now - start > 3600_000]:
+        for operation in [key for key, start in list(self.device_handoffs.items()) if now - start > 3600_000]:
             self.device_handoffs.pop(operation, None)
         return removed
 
@@ -591,11 +597,16 @@ class IPhoneService:
             "deviceId": device,
             "serverId": self.server_id,
         }
-        with self.lock, self.db.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT * FROM iphone_invites WHERE hash=?", (invitation_hash,)).fetchone()
+        find = "SELECT * FROM iphone_invites WHERE hash=?"
+        with self.db.connect() as conn:
+            # Read first: anyone on the Wi-Fi can send this, and a guess never takes the library's
+            # write lock (nor does the phone asking again whether it was allowed).
+            row = conn.execute(find, (invitation_hash,)).fetchone()
             if row is None:
                 raise PairingRefused("Unknown pairing code. Show a new code on the Mac.")
+            if not row["device"]:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(find, (invitation_hash,)).fetchone()
             previous = conn.execute("SELECT * FROM iphone_devices WHERE id=?", (device,)).fetchone()
             if row["device"]:
                 if row["device"] != device or row["attempt"] != attempt:
@@ -608,6 +619,10 @@ class IPhoneService:
                     return pending
                 if previous is None or previous["revoked"]:
                     raise PermissionError("Device revoked")
+                if row["expires"] + _TOKEN_GRACE_MS < now_ms():
+                    # The phone has its token since the moment it was allowed (it asks every
+                    # second): a code seen later (a photo of it) gives none.
+                    raise PairingRefused("The pairing code expired. Show a new code on the Mac.")
             else:
                 if row["cancelled"] or row["expires"] < now_ms():
                     raise PairingRefused("The pairing code expired. Show a new code on the Mac.")
@@ -744,7 +759,7 @@ class IPhoneService:
             try:
                 push("devices", {"at": now_ms()})
             except Exception:  # noqa: BLE001 - an icon refresh never fails a phone request
-                pass
+                log_ignored()
 
     def register_manifest(self, manifest: dict[str, Any], *, book_id: int | None = None) -> None:
         validate_manifest(manifest)
@@ -1266,6 +1281,7 @@ class IPhoneService:
                 ):
                     playing = "mac"
             except Exception:  # noqa: BLE001 - liveness is advisory only
+                log_ignored()
                 playing = None
         elif self.playing_elsewhere(state, "mac"):
             playing = selected["deviceId"]
@@ -1548,6 +1564,8 @@ class IPhoneService:
                 # on the phone's clock.
                 previous = selected
                 selected = {**checkpoint, "receivedAt": now_ms()}
+                # Those of an older edition cannot be chosen any more (resolve_progress).
+                conflicts = [item for item in conflicts if item.get("editionId") == manifest["editionId"]]
                 # This device's older candidates are behind its place now, and so are those
                 # of the device whose place this replaces (they came back as "Different
                 # position on iPhone" once another device saved).
@@ -1924,7 +1942,10 @@ class IPhoneService:
                     if linked is not None:
                         manifest["lightNovelId"] = linked
                 self.register_manifest(manifest, book_id=book["id"])
-                if self.progress(asset)["selected"] is None:
+                selected = self.progress(asset)["selected"]
+                if selected is None or selected.get("editionId") != edition:
+                    # Of a new edition too (other files, or the same in another order) the place
+                    # is the Mac's, which moved with the files: the phone began it from the start.
                     self._record_mac_action(
                         asset, round(book["position"] * 1000), "finish" if book["finished"] else "pause"
                     )
@@ -2045,6 +2066,7 @@ class IPhoneService:
             except TypeError:
                 return dict(audio.book(int(book_id)))
         except Exception:  # noqa: BLE001 - metadata never blocks the catalog
+            log_ignored()
             return {}
 
     def _series_info(self, book_id: int) -> dict[str, Any]:
@@ -2069,6 +2091,7 @@ class IPhoneService:
                     (int(book_id),),
                 ).fetchone()
         except Exception:  # noqa: BLE001
+            log_ignored()
             return None
         return int(row["ln_book_id"]) if row is not None else None
 
@@ -2087,8 +2110,8 @@ class IPhoneService:
             if link is None:
                 return self._anime_read_along(int(book_id))
             ln_id = int(link["ln_book_id"])
-            path = Path(audio._alignment_path(ln_id, int(book_id)))
-            if not path.is_file():
+            path = read_along.alignment_file(audio, ln_id, int(book_id))
+            if path is None or not path.is_file():
                 return None
             stat = path.stat()
             try:
@@ -2100,6 +2123,7 @@ class IPhoneService:
                         (ln_id,),
                     ).fetchone()[0]
             except Exception:  # noqa: BLE001 - no reader cache yet
+                log_ignored()
                 parsed = 0
             key = f"readalong:v{read_along.DOCUMENT_VERSION}:{book_id}:{ln_id}:w{parsed}"
             with self.db.connect() as conn:
@@ -2140,6 +2164,7 @@ class IPhoneService:
                 )
             return result
         except Exception:  # noqa: BLE001 - read-along is optional; audio never depends on it
+            log_ignored()
             return None
 
     def _anime_read_along(self, book_id: int) -> dict[str, Any] | None:
@@ -2197,6 +2222,7 @@ class IPhoneService:
                 )
             return result
         except Exception:  # noqa: BLE001 - read-along is optional; audio never depends on it
+            log_ignored()
             return None
 
     _SENTENCE_END = read_along.SENTENCE_END
@@ -2248,6 +2274,7 @@ class IPhoneService:
             response.raise_for_status()
             data = response.content
         except Exception:  # noqa: BLE001 - offline Mac: no cover, catalog still works
+            log_ignored()
             failures[url] = time.monotonic()
             return None
         if not 0 < len(data) <= 10 * 1024 * 1024:

@@ -26,6 +26,18 @@ public struct StudyToken: Codable, Hashable {
         let index = (flags >> 7) & 15
         return index > 0 && index <= ReaderLook.wordStates.count ? ReaderLook.wordStates[index - 1] : nil
     }
+    /// In one of the user's decks (flags bits 11-12); nil when Jiten or jpdb did not say, or from older Macs.
+    public var inDeck: Bool? {
+        flags & StudyToken.deckKnownFlag != 0 ? flags & StudyToken.inDeckFlag != 0 : nil
+    }
+    static let deckKnownFlag = 1 << 11
+    static let inDeckFlag = 1 << 12
+    /// Jiten's frequency rank (flags bits 13-32); 0 when not known, or from older Macs.
+    public var rank: Int { (flags >> StudyToken.rankShift) & StudyToken.rankMask }
+    static let rankShift = 13
+    static let rankMask = (1 << 20) - 1
+    /// Added to a deck, not studied yet: nothing left to add.
+    public var isNewInDeck: Bool { inDeck == true && wordState == "new" }
     /// JitenMPV KnownState (0 New, 1 Young, 2 Mature, 3 Blacklisted, 4 Due, 5 Mastered, 6 Redundant, 7 Suspended).
     /// A due word is Due whatever else it is, as on the Mac (older Macs sent e.g. Mastered for a
     /// mastered-and-due word: its subtitle colour said Mastered while the reader said Due).
@@ -35,8 +47,11 @@ public struct StudyToken: Codable, Hashable {
         if encoded > 0 { return encoded - 1 }
         switch state { case 1: return 1; case 2: return 4; case 3: return flags & 4 != 0 ? 5 : 2; case 4: return 3; default: return 0 }
     }
+    /// The word with a fresher state; its rank stays when the new flags have none.
     public func with(state: Int, flags: Int) -> StudyToken {
-        StudyToken(start: start, end: end, wordId: wordId, readingIndex: readingIndex, state: state, flags: flags)
+        let ranks = StudyToken.rankMask << StudyToken.rankShift
+        return StudyToken(start: start, end: end, wordId: wordId, readingIndex: readingIndex, state: state,
+                          flags: flags & ranks == 0 ? flags | (self.flags & ranks) : flags)
     }
     public init(from decoder: Decoder) throws {
         var row = try decoder.unkeyedContainer()
@@ -211,19 +226,19 @@ public struct LightNovelItem: Codable, Hashable, Identifiable {
     public let title: String
     public let volume: Int?
     public let chapters: Int
-    public let chapter: Int
-    public let offset: Double
-    public let finished: Bool
+    public internal(set) var chapter: Int
+    public internal(set) var offset: Double
+    public internal(set) var finished: Bool
     public let hasCover: Bool
     public let hasAudio: Bool
-    public let updatedAt: Double
+    public internal(set) var updatedAt: Double
     // Grouping as on the Mac (optional for older Macs).
     public let seriesKey: String?
     public let seriesTitle: String?
     public let franchiseKey: String?
     public let franchiseTitle: String?
     public let franchiseOrder: Int?
-    public let progress: Double?
+    public internal(set) var progress: Double?
     /// Characters of the volume and its AniList year (the Mac card's chips; absent from older Macs).
     public let characters: Int?
     public let year: Int?
@@ -317,11 +332,11 @@ public struct MangaItem: Codable, Hashable, Identifiable {
     public let id: Int
     public let title: String
     public let pages: Int
-    public let position: Int
-    public let readPages: Int
+    public internal(set) var position: Int
+    public internal(set) var readPages: Int
     public let rightToLeft: Bool
     public let ocrPages: Int
-    public let updatedAt: Double
+    public internal(set) var updatedAt: Double
     public let seriesKey: String?
     public let seriesTitle: String?
     public let volume: Int?
@@ -386,18 +401,28 @@ public struct EpisodeItem: Codable, Hashable, Identifiable {
     public let qualities: [VideoQualityOption]?
     /// The Mac's mpv delay for this subtitle (ms, + later); absent from older Macs.
     public let subtitleDelayMs: Int?
+    /// Which subtitle the Mac has (a token): sent back with a timing set here, so a timing set
+    /// for a subtitle the Mac replaced meanwhile stays on this device. Absent from older Macs.
+    public let subtitleSource: String?
     /// Detected opening/ending of the file (the Skip button); absent from older Macs.
     public let skipSegments: [SkipSegment]?
+    /// The second episode of a file with two ("01-02"); nil: one episode.
+    public let numberEnd: Int?
+    public var lastNumber: Int { max(number, numberEnd ?? number) }
+    /// "4", or "1–2" for a file with two episodes.
+    public var label: String { EpisodeNumbers.label(number, end: numberEnd) }
     /// An episode kept on the device that the Mac no longer lists (the Watch list builds these
     /// on every redraw: no JSON round trip, nothing that can trap).
     public init(id: Int, mediaId: Int, number: Int, title: String, episodeTitle: String, watched: Bool,
                 position: Double, duration: Double, prepared: Bool, preparing: Bool,
                 subtitleRevision: String? = nil, subtitleNotAligned: Bool? = nil, qualities: [VideoQualityOption]? = nil,
-                subtitleDelayMs: Int? = nil, skipSegments: [SkipSegment]? = nil) {
+                subtitleDelayMs: Int? = nil, skipSegments: [SkipSegment]? = nil, subtitleSource: String? = nil,
+                numberEnd: Int? = nil) {
+        self.numberEnd = numberEnd
         self.id = id; self.mediaId = mediaId; self.number = number; self.title = title; self.episodeTitle = episodeTitle
         self.watched = watched; self.position = position; self.duration = duration; self.prepared = prepared; self.preparing = preparing
         self.subtitleRevision = subtitleRevision; self.subtitleNotAligned = subtitleNotAligned; self.qualities = qualities
-        self.subtitleDelayMs = subtitleDelayMs; self.skipSegments = skipSegments
+        self.subtitleDelayMs = subtitleDelayMs; self.skipSegments = skipSegments; self.subtitleSource = subtitleSource
     }
 }
 
@@ -560,8 +585,10 @@ public struct StudyActionResult: Codable {
     /// The word's state after the grade or add, `[wordId, readingIndex, state, flags]`; nil from
     /// older Macs or when Jiten's answer was not fresh (the phone then asks for it).
     public let row: StudyStateRow?
-    public init(ok: Bool, outcome: String, message: String, row: StudyStateRow? = nil) {
-        self.ok = ok; self.outcome = outcome; self.message = message; self.row = row
+    /// Nothing reached Jiten (its rate limit, an outage): it may go later. nil from older Macs.
+    public let later: Bool?
+    public init(ok: Bool, outcome: String, message: String, row: StudyStateRow? = nil, later: Bool? = nil) {
+        self.ok = ok; self.outcome = outcome; self.message = message; self.row = row; self.later = later
     }
 }
 
@@ -633,7 +660,7 @@ public struct MacHomeShelves: Codable, Hashable {
 
 /// One word style from the user's JitenMPV theme (mpv units: sizes relative to `fontSize`).
 public struct JitenWordStyle: Codable, Hashable {
-    public let text: String
+    public var text: String
     public let outline: String
     public let outlineSize: Double
     public let opacity: Int?
@@ -711,6 +738,12 @@ public enum Shelves {
 
 // MARK: Review gate before an episode
 
+/// Another word of the review written like the card's (節 as せつ and as ふし).
+public struct GateConfusable: Codable, Hashable, Sendable {
+    public let reading: String
+    public let meaning: String
+}
+
 public struct GateCard: Codable, Hashable, Identifiable, Sendable {
     public let wordId: Int
     public let readingIndex: Int
@@ -719,6 +752,10 @@ public struct GateCard: Codable, Hashable, Identifiable, Sendable {
     public let meanings: [String]
     public let sentence: String
     public let frequencyRank: Int?
+    /// "Don't confuse with", as on the Mac's card; absent from older Macs.
+    public let dontConfuse: [GateConfusable]?
+    /// Jiten's other readings of the spelling; absent from older Macs.
+    public let confusableReadings: [String]?
     public var id: String { "\(wordId):\(readingIndex)" }
 }
 

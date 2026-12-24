@@ -335,7 +335,7 @@ def test_transient_speech_verification_stops_after_three_jobs(tmp_path, monkeypa
                 "",
             )
 
-    monkeypatch.setattr("pudge.manager.subprocess.Popen", TimeoutProcess)
+    monkeypatch.setattr("pudge.prepare_worker.subprocess.Popen", TimeoutProcess)
     for want_state in ("pending", "pending", "needs_action"):
         assert manager.process_subtitle_jobs(limit=1) == 0
         job = manager.db.subtitle_jobs()[0]
@@ -383,7 +383,6 @@ def test_missing_speech_verification_can_offer_identified_raw_source(tmp_path, m
             },
         ),
     )
-    monkeypatch.setattr("pudge.cli._sync_one", lambda *a, **k: (source, failure))
     args = build_parser().parse_args(["--prepare-only", "--offline", str(video)])
     assert process_video(video, args, config, None) == 4
     stdout = capsys.readouterr().out

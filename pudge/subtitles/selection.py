@@ -12,18 +12,24 @@ def upgrade_is_better(
     *,
     minimum_gain: float,
 ) -> tuple[bool, str]:
-    """Compare final prepared quality, never the candidate filename alone."""
+    """Compare how well the lines sit, never what the files are called.
+
+    The identity part of the score (name, Jimaku entry: up to 25 points) says nothing about the
+    timing, and the results of some versions lack it: a right new file (63 points) did not replace
+    an old one with minutes of lines off (85)."""
+
+    def timing_score(quality: Mapping[str, Any]) -> float:
+        return float(quality.get("score") or 0.0) - float(quality.get("identity_score") or 0.0)
+
     if not candidate or not bool(candidate.get("accepted")):
         return False, "candidate quality gate failed"
-    candidate_score = float(candidate.get("score") or 0.0)
     candidate_rank = _CONFIDENCE_RANK.get(str(candidate.get("confidence") or "unknown"), 0)
     if not previous:
         return True, "first measured subtitle quality"
-    previous_score = float(previous.get("score") or 0.0)
     previous_rank = _CONFIDENCE_RANK.get(str(previous.get("confidence") or "unknown"), 0)
     if candidate_rank < previous_rank:
         return False, "alignment confidence would decrease"
-    gain = candidate_score - previous_score
+    gain = timing_score(candidate) - timing_score(previous)
     if candidate_rank > previous_rank and gain >= 0:
         return True, f"confidence improved; quality +{gain:.1f}"
     if gain >= max(0.0, float(minimum_gain)):

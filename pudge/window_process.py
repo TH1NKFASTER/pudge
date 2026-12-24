@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import logging
 import os
 import secrets
 import socket
@@ -47,6 +48,8 @@ import sys
 import threading
 import time
 from typing import Any, Callable
+
+from .logging_utils import ForwardedLog, log_ignored
 
 FD_ENV = "PUDGE_WINDOW_FD"
 # ``Pudge.app/Contents/MacOS/<launcher> --pudge-window-process``: app_entry runs this module
@@ -194,7 +197,7 @@ class Channel:
             try:
                 callback()
             except Exception:  # noqa: BLE001 - closing must finish
-                pass
+                log_ignored()
 
     # ------------------------------------------------------------------ receiving
     def _read_exact(self, size: int) -> bytes | None:
@@ -250,7 +253,7 @@ class Channel:
             try:
                 self._on_note(str(message.get("op") or ""), message.get("a"))
             except Exception:  # noqa: BLE001 - one bad note must not end the channel
-                pass
+                log_ignored()
 
     def _answer(self, message: dict[str, Any]) -> None:
         ident = message.get("id")
@@ -269,7 +272,7 @@ class Channel:
                     try:
                         callback(str(message.get("op") or ""), message.get("a"), size)
                     except Exception:  # noqa: BLE001 - statistics only
-                        pass
+                        log_ignored()
                 return
         except Exception as exc:  # noqa: BLE001 - the error goes back to the caller
             answer = {"t": "res", "id": ident, "ok": False, "n": type(exc).__name__, "e": str(exc)}
@@ -307,6 +310,7 @@ def bundle_launcher(bundle_path: str | None = None, executable: str | None = Non
             bundle_path = str(bundle.bundlePath() or "")
             executable = str(bundle.executablePath() or "")
         except Exception:  # noqa: BLE001 - no Cocoa: no bundle
+            log_ignored()
             return ""
     if not bundle_path.endswith(".app") or not executable:
         return ""
@@ -608,7 +612,7 @@ class WindowProcessHost:
             try:
                 getattr(process, method)()
             except Exception:  # noqa: BLE001 - gone already
-                pass
+                log_ignored()
         channel.close()
 
     def stop(self, reason: str = "closed", timeout: float = STOP_TIMEOUT_SECONDS) -> bool:
@@ -646,12 +650,14 @@ class WindowProcessHost:
         try:
             process.wait(timeout=timeout)
         except Exception:  # noqa: BLE001 - it did not end in time
+            log_ignored()
             for method in ("terminate", "kill"):
                 try:
                     getattr(process, method)()
                     process.wait(timeout=2.0)
                     break
                 except Exception:  # noqa: BLE001
+                    log_ignored()
                     continue
         if channel is not None:
             channel.close()
@@ -732,12 +738,13 @@ class WindowProcessHost:
         try:
             code = process.wait(timeout=STOP_TIMEOUT_SECONDS)
         except Exception:  # noqa: BLE001 - still running without its channel: end it
+            log_ignored()
             for method in ("kill",):
                 try:
                     getattr(process, method)()
                     code = process.wait(timeout=2.0)
                 except Exception:  # noqa: BLE001
-                    pass
+                    log_ignored()
         return code
 
     # ------------------------------------------------------------------ from the child
@@ -767,7 +774,9 @@ class WindowProcessHost:
         self.calls += 1
         # Called by name on the real API object, exactly like js_bridge's in-process functions.
         # BRIDGE_STATS counts it once answered (``_answered``: the frame's size, no second dump).
-        return getattr(self.api, name)(*params)
+        from .js_bridge import page_call
+
+        return page_call(self.api, name, params)
 
     def _handle_note(self, process: Any, op: str, args: Any) -> None:
         if op == "hello":
@@ -971,6 +980,7 @@ class _ChildWindow:
         try:
             _on_main_thread(on_main)
         except Exception:  # noqa: BLE001
+            log_ignored()
             release()
             return {"ok": False, "scheduled": False}
         return {"ok": True, "scheduled": True, **({"exited": True} if only_exit else {})}
@@ -1033,7 +1043,7 @@ class _ChildWindow:
             answer["rss_mb"] = round(rss_mb(), 1)
             answer["footprint_mb"] = round(footprint_mb(), 1)
         except Exception:  # noqa: BLE001 - diagnostics only
-            pass
+            log_ignored()
         return answer
 
     def _handle_note(self, op: str, args: Any) -> None:
@@ -1130,7 +1140,7 @@ class _ChildWindow:
                 if self.window is not None:
                     self.window.destroy()
             except Exception:  # noqa: BLE001
-                pass
+                log_ignored()
         # A window that does not close (a modal sheet, a stuck WebKit) must not keep the process.
         timer = threading.Timer(STOP_TIMEOUT_SECONDS, lambda: os._exit(0))
         timer.daemon = True
@@ -1188,6 +1198,7 @@ class _ChildWindow:
         try:
             reply(bool(accept))
         except Exception:  # noqa: BLE001 - the exit timer still ends the process
+            log_ignored()
             return False
         return True
 
@@ -1199,6 +1210,7 @@ class _ChildWindow:
         try:
             self.window.hide()
         except Exception:  # noqa: BLE001
+            log_ignored()
             return True
         self.hidden = True
         self.channel.notify("event", {"name": "hidden"})
@@ -1227,6 +1239,7 @@ class _ChildWindow:
 
             reply_modes = [NSModalPanelRunLoopMode, NSDefaultRunLoopMode]
         except Exception:  # noqa: BLE001
+            log_ignored()
             reply_modes = ["NSModalPanelRunLoopMode", "kCFRunLoopDefaultMode"]
         child = self
 
@@ -1265,10 +1278,13 @@ class _ChildWindow:
                 describe_window=lambda: describe_native_window(getattr(self.window, "native", None)),
             )
         except Exception:  # noqa: BLE001 - cosmetics
-            pass
+            log_ignored()
 
     # ------------------------------------------------------------------ run
     def run(self) -> int:
+        forwarded = logging.getLogger("pudge")
+        forwarded.setLevel(logging.INFO)
+        forwarded.addHandler(ForwardedLog(self.log))
         self.channel.start()
         self.channel.notify("hello", {"token": self.token, "pid": os.getpid()})
         self.token = ""
@@ -1304,7 +1320,7 @@ class _ChildWindow:
             bye["rss_mb"] = round(rss_mb(), 1)
             bye["footprint_mb"] = round(footprint_mb(), 1)
         except Exception:  # noqa: BLE001
-            pass
+            log_ignored()
         self.channel.notify("bye", bye)
         self.channel.close()
         return 0
@@ -1323,7 +1339,7 @@ def _note_deliberate_activation() -> None:
 
         note_deliberate_activation()
     except Exception:  # noqa: BLE001
-        pass
+        log_ignored()
 
 
 def _on_main_thread(function: Callable[[], None]) -> None:
@@ -1346,7 +1362,7 @@ def _become_accessory() -> None:
         NSProcessInfo.processInfo().setProcessName_("Pudge Window")
         NSApplication.sharedApplication().setActivationPolicy_(NSApplicationActivationPolicyAccessory)
     except Exception:  # noqa: BLE001 - cosmetics
-        pass
+        log_ignored()
 
 
 _APP_NAME = "Pudge"
@@ -1377,7 +1393,7 @@ def _become_window_app() -> None:
             if image is not None:
                 application.setApplicationIconImage_(image)
     except Exception:  # noqa: BLE001 - cosmetics
-        pass
+        log_ignored()
 
 
 def background_launch_once() -> bool:
@@ -1407,7 +1423,7 @@ def _after_loop_starts(function: Callable[[], Any]) -> None:
 
         AppHelper.callAfter(function)
     except Exception:  # noqa: BLE001 - cosmetics
-        pass
+        log_ignored()
 
 
 def _fourcc(code: str) -> int:
@@ -1433,6 +1449,7 @@ def _quit_for_logout() -> bool:
         reason = event.attributeDescriptorForKeyword_(_fourcc("why?"))
         return quit_reason_is_logout(None if reason is None else int(reason.enumCodeValue()))
     except Exception:  # noqa: BLE001 - unknown: an ordinary quit
+        log_ignored()
         return False
 
 
@@ -1448,6 +1465,7 @@ def bundle_has_own_icon(bundle_path: str | None = None) -> bool:
 
             bundle_path = str(NSBundle.mainBundle().bundlePath() or "")
         except Exception:  # noqa: BLE001 - no Cocoa: no bundle
+            log_ignored()
             return False
     if not str(bundle_path).endswith(".app"):
         return False
@@ -1556,6 +1574,7 @@ def install_main_menu(app_name: str, *, view_menu: bool = False) -> bool:
             application.setWindowsMenu_(windows)
         return True
     except Exception:  # noqa: BLE001 - the app works without a menu bar
+        log_ignored()
         return False
 
 

@@ -14,6 +14,8 @@ import sys
 import threading
 from typing import Any, Callable
 
+from .logging_utils import log_ignored
+
 CMD = 0x0100
 SHIFT = 0x0200
 OPTION = 0x0800
@@ -147,7 +149,7 @@ class CarbonHotKeys:
                 try:
                     callback()
                 except Exception:
-                    pass
+                    log_ignored()
             return 0
 
         self._handler = handler_type(pressed)  # kept alive for the process lifetime

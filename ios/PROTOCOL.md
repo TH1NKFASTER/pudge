@@ -35,6 +35,21 @@ phone side is `ios/Pudge/App/PudgeModel.swift`, `ios/Pudge/Networking/MacConnect
   After no answer it asks again after 5 s, 15 s, then every 60 s (at once after a network change,
   in the foreground, on pull to refresh; a check begun before that is not counted), so its
   screens never wait for an absent Mac.
+- **Past the router** (capability `direct-link`, a Mac with Wi-Fi; `pudge/iphone_direct.py`,
+  `PudgeCore/DirectLink.swift`): over the router a file is on the air twice. `POST /api/v2/direct
+  {}` → `{name, type, port}` opens a second listener with the same certificate that takes
+  connections over peer-to-peer Wi-Fi (`awdl0`) only and serves only the two `…/content` routes
+  below; Bonjour advertises it there as `name` of `type` (`_pudge-direct._tcp`, a random name each
+  time). It closes 90 s after its last request. The phone asks for it when a download over the
+  router runs at less than 8 MB/s, goes on there from the bytes it has, and comes back when the
+  link is lost or gives no more than the router did. It reaches as far as one room, and not to a
+  locked device (measured: 42 MB/s beside the Mac, 10 at 5 m, 0.3-0.7 over a 2.4 GHz router).
+  With another app in front it stays: audiobooks and volumes go on there while iOS lets Pudge run
+  (about 25 s; 248 MB in 11 s), an audiobook with iOS downloading it beside that. The files of an
+  audiobook come one after another over one connection (`DirectConnection`): a new one takes 2-3 s
+  while Pudge is away.
+- **Kept connections**: the Mac closes a connection 5 s after its last answer and says
+  `Keep-Alive: timeout=3`, so the phone opens a new one instead of using it in that moment.
 
 ## Pairing
 
@@ -65,12 +80,13 @@ Audiobooks:
 | --- | --- |
 | `GET /api/v2/catalog` | Every book's manifest; `errors`, `preparing` (ask again shortly). |
 | `GET /api/v2/catalog?lazy=1` | Manifests of books already prepared; the rest under `pending` (`assetId`, `title`, `durationMs`, `seriesTitle`, `volume`, `needsPreparation`). Capability `lazy-catalog`. |
-| `POST /api/v2/assets/prepare` `{assetId}` | Prepare one book first (hash, convert FLAC/Opus/Ogg to AAC): `{"status": "ready", "manifest"}`, `preparing` or `failed`. |
+| `POST /api/v2/assets/prepare` `{assetId}` | Prepare one book first (hash, convert FLAC/Opus/Ogg to AAC): `{"status": "ready", "manifest"}`, `preparing` (ask again) or `failed`. Sent by Download on a `pending` book; the phone keeps the wish until the book is ready, then downloads it by itself. |
 | `GET /api/v2/assets/<asset>/manifest` | One manifest. |
 | `GET /api/v2/assets/<asset>/progress` | Position state (below), plus `playingOn`, `playingOnName`, `deviceNames`. |
 | `GET /api/v2/assets/<asset>/bookmarks` | `{items: [bookmark]}` (the Mac's own bookmarks included). |
 | `POST /api/v2/sync/state` `{assets: [...], since?}` | Progress and bookmarks of up to 1000 books in one answer: `{revision, unchanged, items: [{assetId, progress, bookmarks}]}`; with `since` equal to the current `revision`, `unchanged: true` and no items. Capability `state-batch`. |
-| `GET /api/v2/resources/<resource>/content?sha256=` | The bytes (single `Range` supported; `ETag` = SHA-256, the same after a Mac restart; `If-Range` other than that ETag gets the whole file with 200). Episode and reading downloads resume a cut transfer with `Range: bytes=<have>-` + `If-Range`. |
+| `GET /api/v2/resources/<resource>/content?sha256=` | The bytes (single `Range` supported; `ETag` = SHA-256, the same after a Mac restart; `If-Range` other than that ETag gets the whole file with 200). Episode and reading downloads resume a cut transfer with `Range: bytes=<have>-` + `If-Range`. With `&from=<byte>` (capability `resource-rest`) the file from that byte on is answered as a file of its own: `ETag` `"<sha256>-<byte>"`, `Content-Length` and ranges counted from there. A download iOS carries on while Pudge is not in front (background URLSession) asks for its rest this way: iOS resumes it with ranges of its own. |
+| `GET /api/v2/media/episodes/<id>/content?quality=` | The episode's copy (as `resources/<resource>/content`: ranges, `ETag` = its SHA-256), prepared first when there is none: the answer waits for that (minutes for a copy that is encoded). `&from=<byte>&sha256=<edition>`: the rest of a part of this edition (409 when the Mac's copy is another one). `&place=<n>`: of those a device waits for, one is sent at a time and one prepared, the smallest place first. Capability `episode-content`: iOS downloads the queue behind the current episode this way without waking the app in between. |
 | `POST /api/v2/checkpoints` | A position checkpoint (below) → receipt. |
 | `POST /api/v2/progress/resolve` `{assetId, expectedRevision, checkpointId}` | Choose one conflict candidate for every device. |
 | `POST /api/v2/bookmarks` | A bookmark event → receipt. |
@@ -98,19 +114,33 @@ Reading, video, study and statistics are under `/api/v2/media/…` (`ln`, `ln/<i
 `anime`, `planning`, `cover/<kind>/<id>`, `ln-image/<name>`, `streams/<id>/keepalive|close`, `reader`, `subtitle-look`, `study/…`, `stats`,
 `grammar/…`). A refused media request is HTTP 422 `{"error": "<readable reason>"}`; an unknown one 404.
 
+A word's `flags` (tokens and state rows): bit 0 furigana, bit 1 marked, bit 2 mature, bits 3-6
+JitenMPV's state + 1, bits 7-10 the reader's word state + 1, bit 11 the provider said whether the
+word is in one of the user's decks, bit 12 it is, bits 13-32 the word's frequency rank (0 = unknown
+everywhere; unknown bits are ignored; a state row without a rank leaves the one the text has).
+
+Adding a word: `study/action` (`action: "add"`) also takes `surface` (the word as written in
+`sentence`), `recheck` (an add that may have gone through before: the Mac reads the word's decks
+first) and `clip` (`{episodeId, startMs, endMs, atMs}`, a subtitle line's place in its episode): the
+Mac cuts the frame and the line's audio with ffmpeg and puts them on the word's Jiten card (Jiten+)
+behind the answer. A failed answer with `later: true` reached nobody and may be sent again. Without
+the Mac the phone adds the word at Jiten or jpdb itself (its key), or keeps it until it is online;
+`POST study/clip` (`{wordId, readingIndex, clip}` → `{ok, state, message}`, `state`: `done`,
+`skipped`, `later`) then brings the frame and audio of a word added so.
+
 Study without the Mac: `study/options` says whose word IDs the Mac's texts carry (`namespace`:
 `jiten`, or `jpdb` with jpdb chosen and set up: its `vid`/`sid`); `study/word`, `study/words`,
 `study/states` and `study/action` use that provider. While the Mac cannot be reached, a key saved
 in the phone's Settings (its Keychain, never sent to the Mac) sends a tapped word's lookup and its
 grade to Jiten or jpdb itself; `POST study/direct` (`grades: [{provider, wordId, readingIndex,
 grade, outcome, at, attemptId}]` → `accepted`) tells the Mac of those grades when it answers again:
-it forgets its cached state of the words and sends nothing a second time (`at` in seconds). Adding
-to a deck and splitting new text into words still need the Mac. The Mac's own key can be copied to
-the phone: `study/options` lists `macKeys` (provider → a fingerprint, "" without a key) and
-`POST study/key` (`{provider}` → `{provider, key, fingerprint}`, never logged) hands it over the
-paired connection; the phone copies it once per launch when it has none of its own, or when the
-Mac's fingerprint changed (a key typed or removed on the phone stays so). Revoking a device on the
-Mac does not take a copied key off it: replace the key at the provider when a phone is lost.
+it forgets its cached state of the words and sends nothing a second time (`at` in seconds; a word
+added so has the grade `add`). Splitting new text into words still needs the Mac. The Mac's own key
+can be copied to the phone: `study/options` lists `macKeys` (provider → a fingerprint, "" without a
+key) and `POST study/key` (`{provider}` → `{provider, key, fingerprint}`, never logged) hands it over
+the paired connection; the phone copies it once per launch when it has none of its own, or when the
+Mac's fingerprint changed (a key typed or removed on the phone stays so). Revoking a device on the Mac
+does not take a copied key off it: replace the key at the provider when a phone is lost.
 
 ## Episodes: one copy each, subtitle timing, Skip opening/ending
 
@@ -123,9 +153,10 @@ Mac does not take a copied key off it: replace the key at the provider when a ph
   (`database.preferred_copy`: the file on disk next to more of the title's episodes, then the
   newest row). The other id still answers (a phone that downloaded it keeps it); the phone keeps one
   item per number too and does not download a second copy of an episode it has or is downloading.
-- Each item may carry `subtitleDelayMs` (mpv's z/x delay for that subtitle, + later; 0: none) and
-  `skipSegments: [{kind: "intro"|"outro", start, end}]` (seconds; the Mac's detected OP/ED, empty
-  with Skip opening/ending off). Older phones ignore both; older Macs leave them out.
+- Each item may carry `subtitleDelayMs` (mpv's z/x delay for that subtitle, + later; 0: none),
+  `subtitleSource` (a token of the Mac's subtitle: its file's content, or the embedded track of that
+  video file) and `skipSegments: [{kind: "intro"|"outro", start, end}]` (seconds; the Mac's detected
+  OP/ED, empty with Skip opening/ending off). Older phones ignore them; older Macs leave them out.
 - `POST media/episodes/<id>/position {seconds, duration, observedAt, sentAt, ranges?}` is sent while
   the player plays (every 15 s, on pause, after a seek, on close and when the app goes to the
   background; kept on the phone while the Mac is away, the newest place by `observedAt` wins). The
@@ -134,10 +165,19 @@ Mac does not take a copied key off it: replace the key at the provider when a ph
   (`pudge/watch_coverage.py`, overlaps once): when the union reaches the usual rule (65 %, ≥ 3 min)
   and some device reached the end (85 % on the phone, mpv's watched point), the episode counts like
   a watch (AniList, schedule, cleanup), once; the answer is then `{"ok": true, "counted": true}`.
-  mpv's own count and `episodes/<id>/watched` use the same union.
-- `POST media/episodes/<id>/subtitle-delay {ms}` keeps the phone's timing as mpv's delay for the
-  same subtitle (the next mpv launch starts with it); 0 forgets it. The phone keeps its timing per
-  episode and sends it later when the Mac is away; an older Mac (404) keeps it phone-only.
+  mpv's own count and `episodes/<id>/watched` use the same union. Of a file with two episodes the
+  first one counts with a place past its end, when 65 % of it was played.
+- `GET media/anime` carries `resets: {"<mediaId>": seconds}`, when the progress of a title was last
+  reset on the Mac: the phone forgets its watched marks and played parts from before then, so the
+  next watch counts again. `episodes/<id>/watched` has the time it counted on the phone
+  (`observedAt`, `sentAt`); one from before a reset is answered `outcome: "reset"` and not counted.
+- `POST media/episodes/<id>/subtitle-delay {ms, source?}` keeps the phone's timing as mpv's delay
+  for the same subtitle (the next mpv launch starts with it); 0 forgets it. The phone keeps its
+  timing per episode with the `subtitleSource` it was set for and sends it later when the Mac is
+  away; a timing for a subtitle the Mac replaced meanwhile is refused (422) and stays phone-only,
+  as with an older Mac (404). Without `source` (older phones) the timing is taken as it is. An mpv
+  save sends its delay as a change only after z/x (`--playback-sub-delay-changed`): the delay it
+  merely repeats leaves a timing set on the phone meanwhile in place.
 - The player shows Skip opening / Skip ending as mpv does: during the first 5 s of a segment (and
   while the controls are shown inside it); a tap seeks to its end. Downloaded episodes keep the
   segments for offline playback. No automatic skipping (the Mac has none).
@@ -199,7 +239,9 @@ optional `cover`, `readAlong` (`readalong.json`, ≤ 50 MB), `seriesTitle`, `vol
 `lightNovelId`. A resource ID is derived from the SHA-256 of its bytes; the Mac serves it from
 wherever those bytes are now (a moved folder keeps working). The phone stores manifests by
 `assetId:editionId`; after a complete catalog it marks the Mac's books no longer listed as
-"older edition" or "removed on the Mac" (shown only while downloaded).
+"older edition" or "removed on the Mac" (shown only while downloaded, and only while it has a file
+that no downloaded book of the Mac has). The place of a book goes over to its new edition: the Mac
+saves its own there when it makes the manifest.
 
 ## Positions (checkpoints)
 
@@ -259,8 +301,11 @@ text), `char` (characters from the chapter start), `kind` (`manual` or `auto`), 
   and gets the first answer with `duplicate: true`. A volume deleted on the Mac is HTTP 422
   (dropped), 503 is "later", and 404 (an older Mac) ends the phone's queue for that Mac.
 - `POST media/ln/<id>/position {finished: true, finishOnly: true}` (capability `ln-finish`) marks a
-  volume read (a finished audiobook's "Mark light novel read") without touching its place or
-  marker; an older Mac gets the list's place with `observedAt` 1.
+  volume read (the reader's Finish volume, a finished audiobook's "Mark light novel read")
+  without touching its place or marker; an older Mac gets the place with `observedAt` 1. The
+  phone keeps it until the Mac took it (409/422: dropped) and sends it with the queued places.
+- A place of a volume read from the Mac (not downloaded) that got no answer, or HTTP 5xx, waits
+  on the phone like a removed download's and is sent with its `observedAt`.
 - `POST media/ln/<id>/position` may add `paragraph` (the paragraph at the top): the place moves
   the marker as `auto` and the answer carries `marker`. Without `paragraph` (older apps) the
   marker moves by the paragraph of `offset` and the answer is unchanged.

@@ -51,6 +51,20 @@ def test_the_review_pool_counts_and_a_word_never_names_itself() -> None:
     assert front_spelling({"wordText": "節[せつ]"}) == "節"
 
 
+def test_the_phones_review_cards_name_them_too() -> None:
+    """Sent and shown on the iPhone's review cards as well, before the answer: they had neither
+    the review's other words written alike nor Jiten's other readings."""
+    from pudge.iphone_media import IPhoneMedia
+
+    setsu, _fushi, neko = annotate(
+        [{**SETSU, "confusableReadings": ["ふし", " ", "ふし", "よ"]}, FUSHI, NEKO]
+    )
+    card = IPhoneMedia._gate_card(setsu)
+    assert card["dontConfuse"] == [{"reading": "ふし", "meaning": "joint; knot; knuckle"}]
+    assert card["confusableReadings"] == ["ふし", "よ"]
+    assert (IPhoneMedia._gate_card(neko)["dontConfuse"], card["word"]) == ([], "節")
+
+
 class _TwinService(FakeStudyService):
     def __init__(self) -> None:
         super().__init__()

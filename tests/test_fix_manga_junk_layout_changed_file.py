@@ -116,3 +116,43 @@ def test_volume_imported_without_junk_is_never_converted(tmp_path: Path) -> None
     shutil.copy2(cbz, moved)
     relinked = service.relink_book(book_id, moved)
     assert (relinked["page_count"], relinked["position"]) == (5, 4)
+
+
+def _plain_cbz(path: Path, pages: int) -> Path:
+    with zipfile.ZipFile(path, "w") as archive:
+        for number in range(1, pages + 1):
+            archive.writestr(f"{number:03d}.jpg", _jpeg(20 + number))
+    return path
+
+
+def test_a_cbz_replaced_by_another_file_gets_its_pages_and_loses_the_old_text(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    source = _plain_cbz(tmp_path / "volume.cbz", 8)
+    book_id = int(service.import_file(source)["id"])
+    with service.db.connect() as conn:
+        conn.execute("UPDATE manga_books SET position=6,read_pages=7 WHERE id=?", (book_id,))
+        conn.execute(
+            "INSERT INTO manga_ocr_cache(book_id,page_index,region_key,text,updated_at) VALUES(?,2,'x','old',0)",
+            (book_id,),
+        )
+    _plain_cbz(source, 5)
+    book = _book(service, book_id)
+    assert (book["page_count"], book["position"], book["read_pages"]) == (5, 4, 5)
+    with service.db.connect() as conn:
+        assert (
+            conn.execute("SELECT COUNT(*) FROM manga_ocr_cache WHERE book_id=?", (book_id,)).fetchone()[0]
+            == 0
+        )
+    # Written again with as many pages (a copy, another date): its text stays.
+    with service.db.connect() as conn:
+        conn.execute(
+            "INSERT INTO manga_ocr_cache(book_id,page_index,region_key,text,updated_at) VALUES(?,2,'x','new',0)",
+            (book_id,),
+        )
+    os.utime(source, (1, 1))
+    assert _book(service, book_id)["page_count"] == 5
+    with service.db.connect() as conn:
+        assert (
+            conn.execute("SELECT text FROM manga_ocr_cache WHERE book_id=?", (book_id,)).fetchone()[0]
+            == "new"
+        )

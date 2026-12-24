@@ -39,9 +39,8 @@ struct CatalogResponse: Decodable {
         skipped = left + (failed?.skipped ?? []) + (waiting?.skipped ?? [])
     }
 }
-/// A book of a lazy catalog the Mac prepares (hash, convert) only when asked to.
-/// A book in the Mac's lazy catalog (prepared for download on request); its cover comes with it
-/// (newer Macs) so it shows in its series with its picture.
+/// A book in the Mac's lazy catalog: the Mac prepares it (hash, convert) once its download is
+/// asked for. Its cover comes with it (newer Macs) so it shows in its series with its picture.
 struct PendingBook: Decodable, Identifiable, Hashable { let assetId: String; let title: String; let durationMs: Int64?; let seriesTitle: String?; let volume: Int?; let cover: CoverResource?; var id: String { assetId } }
 struct PrepareAnswer: Decodable { let status: String; let manifest: AudioManifest?; let error: String? }
 /// Progress and bookmarks of several books in one request (Mac capability "state-batch").
@@ -110,9 +109,16 @@ final class PudgeModel: ObservableObject {
     private var allBooks: [AudioManifest] = []
     /// Book id → "edition" (the Mac has a newer edition) or "removed" (LocalStore.retireMissing).
     @Published var retired: [String: String] = [:]
-    /// Books of a lazy catalog that the Mac prepares when asked ("Prepare on the Mac").
+    /// Books of a lazy catalog, not prepared on the Mac yet: it does that first when one is to
+    /// be downloaded.
     @Published var pendingBooks: [PendingBook] = []
-    @Published var preparingBooks = Set<String>()
+    /// Of those, the ones to download (kept over launches): each begins by itself once prepared.
+    @Published private(set) var wantedBooks = WantedBooks(UserDefaults.standard.stringArray(forKey: "pudge.wantedBooks") ?? []) {
+        didSet { UserDefaults.standard.set(wantedBooks.assets, forKey: "pudge.wantedBooks") }
+    }
+    /// Asked for on the Mac right now, and prepared there since the last catalog was asked for
+    /// (that one may still list them as not prepared).
+    private var askedBooks = Set<String>(), justPrepared = Set<String>()
     /// The last batched state answer (`since` of the next one) and when every book was last asked.
     private var stateRevision: String?
     private var fullStateAt = 0.0
@@ -155,7 +161,10 @@ final class PudgeModel: ObservableObject {
     }
     private var macNetworkReachable: Bool { onLocalNetwork || !macOnLAN }
     /// Settings → Connection and the screens' notes.
-    var macLink: MacLink { MacLink.evaluate(paired: paired != nil, localNetwork: macNetworkReachable, checked: macChecked, available: macAvailable) }
+    var macLink: MacLink {
+        MacLink.evaluate(paired: paired != nil, localNetwork: macNetworkReachable, checked: macChecked, available: macAvailable,
+                         otherCertificate: connection?.delegate.otherCertificate == true)
+    }
     /// The same without Wi-Fi for the lists' notes (MediaModel's static texts).
     private(set) static var noLocalNetwork = false
     /// "Mac unavailable · <what still works>"; without Wi-Fi the reason instead.
@@ -201,9 +210,16 @@ final class PudgeModel: ObservableObject {
     /// Reading, video, study and statistics (shares this connection).
     private(set) lazy var media: MediaModel = MediaModel(app: self)
     private var transferManager: TransferManager?
+    /// The way to the Mac past the router, for every download; audiobook files over it.
+    private(set) lazy var directLane = DirectLane(app: self)
+    private(set) var directAudio: DirectAudio?
+    /// The rest of episode and volume downloads while Pudge is not in front.
+    private(set) var backgroundTransfers: BackgroundTransfers?
     private var syncing = false
     /// Callers of syncAfterRunning waiting for the running sync to end.
     private var syncWaiters: [CheckedContinuation<Void, Never>] = []
+    /// The sync that begins once the running one ends (syncAfterRunning).
+    private var nextSync: Task<Void, Never>?
     private var lastSend = 0.0
     private var maintenance: Task<Void, Never>?
     /// What is downloaded here, reported to the Mac for its library (extension below).
@@ -251,9 +267,8 @@ final class PudgeModel: ObservableObject {
             if reason == "finish" || reason == "unfinish", let asset = self.player.book?.assetId {
                 self.finishedHere[asset] = reason == "finish"
             }
-            if reason != "periodic" || ProcessInfo.processInfo.systemUptime - self.lastSend >= 15 {
-                Task { await self.sync() }
-            }
+            if reason != "periodic" { Task { await self.syncAfterRunning() } }
+            else if ProcessInfo.processInfo.systemUptime - self.lastSend >= 15 { Task { await self.sync() } }
         }
         maintenance = Task { [weak self] in
             while !Task.isCancelled {
@@ -273,7 +288,13 @@ final class PudgeModel: ObservableObject {
             let reasons = try store.retiredReasons()
             if reasons != retired { retired = reasons }
             // Removed or replaced on the Mac: shown only while downloaded here (their Download failed for good).
-            let shown = allBooks.filter { retired[$0.id] == nil || (try? store.ready($0)) == true }
+            // Nor one whose files all belong to a downloaded book of the Mac (an older edition with
+            // them in another order): shown beside it, "Free up space" there took them from both.
+            let listed = allBooks.filter { retired[$0.id] == nil }
+            let shown = allBooks.filter { book in
+                retired[book.id] == nil || ((try? store.ready(book)) == true
+                    && !listed.contains { book.isPart(of: $0) && (try? store.ready($0)) == true })
+            }
             if shown != books { books = shown }
             var marks: [String: [Bookmark]] = bookmarks
             for book in books { marks[book.id] = try store.bookmarks(assetId: book.assetId).filter { $0.editionId == book.editionId } }
@@ -310,9 +331,20 @@ final class PudgeModel: ObservableObject {
         startChecksOver()
         updateNetworkNote()
         if let manager = transferManager, manager.pin == mac.certificateSHA256 { manager.updateConnection(client) }
-        else { transferManager?.onChange = nil; transferManager?.cancelAll(); transferManager?.invalidate(); transferManager = try TransferManager(store: store, connection: client) }
-        transferManager?.onChange = { [weak self] in self?.reloadLocal() }
-        transferManager?.onProgress = { [weak self] in self?.reloadTransfers() }
+        else {
+            directAudio?.stop(); directAudio = nil
+            transferManager?.onChange = nil; transferManager?.cancelAll(); transferManager?.invalidate()
+            let manager = try TransferManager(store: store, connection: client)
+            transferManager = manager; directAudio = DirectAudio(app: self, manager: manager)
+        }
+        transferManager?.onChange = { [weak self] in self?.reloadLocal(); self?.directAudio?.look() }
+        transferManager?.onProgress = { [weak self] in self?.reloadTransfers(); self?.directAudio?.look() }
+        if backgroundTransfers?.serverId != mac.serverId || backgroundTransfers?.pin != mac.certificateSHA256 {
+            backgroundTransfers?.invalidate()
+            // Made at once: iOS starts Pudge for downloads it finished and tells this session.
+            backgroundTransfers = try BackgroundTransfers(root: store.directory, connection: client)
+            PudgeAppDelegate.downloadsCarried = { [weak self] in self?.media.takeCarriedDownloads() }
+        }
         discovery.onAddress = { [weak self] address, numbers, named in
             guard let self, let saved = self.paired else { return }
             if saved.baseURL == address || (self.macAvailable && numbers.contains(saved.baseURL)) {
@@ -342,8 +374,11 @@ final class PudgeModel: ObservableObject {
                         // Only the service's addresses that answer as this Mac are kept (a spoofed
                         // announcement or a bridge/VPN address must not push the good ones out).
                         let checked = await self.verified(numbers, by: client)
+                        // Another Mac was paired meanwhile, or this one disconnected: its old
+                        // address (and token) must not come back.
+                        guard let now = self.paired, now.samePairing(as: saved) else { client.close(); return }
                         // The address it replaces stays known (probeMac asks it when this one stops answering).
-                        mac.knownAddresses = MacAddresses.remember(checked + [saved.baseURL], in: self.paired?.knownAddresses ?? [])
+                        mac.knownAddresses = MacAddresses.remember(checked + [saved.baseURL], in: now.knownAddresses ?? [])
                         // Existing background tasks keep their original request.
                         // Retries use the newly verified endpoint after recovery.
                         self.adopt(mac, client: client)
@@ -356,7 +391,7 @@ final class PudgeModel: ObservableObject {
                 }
                 // Macs advertise a name of their own per network now: another Pudge Mac on
                 // this network (its certificate is not the paired one) says nothing about ours.
-                if named { self.macAvailable = false }
+                if named, self.paired?.samePairing(as: saved) == true { self.macAvailable = false }
             }
         }
         discovery.start(serverId: mac.serverId)
@@ -387,6 +422,9 @@ final class PudgeModel: ObservableObject {
             }
             let mac = try await pairWithMac(payload)
             try KeychainStore.save("paired-mac", mac)
+            // The lists were asked for before there was a Mac: its first answer loads them, as
+            // after a reconnect (the Anime tab said "Mac unavailable" for up to 90 s).
+            macChecked = true
             paired = mac; try configure(mac); message = nil; await refresh()
         } catch { message = error.localizedDescription }
     }
@@ -399,7 +437,7 @@ final class PudgeModel: ObservableObject {
         do {
             let payload = try PairingPayload.parse(offer.text)
             if connection != nil, await reachMac() {
-                await sync()
+                await syncAfterRunning()
                 // Places and "watched" marks of downloaded episodes and volumes too: after the
                 // switch they belong to the previous Mac and are never sent.
                 await media.sendVideoPositions(); await media.sendReadingPositions()
@@ -411,6 +449,7 @@ final class PudgeModel: ObservableObject {
             AppLog.write("pairing", "switched Mac: phone books \(summary.phoneBooks), moved places \(summary.carriedPositions), dropped positions \(summary.droppedPositions), bookmarks \(summary.droppedBookmarks), statistics \(summary.droppedStatistics)")
             try KeychainStore.save("paired-mac", mac)
             macAvailable = false; progress = [:]
+            pendingBooks = []; wantedBooks = WantedBooks()
             // The previous Mac's Finished flags say nothing about this Mac's books.
             macFinished = MacFinishedFlags(); saveFinishedFlags()
             paired = mac; try configure(mac)
@@ -470,7 +509,11 @@ final class PudgeModel: ObservableObject {
             + " (Settings → Privacy & Security → Local Network) and that no VPN is active on this \(device).")
     }
     func disconnect() {
-        do { try KeychainStore.delete("paired-mac"); discovery.stop(); transferManager?.onChange = nil; transferManager?.cancelAll(); transferManager?.invalidate(); transferManager = nil; connection = nil; paired = nil; macAvailable = false }
+        do { try KeychainStore.delete("paired-mac"); discovery.stop(); directAudio?.stop(); directAudio = nil
+            transferManager?.onChange = nil; transferManager?.cancelAll(); transferManager?.invalidate(); transferManager = nil
+            backgroundTransfers?.invalidate(); backgroundTransfers = nil
+            connection = nil; paired = nil; macAvailable = false
+            pendingBooks = []; wantedBooks = WantedBooks() }
         catch { message = error.localizedDescription }
     }
     func changeAddress(_ address: String) async {
@@ -488,6 +531,8 @@ final class PudgeModel: ObservableObject {
             struct Identity: Decodable { let serverId: String }
             let identity = try await client.send("/api/v2/capabilities", as: Identity.self)
             guard identity.serverId == mac.serverId else { throw PudgeError.invalid("A different Mac") }
+            // Another Mac was paired while this one was asked, or it was disconnected.
+            guard paired?.samePairing(as: mac) == true else { client.close(); return }
             try KeychainStore.save("paired-mac", mac); paired = mac; connection = client; connectionGeneration += 1
             transferManager?.updateConnection(client)
             // As adopt: a check still running against the old address no longer counts (it could
@@ -586,8 +631,8 @@ final class PudgeModel: ObservableObject {
         try? KeychainStore.save("paired-mac", mac)
         paired = mac; connection = client; connectionGeneration += 1
         transferManager?.updateConnection(client)
-        transferManager?.onChange = { [weak self] in self?.reloadLocal() }
-        transferManager?.onProgress = { [weak self] in self?.reloadTransfers() }
+        transferManager?.onChange = { [weak self] in self?.reloadLocal(); self?.directAudio?.look() }
+        transferManager?.onProgress = { [weak self] in self?.reloadTransfers(); self?.directAudio?.look() }
         startChecksOver()
         updateNetworkNote()
         AppLog.write("pairing", "the Mac answers at \(mac.baseURL) now")
@@ -742,6 +787,7 @@ final class PudgeModel: ObservableObject {
             // unchanged library is a 304 and the kept catalog is used again. Read and decoded
             // off the main thread (a large library's catalog is MBs).
             let cache = CatalogCache(directory: store.directory), server = paired?.serverId
+            justPrepared = []
             let fetched = try await Task.detached(priority: .userInitiated) { () async throws -> (catalog: CatalogResponse, answer: CatalogCache.Answer, etag: String?) in
                 let sentTag = cache.etag(route: route, serverId: server)
                 var asked = try await connection.dataIfChanged(route, etag: sentTag)
@@ -784,15 +830,22 @@ final class PudgeModel: ObservableObject {
             if !answer.unchanged {
                 let etag = fetched.etag, body = answer.body, server = catalog.serverId
                 await Task.detached(priority: .utility) { cache.keep(route: route, serverId: server, etag: etag, body: body) }.value
+                // All places anew with the next sync: that of a new edition may have come before the
+                // edition itself was known here, and "unchanged" since never brought it again.
+                fullStateAt = 0
             }
             try moveCarriedPlaces(catalog)
-            pendingBooks = (catalog.pending ?? []).filter { item in !catalog.items.contains { $0.assetId == item.assetId } }
-            if catalog.preparing != true, (catalog.errors ?? []).isEmpty, catalog.skipped.isEmpty {
+            pendingBooks = (catalog.pending ?? []).filter { item in
+                !justPrepared.contains(item.assetId) && !catalog.items.contains { $0.assetId == item.assetId }
+            }
+            if catalog.preparing != true, (catalog.errors ?? []).isEmpty, catalog.skipped.isEmpty, justPrepared.isEmpty {
                 // Complete: books of this Mac it no longer lists are an older edition or gone there.
                 // (A book left out as unreadable is still on the Mac: nothing is retired then.)
                 try store.retireMissing(serverId: catalog.serverId, listed: catalog.items, pendingAssets: Set(pendingBooks.map(\.assetId)))
+                wantedBooks.keep(listed: catalog.items.map(\.assetId) + pendingBooks.map(\.assetId))
             }
             macAvailable = true; reloadLocal()
+            bringWantedBooks(prepared: catalog.items)
             forgetFinishedFlags()
             perf.mark("store", at: ProcessInfo.processInfo.systemUptime)
             if let errors = catalog.errors, !errors.isEmpty { message = "Could not prepare: " + errors.map(\.title).joined(separator: ", ") }
@@ -891,12 +944,23 @@ final class PudgeModel: ObservableObject {
         }
         if changed { coverGeneration += 1; reloadLocal() }
     }
-    /// Going to the background: the place just saved goes now. A sync already running took its
-    /// queue before that place was saved, and a new one returned at once (the place waited for the
-    /// next sync, often the next foreground): after the running one ends, once more.
+    /// Sends what was queued just now (a place, a bookmark, Finished; going to the background). A
+    /// sync already running took its queue before that, and a new one returned at once (the place
+    /// waited for the next sync, often the next foreground): after the running one ends, once
+    /// more; everyone who waits meanwhile shares that one.
     func syncAfterRunning() async {
+        guard syncing else { await sync(); return }
+        let next = nextSync ?? Task {
+            await syncEnded()
+            nextSync = nil
+            // One begun in between has the change already.
+            if syncing { await syncEnded() } else { await sync() }
+        }
+        nextSync = next
+        await next.value
+    }
+    private func syncEnded() async {
         if syncing { await withCheckedContinuation { syncWaiters.append($0) } }
-        await sync()
     }
     func sync() async {
         guard self.connection != nil, !syncing else { return }
@@ -977,7 +1041,8 @@ final class PudgeModel: ObservableObject {
         } catch {
             // Only a network failure makes the Mac unavailable (MacFailure); it stays the issue shown.
             if MacFailure.unreachable(error) { macAvailable = false }
-            syncIssue = error.localizedDescription
+            // Refused by the pin it only said "cancelled".
+            syncIssue = connection.delegate.otherCertificate ? "The Mac has a new certificate: connect it again" : error.localizedDescription
         }
         if macAvailable { await sendActivity(connection) }
     }
@@ -1055,30 +1120,57 @@ final class PudgeModel: ObservableObject {
         guard let connection, macAvailable, !syncing else { return }
         do { try await syncState(connection, only: [book]) } catch { AppLog.write("sync", "state of \(book.title): \(error.localizedDescription)") }
     }
-    /// A book of a lazy catalog: the Mac prepares it now (first of all), then it can be downloaded.
-    func prepareOnMac(_ item: PendingBook) async {
-        guard let connection, !preparingBooks.contains(item.assetId) else { return }
-        preparingBooks.insert(item.assetId); defer { preparingBooks.remove(item.assetId) }
+    /// Download on a book the Mac has not prepared yet: it does that first (a moment; minutes
+    /// for a book it converts), then the download begins by itself, also when Pudge was left or
+    /// closed meanwhile.
+    func download(_ item: PendingBook) {
+        wantedBooks.ask(item.assetId)
+        Task { await prepareWanted(item) }
+    }
+    func cancelDownload(_ item: PendingBook) { wantedBooks.forget(item.assetId) }
+    /// What a book to be downloaded waits for; nil when it was not asked for.
+    func waitingText(_ item: PendingBook) -> String? {
+        wantedBooks.contains(item.assetId) ? (macAvailable ? JobPhase.preparing : "Waiting for the Mac…") : nil
+    }
+    /// The Mac's catalog came: the ones prepared since download now, the Mac is asked for the others again.
+    private func bringWantedBooks(prepared: [AudioManifest]) {
+        for book in prepared where wantedBooks.take(book.assetId) { download(book) }
+        for item in pendingBooks where wantedBooks.contains(item.assetId) { Task { await prepareWanted(item) } }
+    }
+    private func prepareWanted(_ item: PendingBook) async {
+        guard askedBooks.insert(item.assetId).inserted else { return }
+        // Left right after the tap: iOS gives Pudge about 30 seconds, enough for most books.
+        let background = media.backgroundTime("Pudge audiobook on the Mac"), began = ProcessInfo.processInfo.systemUptime
+        defer { askedBooks.remove(item.assetId); media.endBackgroundTime(background) }
         struct Request: Encodable { let assetId: String }
-        do {
-            for _ in 0..<60 {
+        // Still not ready after all of these: the next refresh asks again.
+        for _ in 0..<60 {
+            guard let connection, let server = paired?.serverId, wantedBooks.contains(item.assetId) else { return }
+            do {
                 let answer = try await connection.post("/api/v2/assets/prepare", value: Request(assetId: item.assetId), as: PrepareAnswer.self)
                 if answer.status == "failed" { throw PudgeError.invalid("The Mac could not prepare “\(item.title)”: \(answer.error ?? "error")") }
-                if answer.status == "ready", let manifest = answer.manifest, let server = paired?.serverId {
+                if answer.status == "ready", let manifest = answer.manifest {
+                    AppLog.write("transfer", String(format: "“%@”: ready on the Mac after %.0f s", item.title, ProcessInfo.processInfo.systemUptime - began))
                     try store.saveManifest(manifest); try store.markRemote(manifest, serverId: server)
-                    pendingBooks.removeAll { $0.assetId == item.assetId }
+                    pendingBooks.removeAll { $0.assetId == item.assetId }; justPrepared.insert(item.assetId)
                     // A place carried from the previous Mac waited for this book to be prepared.
                     if try store.adoptCarried(manifest, deviceId: deviceId) {
                         AppLog.write("pairing", "Last place of “\(item.title)” moved to this Mac")
-                        Task { await sync() }
+                        Task { await syncAfterRunning() }
                     }
-                    reloadLocal()
+                    if wantedBooks.take(item.assetId) { download(manifest) } else { reloadLocal() }
                     return
                 }
-                try await Task.sleep(nanoseconds: 5_000_000_000)
+            } catch {
+                // The Mac is away, or iOS suspended Pudge meanwhile: it is asked again.
+                guard MacFailure.unreachable(error) else {
+                    wantedBooks.forget(item.assetId)
+                    message = error.localizedDescription
+                    return
+                }
             }
-            throw PudgeError.invalid("The Mac is still preparing “\(item.title)”. Try again later.")
-        } catch { message = error.localizedDescription }
+            try? await Task.sleep(for: .seconds(5))
+        }
     }
     /// Statistics: time read and watched here stays on the phone until the Mac answers for it.
     private func sendActivity(_ connection: MacConnection) async {
@@ -1104,16 +1196,22 @@ final class PudgeModel: ObservableObject {
         do {
             guard let manager = transferManager else { throw PudgeError.invalid("Connect a Mac") }
             try manager.download(book)
+            directAudio?.look()
             // Its light novel comes along, so reading along works without the Mac.
             if let novel = book.lightNovelId { media.downloadLinkedNovel(novel, title: book.seriesTitle ?? book.title) }
         }
         catch { message = error.localizedDescription }
         reloadLocal()
     }
-    func retry(_ record: TransferRecord) { do { try transferManager?.retry(record.id) } catch { message = error.localizedDescription }; reloadLocal() }
-    func pauseDownload(_ record: TransferRecord) { transferManager?.pause(record.id) }
     func play(_ book: AudioManifest, position: Int64? = nil) async {
         do { try await player.play(book, position: position); markPlayed(book) } catch { message = error.localizedDescription }
+    }
+    /// The place of a book not open in the player, for Mark finished / Mark unfinished.
+    private func placeToKeep(_ book: AudioManifest) throws -> Int64 {
+        let saved = progress[book.assetId]?.selected
+        return AudiobookFinish.place(localMs: try store.localPosition(assetId: book.assetId, editionId: book.editionId),
+                                     macMs: saved?.editionId == book.editionId ? saved?.positionMs : nil,
+                                     unsent: try store.hasPending(assetId: book.assetId))
     }
     /// Library → Mark unfinished: clears Finished on every device; the place stays (from the
     /// very end the book starts over, as on the Mac: the end would count as finished again).
@@ -1131,14 +1229,13 @@ final class PudgeModel: ObservableObject {
             return
         }
         do {
-            var position = try store.localPosition(assetId: book.assetId, editionId: book.editionId)
-            if let saved = progress[book.assetId]?.selected, saved.editionId == book.editionId { position = saved.positionMs }
+            let position = try placeToKeep(book)
             let revision = try store.revision(assetId: book.assetId)
             let checkpoint = try AudioCheckpoint.make(book: book, deviceId: deviceId, sessionId: UUID().uuidString.lowercased(),
                                                       sequence: 1, revision: revision,
                                                       positionMs: AudiobookFinish.unfinishedPosition(positionMs: position, durationMs: book.durationMs),
                                                       reason: "unfinish")
-            try store.enqueue(checkpoint); finishedHere[book.assetId] = false; reloadLocal(); Task { await sync() }
+            try store.enqueue(checkpoint); finishedHere[book.assetId] = false; reloadLocal(); Task { await syncAfterRunning() }
         } catch { message = error.localizedDescription }
     }
     /// Mark finished (the player, the book's screen, its card): Finished on every device without
@@ -1150,14 +1247,13 @@ final class PudgeModel: ObservableObject {
             return
         }
         do {
-            var position = try store.localPosition(assetId: book.assetId, editionId: book.editionId)
-            if let saved = progress[book.assetId]?.selected, saved.editionId == book.editionId { position = saved.positionMs }
+            let position = try placeToKeep(book)
             let revision = try store.revision(assetId: book.assetId)
             let checkpoint = try AudioCheckpoint.make(book: book, deviceId: deviceId, sessionId: UUID().uuidString.lowercased(),
                                                       sequence: 1, revision: revision,
                                                       positionMs: min(max(0, position), max(0, book.durationMs)),
                                                       reason: "finish")
-            try store.enqueue(checkpoint); finishedHere[book.assetId] = true; reloadLocal(); Task { await sync() }
+            try store.enqueue(checkpoint); finishedHere[book.assetId] = true; reloadLocal(); Task { await syncAfterRunning() }
         } catch { message = error.localizedDescription }
     }
     /// The Mac answered for a book: its Finished counts once nothing of this device waits to be sent.
@@ -1191,8 +1287,8 @@ final class PudgeModel: ObservableObject {
         UserDefaults.standard.set(Array(novelOfferDismissed), forKey: "pudge.novelOfferDismissed")
     }
     func markNovelFinished(_ novel: LightNovelItem) async {
-        if await media.markNovelFinished(novel) { objectWillChange.send() }
-        else { message = "The light novel was not marked read: the Mac did not answer." }
+        await media.finishNovel(novel.id, chapter: novel.chapter, offset: novel.offset)
+        objectWillChange.send()
     }
     /// Read-along text of a book, loaded once per downloaded resource.
     func readAlong(_ book: AudioManifest) -> ReadAlongDocument? {
@@ -1210,16 +1306,14 @@ final class PudgeModel: ObservableObject {
     }
     /// Rejected statistics back into the queue (e.g. after updating Pudge on the Mac).
     func retryRejectedStatistics() {
-        do { try store.retryRejectedActivity(); Task { await sync() } } catch { message = error.localizedDescription }
+        do { try store.retryRejectedActivity(); Task { await syncAfterRunning() } } catch { message = error.localizedDescription }
     }
-    func pauseAllDownloads() { for record in transfers where record.status == "running" || record.status == "queued" { transferManager?.pause(record.id) } }
-    func resumeAllDownloads() { for record in transfers where record.status == "paused" || record.status == "failed" { retry(record) } }
     func addBookmark(_ book: AudioManifest, title: String) {
-        do { try store.enqueueBookmark(Bookmark(book: book, positionMs: player.positionMs, title: title)); reloadLocal(); Task { await sync() } }
+        do { try store.enqueueBookmark(Bookmark(book: book, positionMs: player.positionMs, title: title)); reloadLocal(); Task { await syncAfterRunning() } }
         catch { message = error.localizedDescription }
     }
     func deleteBookmark(_ bookmark: Bookmark) {
-        do { var value = bookmark; value.deleted = true; value.eventId = UUID().uuidString.lowercased(); try store.enqueueBookmark(value); reloadLocal(); Task { await sync() } }
+        do { var value = bookmark; value.deleted = true; value.eventId = UUID().uuidString.lowercased(); try store.enqueueBookmark(value); reloadLocal(); Task { await syncAfterRunning() } }
         catch { message = error.localizedDescription }
     }
     func pin(_ book: AudioManifest, value: Bool) {
@@ -1259,7 +1353,7 @@ final class PudgeModel: ObservableObject {
         do {
             guard player.book?.assetId != book.assetId else { throw PudgeError.invalid("Close this book's player before freeing space") }
             if let server = paired?.serverId, try !store.isRemote(book, serverId: server) { try await archive(book) }
-            await sync()
+            await syncAfterRunning()
             guard try !store.hasPending(assetId: book.assetId), let connection else { throw PudgeError.invalid("Send changes to the Mac first") }
             for part in book.resources {
                 guard let copy = try store.resource(part.resourceId), copy.state.verified else { continue }
@@ -1510,7 +1604,9 @@ extension PudgeModel {
         return StorageReferences(episodes: Set(media.localEpisodes.keys), episodeMarks: media.episodeMarkIds,
                                  readingFolders: Set(media.readingDownloads.values.map { "\($0.kind)-\($0.id)" }),
                                  audioFiles: audio, downloading: active || media.downloadsInProgress,
-                                 audioResumable: active || records.contains { $0.resumeData != nil })
+                                 audioResumable: active || media.downloadsToResume || records.contains {
+                                     $0.status != "complete" && ($0.resumeData != nil || (transferManager?.partialBytes($0) ?? 0) > 0)
+                                 })
     }
 
     /// What Pudge keeps on this iPhone/iPad, measured from the files themselves; every byte is in

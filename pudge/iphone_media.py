@@ -20,13 +20,17 @@ import tempfile
 import threading
 import time
 import uuid
+import zipfile
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from .word_states import DEFAULT_WORD_COLORS, WORD_STATES, canonical_state, normalized_word_state, word_color
+from .episode_state import not_yet_released, single_unit_title
 from .fsutil import atomic_write_json
 from .jiten_ruby import ruby_reading
-from . import ln_read_marker
+from .process_priority import background_command
+from . import gone_episodes, ln_read_marker, subtitle_clip
+from .logging_utils import log_ignored
 
 # Compact knowledge state shared with the phone (Tokens: [start, end, wordId, readingIndex, state]):
 # 0 new, 1 learning, 2 due, 3 known, 4 ignored. The nine word states go in the flags.
@@ -67,6 +71,15 @@ _LIVE_STATE_SECONDS = 3.0
 # never one a phone asked for in the last _VIDEO_PIN_SECONDS or is downloading now.
 _VIDEO_BUDGET_BYTES = 16 * 1024**3
 _VIDEO_PIN_SECONDS = 2 * 3600
+# Before that, how long one stays unused. Its episode is on a phone, which reports every
+# download: a minute (another device may be about to fetch it). The episode was watched or left
+# the library, or the copy only copies the video: made again in seconds and the same to the
+# byte, so a download broken off goes on with it. A re-encode is another file every time.
+_VIDEO_ON_PHONE_SECONDS = 60.0
+_VIDEO_DONE_SECONDS = 2 * 3600.0
+_VIDEO_ENCODED_SECONDS = 3 * 86400.0
+# What a copy a phone waits for leaves free on the disk (the automatic downloads leave far more).
+_VIDEO_FREE_BYTES = 5 * 1024**3
 # An episode watched on a phone straight from the Mac (Watch, no download) holds its prepared
 # copy through a stream: the phone renews it every 30 s while the player is open and closes it
 # with the player; a phone that went away (Wi-Fi gone, app closed) lets it go this long after
@@ -141,6 +154,26 @@ def word_state(card: dict[str, Any] | None) -> str:
     return normalized_word_state(states, in_deck=bool(decks) if isinstance(decks, list) else None)
 
 
+def _not_sent(exc: BaseException) -> bool:
+    """Jiten holds requests back or does not answer now: nothing was refused, it may go later."""
+    from .light_novels import JitenUnavailableError
+
+    return isinstance(exc, JitenUnavailableError)
+
+
+def deck_membership(card: dict[str, Any] | None) -> bool | None:
+    """The word is (not) in one of the user's decks; None when Jiten or jpdb did not say."""
+    if not isinstance(card, dict):
+        return None
+    decks = card.get("studyDeckIds")
+    if isinstance(decks, list):
+        return bool(decks)
+    member = card.get("inDeck")
+    if isinstance(member, bool):
+        return member
+    return False if word_state(card) == "not_in_deck" else None
+
+
 def frequency_rank(detail: dict[str, Any], reading_index: int) -> int | None:
     """Jiten's frequency rank of a word (1: the most frequent), None when unknown.
 
@@ -198,6 +231,10 @@ FURIGANA_FLAG = 1  # the Mac reader shows furigana for this word (furigana_state
 MARK_FLAG = 2  # the Mac reader marks this word (underline_states)
 MATURE_FLAG = 4  # mature/mastered on Jiten (plain text in Jiten's colours)
 WORD_STATE_SHIFT = 7  # bits 7-10: WORD_STATES index + 1 (0 = unknown)
+DECK_KNOWN_FLAG = 1 << 11  # the provider said whether the word is in one of the user's decks
+IN_DECK_FLAG = 1 << 12  # it is ("new" alone also stands for a word whose decks are not known)
+RANK_SHIFT = 13  # bits 13-32: Jiten's frequency rank (0 = unknown)
+RANK_MASK = (1 << 20) - 1
 
 
 def raw_states(card: dict[str, Any] | None) -> list[str]:
@@ -287,7 +324,7 @@ def paragraph_view(
     tokens, ruby = [], []
     for row, token in _token_rows(group, vocab, text):
         card = token.get("card") if isinstance(token.get("card"), dict) else vocab.get((row[2], row[3]))
-        tokens.append([*row, token_flags(card, furigana, marked)])
+        tokens.append([*row, token_flags(card, furigana, marked, row[3])])
         ruby.extend(token_ruby(token, text, row[0], row[1], card))
     return {"text": text, "image": False, "tokens": tokens, "ruby": ruby}
 
@@ -325,17 +362,30 @@ def _state_label(card: dict[str, Any] | None, label: str) -> str:
     return "Due" if word_state(card) == "due" else label
 
 
-def token_flags(card: dict[str, Any] | None, furigana: set[str], marked: set[str]) -> int:
+def rank_flags(rank: Any) -> int:
+    """A frequency rank as it goes into a word's flags (the phone compares it with its limits)."""
+    number = _positive_int(rank)
+    return min(number, RANK_MASK) << RANK_SHIFT if number else 0
+
+
+def token_flags(
+    card: dict[str, Any] | None, furigana: set[str], marked: set[str], reading_index: int = 0
+) -> int:
     """Bits 0-2: furigana/mark/mature; bits 3-6: JitenMPV state + 1 (0 = unknown);
-    bits 7-10: the reader's word state (WORD_STATES index + 1, 0 = unknown)."""
+    bits 7-10: the reader's word state (WORD_STATES index + 1, 0 = unknown); bits 11-12: whether
+    it is in one of the user's decks (known, in one); bits 13-32: its frequency rank."""
     states = set(raw_states(card))
     reader_state = word_state(card)
+    member = deck_membership(card)
     return (
         (FURIGANA_FLAG if furigana & states else 0)
         | (MARK_FLAG if marked & states else 0)
         | (MATURE_FLAG if states & {"mature", "mastered", "never-forget", "known"} else 0)
         | ((jiten_state(card) + 1) << 3)
         | ((WORD_STATES.index(reader_state) + 1 if reader_state else 0) << WORD_STATE_SHIFT)
+        | (0 if member is None else DECK_KNOWN_FLAG)
+        | (IN_DECK_FLAG if member else 0)
+        | rank_flags(frequency_rank(card, reading_index) if isinstance(card, dict) else None)
     )
 
 
@@ -434,8 +484,15 @@ class IPhoneMedia:
         self._video_lock = threading.Lock()
         self._video_used: dict[str, float] = {}
         self._video_streams: dict[str, int] = {}
+        # Prepared videos played from here (path -> last time), and what the last tidying said.
+        self._video_watched: dict[str, float] = {}
+        self._tidy_error = ""
         # Episodes played on a phone from the Mac now (stream id -> stream), see open_stream.
         self._streams: dict[str, dict[str, Any]] = {}
+        from .iphone_ahead import AheadCopies
+
+        # The next episodes' copies made before a phone asks (started with the phone server).
+        self.ahead = AheadCopies(self)
         from .iphone_reading import ReadingPackages
 
         # Light novels and manga volumes downloaded to the phone for reading offline.
@@ -571,6 +628,8 @@ class IPhoneMedia:
             return self.study_deck(body())
         if head == "study" and rest == ["direct"] and method == "POST":
             return self.study_direct(body())
+        if head == "study" and rest == ["clip"] and method == "POST":
+            return self.study_clip(body())
         if head == "study" and rest == ["key"] and method == "POST":
             return self.study_key(body(), device)
         if (
@@ -633,6 +692,7 @@ class IPhoneMedia:
         try:
             return [dict(row) for row in conn.execute(sql, args).fetchall()]
         except Exception:  # noqa: BLE001 - a library type may not exist yet
+            log_ignored()
             return []
 
     # ------------------------------------------------------------ light novels
@@ -669,6 +729,7 @@ class IPhoneMedia:
                     int(b["id"]): b for b in light_novels.state().get("books") or [] if isinstance(b, dict)
                 }
             except Exception:  # noqa: BLE001 - plain list without grouping
+                log_ignored()
                 grouping = {}
         from .light_novels import _series_key, _series_title
 
@@ -729,6 +790,7 @@ class IPhoneMedia:
             try:
                 audio_asset = self.service.asset_for_book(int(link[0]["audiobook_id"]))
             except Exception:  # noqa: BLE001
+                log_ignored()
                 audio_asset = None
         return {
             "id": book_id,
@@ -766,6 +828,7 @@ class IPhoneMedia:
         try:
             return self.service.api.light_novels.settings()
         except Exception:  # noqa: BLE001 - defaults match the Mac reader's
+            log_ignored()
             return None
 
     def live_word_states(self, views: list[Any]) -> None:
@@ -783,19 +846,34 @@ class IPhoneMedia:
             for token in view.get("tokens") or []
             if isinstance(token, list) and len(token) >= 6 and token[2] > 0
         ]
-        states = self._live_states(pairs) if pairs else {}
-        if not states:
+        if not pairs:
+            return
+        states, ranks = self._live_states(pairs), self._word_ranks(pairs)
+        if not states and not ranks:
             return
         furigana, marked = _state_sets(self._reader_settings())
         for view in views:
             if not isinstance(view, dict):
                 continue
             for token in view.get("tokens") or []:
-                row = (
-                    states.get((token[2], token[3])) if isinstance(token, list) and len(token) >= 6 else None
-                )
+                if not isinstance(token, list) or len(token) < 6:
+                    continue
+                pair = (token[2], token[3])
+                row, kept = states.get(pair), token[5] >> RANK_SHIFT
                 if row is not None:
-                    token[4], token[5] = state_code(row), token_flags(row, furigana, marked)
+                    token[4], token[5] = state_code(row), token_flags(row, furigana, marked, token[3])
+                # The states have no frequency rank, nor have texts split before it was sent.
+                if not token[5] >> RANK_SHIFT:
+                    token[5] |= rank_flags(ranks.get(pair) or kept)
+
+    def _word_ranks(self, pairs: list[tuple[int, int]]) -> dict[tuple[int, int], int]:
+        """Frequency ranks of words from the vocabulary kept of every parsed text (word_lexicon);
+        jpdb's words bring theirs along."""
+        if self._study_namespace() == "jpdb":
+            return {}
+        reader = getattr(getattr(self.service, "api", None), "light_novels", None)
+        lookup = getattr(reader, "word_ranks", None)
+        return lookup(pairs) if callable(lookup) else {}
 
     def _live_states(self, pairs: list[tuple[int, int]]) -> dict[tuple[int, int], dict[str, Any]]:
         api = getattr(self.service, "api", None)
@@ -825,6 +903,7 @@ class IPhoneMedia:
                     return reader.jiten_live_states(batch, force=False)
 
         except Exception:  # noqa: BLE001 - no reader service (starting) or no Jiten account
+            log_ignored()
             return {}
         if not account:
             return {}
@@ -843,6 +922,7 @@ class IPhoneMedia:
                     try:
                         rows = fetch(ordered[offset : offset + 500])
                     except Exception:  # noqa: BLE001 - provider unavailable: these words stay as parsed
+                        log_ignored()
                         continue
                     with lock:
                         for row in rows or []:
@@ -864,6 +944,7 @@ class IPhoneMedia:
             ):
                 return {}  # the Jiten account changed meanwhile: these states are the other account's
         except Exception:  # noqa: BLE001
+            log_ignored()
             return {}
         if len(result) < len(ordered):
             logger = getattr(api, "logger", None)
@@ -980,30 +1061,25 @@ class IPhoneMedia:
 
     def _stale_position(
         self, sql: str, item: int, observed: float | None, behind: Callable[[Any], bool]
-    ) -> tuple[bool, float]:
+    ) -> bool:
         """A place read earlier on one device (sent late, e.g. after reading offline) never takes
         a newer place from another device or the Mac back; a place further ahead always counts.
-
-        Also returns the stored place's time (the query's last column).
+        (Its time is the query's last column. Saving checks it again, in one step with the write.)
         """
         with self.service.db.connect() as conn:
             row = conn.execute(sql, (item,)).fetchone()
-        stored = float(row[-1] or 0) if row is not None else 0.0
-        return bool(observed is not None and row is not None and stored > observed and behind(row)), stored
+        return bool(
+            observed is not None and row is not None and float(row[-1] or 0) > observed and behind(row)
+        )
 
-    def _stamp_position(self, table: str, item: int, observed: float | None, stored: float) -> None:
-        """The place taken from the phone gets the time it was read there, never earlier than
-        the place it replaced: with the time it arrived, a place read offline and sent late kept
-        out another device's later reading. Older apps (no time): the Mac's save time stays.
-        Always after the replaced place's time: the Mac reader keeps out its own older saves by
-        it (a place read earlier but further ahead had exactly the time the Mac knew)."""
-        if observed is None:
-            return
-        with self.service.db.connect() as conn:
-            conn.execute(
-                f"UPDATE {table} SET position_updated_at=? WHERE id=?",
-                (max(stored + 0.001, min(observed, time.time())), item),
-            )
+    def _read_before_progress_reset(self, episode_id: int, observed: float | None) -> bool:
+        """The phone read this place (and played the parts sent with it) before the episode's
+        title had its progress reset on the Mac."""
+        reset_at = getattr(self.service.db, "anime_progress_reset_at", None)
+        if observed is None or not callable(reset_at):
+            return False
+        media_id = self._marked_row(episode_id).get("media_id")
+        return media_id is not None and float(reset_at(int(media_id)) or 0.0) > observed
 
     # ------------------------------------------------------------ read marker
     def _marker_reader(self) -> Any:
@@ -1026,6 +1102,7 @@ class IPhoneMedia:
             try:
                 marker = reader.read_marker(int(book_id))
             except Exception:  # noqa: BLE001 - the volume's place still opens without its marker
+                log_ignored()
                 return None
         if not marker:
             return None
@@ -1059,6 +1136,7 @@ class IPhoneMedia:
         try:
             name = str(name_of(device)) if device and callable(name_of) else ""
         except Exception:  # noqa: BLE001 - the name is only shown
+            log_ignored()
             name = ""
         moved = reader.move_read_marker(
             int(book_id),
@@ -1129,7 +1207,7 @@ class IPhoneMedia:
         observed = self._observed(value)
         # position_updated_at, not updated_at: AniList refreshes, scores and covers change
         # updated_at too, and a newer place from the phone was dropped as older.
-        stale, stored = self._stale_position(
+        stale = self._stale_position(
             "SELECT current_chapter,current_offset,position_updated_at FROM ln_books WHERE id=?",
             book_id,
             observed,
@@ -1138,8 +1216,7 @@ class IPhoneMedia:
         if stale and value.get("finished") is not True:
             return {"ok": True, "kept": "newer"}
         if not stale:
-            self.api.light_novel_position(book_id, chapter, offset)
-            self._stamp_position("ln_books", book_id, observed, stored)
+            self.api.light_novel_position(book_id, chapter, offset, read_at=observed)
         if value.get("finished") is True:
             try:
                 self.api.light_novel_set_finished(book_id, True)
@@ -1169,6 +1246,7 @@ class IPhoneMedia:
                 try:
                     ocr = int(manga.ocr_cache_status(book_id).get("cached_pages") or 0)
                 except Exception:  # noqa: BLE001
+                    log_ignored()
                     ocr = 0
             title = str(row["title"] or "")
             if manga is not None and hasattr(manga, "shelf_metadata"):
@@ -1220,7 +1298,7 @@ class IPhoneMedia:
         with MangaService._open_book(path) as archive:
             try:
                 data = read_page_member(archive, name)
-            except ValueError as exc:
+            except (ValueError, zipfile.BadZipFile) as exc:
                 raise MediaError(str(exc)) from exc
         suffix = Path(name).suffix.casefold()
         kind = {".png": "image/png", ".webp": "image/webp", ".gif": "image/gif", ".avif": "image/avif"}.get(
@@ -1274,8 +1352,6 @@ class IPhoneMedia:
         wide pages kept alone, the volume's "Shift pairs by one page", the spreads, the usual
         page's height / width, "Align scanned pages" and the pages' transforms. A POST `{shift}`
         and/or `{align}` changes the settings (as on the Mac)."""
-        import zipfile
-
         try:
             if change is not None:
                 shift, align = change.get("shift"), change.get("align")
@@ -1315,7 +1391,7 @@ class IPhoneMedia:
             except (KeyError, OSError, ValueError):
                 pass
         observed = self._observed(value)
-        stale, stored = self._stale_position(
+        stale = self._stale_position(
             "SELECT position,position_updated_at FROM manga_books WHERE id=?",
             book_id,
             observed,
@@ -1323,8 +1399,7 @@ class IPhoneMedia:
         )
         if stale:
             return {"ok": True, "kept": "newer"}
-        self.api.manga_set_position(book_id, page)
-        self._stamp_position("manga_books", book_id, observed, stored)
+        self.api.manga_set_position(book_id, page, read_at=observed)
         if value.get("read") is True:
             self.api.manga_mark_read(book_id, max(page, through))
         return {"ok": True}
@@ -1338,28 +1413,38 @@ class IPhoneMedia:
 
         Unwatched episodes ahead of the AniList progress; with a personal weekly
         schedule only the unlocked, unwatched releases (caught-up titles keep
-        their card with the next unlock time).
+        their card with the next unlock time); every file of a title watched to
+        its end (Completed), to watch it again.
         """
         from .manager import AnimeManager
 
-        with AnimeManager.library_ignore_memo():
+        # One connection for the whole list: it opened some twenty for each episode.
+        with AnimeManager.library_ignore_memo(), self.service.db.reuse_connection():
             return self._anime_groups()
 
     def _anime_groups(self) -> dict[str, Any]:
+        from .database import SINGLE_UNIT_EPISODE_SQL
+
         with self.service.db.connect() as conn:
             rows = self._rows(
                 conn,
-                """
-                SELECT e.id,e.media_id,e.episode,COALESCE(e.media_episode,e.episode) AS number,e.media_episode_end AS number_end,e.part_boundary,e.title,e.state,e.video_path,
+                f"""
+                SELECT e.id,e.media_id,e.episode,e.media_episode_end AS number_end,e.part_boundary,e.title,e.state,e.video_path,
+                       COALESCE(e.media_episode,e.episode,{SINGLE_UNIT_EPISODE_SQL}) AS number,
                        e.subtitle_path,e.embedded_subtitle_id,e.playback_position,e.playback_duration,e.updated_at,
-                       a.title AS anime_title,a.status AS anime_status,a.progress AS anime_progress,a.episodes AS anime_episodes
+                       a.title AS anime_title,a.status AS anime_status,a.progress AS anime_progress,a.episodes AS anime_episodes,
+                       a.media_status,a.start_date
                 FROM episodes e LEFT JOIN anime a ON a.media_id=e.media_id
-                WHERE e.state IN ('ready','couldnt_sync') AND e.watched_at IS NULL AND e.delete_after IS NULL
-                  AND (e.subtitle_path IS NOT NULL OR e.embedded_subtitle_id IS NOT NULL)
+                WHERE e.state NOT IN ('watched','dropped') AND e.watched_at IS NULL AND e.delete_after IS NULL
                 ORDER BY a.title COLLATE NOCASE, number""",
             )
+        without_subtitles = self._watched_without_subtitles()
+        namespace = self._study_namespace() if rows else ""
         groups: dict[Any, list[dict[str, Any]]] = {}
         for row in rows:
+            subtitles = row["subtitle_path"] is not None or row["embedded_subtitle_id"] is not None
+            if not (subtitles and row["state"] in {"ready", "couldnt_sync"}) and not without_subtitles(row):
+                continue
             groups.setdefault(
                 row["media_id"] if row["media_id"] is not None else f"video:{row['id']}", []
             ).append(row)
@@ -1369,6 +1454,7 @@ class IPhoneMedia:
             try:
                 library = {int(item.media_id): item for item in api.manager.db.anime_list()}
             except Exception:  # noqa: BLE001 - grouping still works without schedules
+                log_ignored()
                 library = {}
         scheduled_ids: set[int] = set()
         result = []
@@ -1381,21 +1467,33 @@ class IPhoneMedia:
                 allowed = schedule.pop("paths")
                 members = [row for row in members if str(row["video_path"]) in allowed]
             else:
-                if str(first.get("anime_status") or "") in {"COMPLETED", "DROPPED"}:
+                status = first.get("anime_status")
+                if status == "DROPPED" or not_yet_released(first["media_status"], first["start_date"]):
                     continue
-                if first.get("anime_status") is not None:
-                    members = [
+                if status is not None:
+                    progress = int(first.get("anime_progress") or 0)
+                    ahead = [
                         row
                         for row in members
-                        if int(row.get("number_end") or row["number"] or 0)
-                        > int(first.get("anime_progress") or 0)
+                        if int(row.get("number_end") or row["number"] or 0) > progress
+                        or (row["number"] == 0 and not progress)  # "Episode 0", before the first
                     ]
+                    # The Mac's Completed & ready: every episode of a title not being watched is
+                    # counted, and its files are here to be watched again.
+                    again = (
+                        status not in {"CURRENT", "REPEATING"}
+                        and str(first["media_status"] or "").upper() != "RELEASING"
+                        and 0 < int(first.get("anime_episodes") or 0) <= progress
+                    )
+                    members = [row for row in members if row["number"]] if again else ahead
             present = [
                 row
                 for row in members
                 if Path(str(row["video_path"])).is_file() and not _isolated_from_library(row["video_path"])
             ]
-            episodes = [self._episode_item(row) for row in self._one_copy_per_episode(present, media_id)]
+            episodes = [
+                self._episode_item(row, namespace) for row in self._one_copy_per_episode(present, media_id)
+            ]
             if not episodes and schedule is None:
                 continue
             result.append(
@@ -1452,12 +1550,41 @@ class IPhoneMedia:
             # The Mac Home's Caught up and Waiting/Available to download cards (titles with no
             # ready episode, which ``items`` does not list); older phones ignore the key.
             answer["home"] = self._home_shelves(home, torrents_enabled=self._torrents_enabled(api))
+        resets = self.service.db.anime_progress_resets()
+        if resets:
+            # The phone's watched marks and played parts from before then go (older ones ignore the key).
+            answer["resets"] = {str(media_id): at for media_id, at in sorted(resets.items())}
         hours = self._delete_watched_hours(api)
         if hours is not None:
             # The phone deletes its watched downloads after the same delay (its Settings
             # can choose otherwise); older phones ignore the key.
             answer["deleteWatchedAfterHours"] = hours
         return answer
+
+    def _watched_without_subtitles(self) -> Callable[[dict[str, Any]], bool]:
+        """Whether a row is offered as it is: its title is watched without Japanese subtitles
+        (chosen on the Mac, whose Home offers it too); not an extra, nor a file still downloading."""
+        from .release_parser import parse_release_name
+
+        manager = getattr(getattr(self.service, "api", None), "manager", None)
+        required = getattr(manager, "japanese_subtitles_required", None)
+        titles: dict[int, bool] = {}
+        downloading: list[Any] = []
+
+        def offered(row: dict[str, Any]) -> bool:
+            media_id = int(row["media_id"] or 0)
+            if not media_id or not callable(required):
+                return False
+            if media_id not in titles:
+                titles[media_id] = not required(media_id)
+            video = Path(str(row["video_path"]))
+            if not titles[media_id] or parse_release_name(video.name).extra:
+                return False
+            if not downloading:
+                downloading.append(manager.incomplete_download_paths())
+            return not manager._path_within(video, downloading[0])
+
+        return offered
 
     def _one_copy_per_episode(self, rows: list[dict[str, Any]], media_id: int) -> list[dict[str, Any]]:
         """One row per episode number: two files of the same episode (an older single download
@@ -1495,6 +1622,7 @@ class IPhoneMedia:
         try:
             home = (api.get_state_fast() or {}).get("home")
         except Exception:  # noqa: BLE001 - without it the list stays alphabetical
+            log_ignored()
             return None
         return home if isinstance(home, dict) else None
 
@@ -1527,6 +1655,7 @@ class IPhoneMedia:
             settings = (api.get_state_fast() or {}).get("settings") or {}
             return bool(settings.get("torrents_enabled", True))
         except Exception:  # noqa: BLE001 - unknown: as the Mac shows a running download
+            log_ignored()
             return True
 
     @staticmethod
@@ -1666,6 +1795,7 @@ class IPhoneMedia:
                 return None
             snapshot = api._personal_schedule_snapshot(anime)
         except Exception:  # noqa: BLE001 - schedules are optional
+            log_ignored()
             return None
         if not snapshot.get("enabled") or snapshot.get("status") == "completed":
             return None
@@ -1674,6 +1804,7 @@ class IPhoneMedia:
             try:
                 local = api._local_episode_for_relative(anime, int(number))
             except Exception:  # noqa: BLE001
+                log_ignored()
                 local = None
             if local is not None:
                 paths.add(str(local.video_path))
@@ -1686,9 +1817,13 @@ class IPhoneMedia:
             "paths": paths,
         }
 
-    def _episode_item(self, row: dict[str, Any]) -> dict[str, Any]:
+    def _episode_item(self, row: dict[str, Any], namespace: str = "") -> dict[str, Any]:
+        """``namespace``: whose word IDs the cues carry (asked once for a whole list)."""
         episode_id = int(row["id"])
         job = self.video_jobs.get(episode_id) or {}
+        video = str(row.get("video_path") or "")
+        # Download / stream choices with their sizes (estimates once the file was probed).
+        qualities = self._qualities(episode_id, Path(video), wait=False) if video else []
         item_end = (
             {"numberEnd": int(row["number_end"]), "partBoundary": float(row.get("part_boundary") or 0)}
             if row.get("number_end")
@@ -1704,19 +1839,19 @@ class IPhoneMedia:
             "watched": str(row["state"]) == "watched",
             "position": float(row["playback_position"] or 0),
             "duration": float(row["playback_duration"] or 0),
-            "prepared": self._prepared_video(episode_id) is not None,
+            "prepared": any(copy["id"] == "original" and copy["prepared"] for copy in qualities),
             "preparing": job.get("state") == "preparing",
-            # Download / stream choices with their sizes (estimates once the file was probed).
-            "qualities": self._qualities(episode_id, Path(str(row["video_path"])), wait=False)
-            if row.get("video_path")
-            else [],
-            "subtitleRevision": self._subtitle_revision(row, self._study_namespace())
+            "qualities": qualities,
+            "subtitleRevision": self._subtitle_revision(row, namespace or self._study_namespace())
             + self._untokenized_suffix(episode_id),
             # Raw subtitles shown as published ("couldn't sync": no trustworthy time map).
             "subtitleNotAligned": str(row["state"]) == "couldnt_sync",
             # mpv's z/x delay for this subtitle (ms; + later), shared with the phone's timing
             # wheel; and the detected OP/ED for the phone's Skip button. Older phones ignore both.
             "subtitleDelayMs": self._subtitle_delay_ms(row),
+            # Which subtitle that is (a token, no path): sent back with a timing set on the phone,
+            # a timing set offline for a subtitle replaced meanwhile stays on the phone.
+            "subtitleSource": self._subtitle_source_token(row),
             "skipSegments": self._skip_segments(row),
         }
 
@@ -1725,7 +1860,14 @@ class IPhoneMedia:
         """subtitle_identity of the episode's library subtitle (the one the phone shows)."""
         from .subtitle_delay import subtitle_identity
 
-        return subtitle_identity(row.get("subtitle_path") or None, row.get("embedded_subtitle_id"))
+        return subtitle_identity(
+            row.get("subtitle_path") or None, row.get("embedded_subtitle_id"), video=row.get("video_path")
+        )
+
+    def _subtitle_source_token(self, row: dict[str, Any]) -> str:
+        from .subtitle_delay import subtitle_source_token
+
+        return subtitle_source_token(self._subtitle_source(row))
 
     def _subtitle_delay_ms(self, row: dict[str, Any]) -> int:
         from .subtitle_delay import remembered_subtitle_delay
@@ -1739,6 +1881,7 @@ class IPhoneMedia:
                 db, Path(str(row["video_path"])).expanduser().resolve(), source=source
             )
         except Exception:  # noqa: BLE001 - the list is shown without it
+            log_ignored()
             return 0
         return round(seconds * 1000) if seconds is not None else 0
 
@@ -1757,6 +1900,7 @@ class IPhoneMedia:
         try:
             segments = segments_for_video(Path(cache_dir), Path(str(row["video_path"])))
         except Exception:  # noqa: BLE001 - skipping is optional
+            log_ignored()
             return []
         return [
             {
@@ -1770,7 +1914,7 @@ class IPhoneMedia:
     def episode_subtitle_delay(self, episode_id: int, value: dict[str, Any]) -> dict[str, Any]:
         """The phone's subtitle timing for the episode (ms, + later): kept as mpv's delay for
         the same subtitle, so the next mpv launch and the other devices start with it."""
-        from .subtitle_delay import MAX_SUBTITLE_DELAY_SECONDS, remember_subtitle_delay
+        from .subtitle_delay import MAX_SUBTITLE_DELAY_SECONDS, remember_subtitle_delay, subtitle_source_token
 
         try:
             ms = float(value.get("ms"))
@@ -1782,6 +1926,12 @@ class IPhoneMedia:
         source = self._subtitle_source(row)
         if not source:
             raise MediaError("This episode has no Japanese subtitles")
+        sent_for = value.get("source")
+        if isinstance(sent_for, str) and sent_for and sent_for != subtitle_source_token(source):
+            # Set for the subtitle the phone had (offline, a download): the Mac's subtitle was
+            # replaced since, and the timing of the old one is not this one's. Older apps send
+            # no source: their timing is taken as before.
+            raise MediaError("The subtitle changed on the Mac: the timing stays on this device")
         seconds = max(-MAX_SUBTITLE_DELAY_SECONDS, min(MAX_SUBTITLE_DELAY_SECONDS, ms / 1000))
         remember_subtitle_delay(
             self.service.db,
@@ -1800,13 +1950,18 @@ class IPhoneMedia:
         other words in Jiten); Jiten keeps the revision it always had."""
         path = Path(str(row["subtitle_path"])) if row.get("subtitle_path") else None
         try:
-            stamp = (
-                f"{path}:{path.stat().st_mtime_ns}"
-                if path is not None
-                else f"sid:{row.get('embedded_subtitle_id')}"
-            )
+            if path is not None:
+                stamp = f"{path}:{path.stat().st_mtime_ns}"
+            else:
+                # The track of this video file: another file put in place of the episode's (a
+                # better release) with the same track number has other cues.
+                stamp = f"sid:{row.get('embedded_subtitle_id')}"
+                video = Path(str(row.get("video_path") or ""))
+                if str(row.get("video_path") or ""):
+                    video_stat = video.stat()
+                    stamp += f":{video_stat.st_size}:{video_stat.st_mtime_ns}"
         except OSError:
-            stamp = str(path)
+            stamp = str(path) if path is not None else f"sid:{row.get('embedded_subtitle_id')}"
         provider = "" if namespace == "jiten" else f":{namespace}"
         return hashlib.sha256(f"{stamp}:cues-v2{provider}".encode()).hexdigest()[:16]
 
@@ -1823,6 +1978,29 @@ class IPhoneMedia:
             raise MediaError("This episode is no longer on the Mac")
         return rows[0]
 
+    def _numbers(self, row: dict[str, Any]) -> tuple[int, int]:
+        """The first and the last episode of a row, as AniList counts them (0: not known). A
+        movie or a one-part special is stored without a number: episode 1."""
+        first = int(row.get("media_episode") or row.get("episode") or 0)
+        if not first and row.get("media_id"):
+            anime = self.service.db.get_anime(int(row["media_id"]))
+            if anime is not None and single_unit_title(anime.format, anime.episodes):
+                first = 1
+        return first, int(row.get("media_episode_end") or 0) or first
+
+    def _marked_row(self, episode_id: int) -> dict[str, Any]:
+        """The row a phone's place or watched mark goes to. The episode it downloaded may have
+        left the library since: then the copy that replaced it, else what is known of the
+        deleted row (the watch still counts on AniList and in Statistics)."""
+        try:
+            return self._episode_row(episode_id, require_file=False)
+        except MediaError:
+            gone = gone_episodes.find(self.service.db, episode_id)
+            if gone is None:
+                raise
+            now = gone_episodes.successor(self.service.db, gone)
+            return self._episode_row(now, require_file=False) if now is not None else {**gone, "gone": True}
+
     def _log(self, text: str, *args: Any) -> None:
         logger = getattr(getattr(self.service, "api", None), "logger", None)
         if logger is not None:
@@ -1836,6 +2014,12 @@ class IPhoneMedia:
         """A phone started (or ended) downloading this file: it must not be pruned meanwhile."""
         with self._video_lock:
             self._count_video_hold(str(path), 1 if active else -1)
+
+    def last_sent(self, path: str | Path) -> float:
+        """When bytes of this file last went to a phone (now, while a transfer of it runs)."""
+        with self._video_lock:
+            key = str(path)
+            return time.time() if key in self._video_streams else self._video_used.get(key, 0.0)
 
     def _count_video_hold(self, key: str, change: int) -> None:
         """Open transfers and streams of a prepared copy (called with ``_video_lock`` held)."""
@@ -1885,6 +2069,8 @@ class IPhoneMedia:
                 self._count_video_hold(item["path"], -1)
             self._streams[stream_id] = stream
             self._count_video_hold(stream["path"], 1)
+            self._video_watched[stream["path"]] = time.time()
+        self._keep_mac_awake()
         for item in replaced:
             self._log_stream_end(item, "replaced")
         self._log(
@@ -1934,12 +2120,19 @@ class IPhoneMedia:
             if stream is None or stream["device"] != device:
                 return False
             stream["renewed"] = time.monotonic()
-            self._video_used[stream["path"]] = time.time()
+            self._video_used[stream["path"]] = self._video_watched[stream["path"]] = time.time()
             if sent is not None:
                 stream["requests"] += 1
                 stream["bytes"] += max(0, int(sent))
                 stream["cuts"] = stream.get("cuts", 0) + (1 if cut else 0)
+        self._keep_mac_awake()
         return True
+
+    def _keep_mac_awake(self) -> None:
+        """A phone watches from this Mac: also between its byte ranges, as long as the stream lasts."""
+        activity = getattr(self.service, "activity", None)
+        if activity is not None:
+            activity.touch(awake=True, seconds=_STREAM_LEASE_SECONDS)
 
     def _expire_streams(self) -> None:
         """Streams not renewed within the lease (the phone went away) or of a revoked device end."""
@@ -1987,29 +2180,38 @@ class IPhoneMedia:
     def _prepared_video(
         self, episode_id: int, *, touch: bool = False, quality: str = "original"
     ) -> dict[str, Any] | None:
+        quality = video_quality(quality)
         try:
-            row = self._episode_row(episode_id)
+            source = Path(str(self._episode_row(episode_id)["video_path"]))
         except MediaError:
             return None
-        source = Path(str(row["video_path"]))
+        result = self._prepared_copies(episode_id, source, (quality,)).get(quality)
+        if result is not None and touch:
+            self._touch_video(Path(result["path"]))
+        return result
+
+    def _prepared_copies(
+        self, episode_id: int, source: Path, qualities: Iterable[str]
+    ) -> dict[str, dict[str, Any]]:
+        """The copies of an episode file that are ready, by quality."""
         try:
             stat = source.stat()
         except OSError:  # deleted since (cleanup of a watched file): no copy, the list goes on
-            return None
+            return {}
+        keys = {self._prepared_key(episode_id, quality): quality for quality in qualities}
         with self.service.db.connect() as conn:
-            cached = conn.execute(
-                "SELECT size,mtime_ns,result FROM iphone_prepared WHERE source=?",
-                (self._prepared_key(episode_id, video_quality(quality)),),
-            ).fetchone()
-        if cached is None or cached["size"] != stat.st_size or cached["mtime_ns"] != stat.st_mtime_ns:
-            return None
-        result = json.loads(cached["result"])
-        target = Path(result["path"])
-        if not target.is_file() or target.stat().st_size != result["sizeBytes"]:
-            return None
-        if touch:
-            self._touch_video(target)
-        return result
+            rows = conn.execute(
+                f"SELECT source,result FROM iphone_prepared WHERE size=? AND mtime_ns=? "
+                f"AND source IN ({','.join('?' * len(keys))})",
+                (stat.st_size, stat.st_mtime_ns, *keys),
+            ).fetchall()
+        copies: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            result = json.loads(row["result"])
+            target = Path(result["path"])
+            if target.is_file() and target.stat().st_size == result["sizeBytes"]:
+                copies[keys[row["source"]]] = result
+        return copies
 
     def _facts(self, source: Path, *, wait: bool) -> dict[str, Any] | None:
         """Duration, bit rate and whether the original copies the video, of an episode file
@@ -2091,9 +2293,10 @@ class IPhoneMedia:
         """Each copy the phone may download or stream, with its size: exact once prepared, else
         estimated from bit rate × duration (``sizeBytes`` absent when not known yet)."""
         facts = self._facts(source, wait=wait)
+        copies = self._prepared_copies(episode_id, source, VIDEO_QUALITIES)
         result = []
         for quality in VIDEO_QUALITIES:
-            prepared = self._prepared_video(episode_id, quality=quality)
+            prepared = copies.get(quality)
             option: dict[str, Any] = {"id": quality, "prepared": prepared is not None}
             if prepared is not None:
                 option["sizeBytes"] = int(prepared["sizeBytes"])
@@ -2120,7 +2323,7 @@ class IPhoneMedia:
         value: dict[str, Any] = {
             "id": episode_id,
             "title": str(row["anime_title"] or row["title"] or ""),
-            "number": int(row["media_episode"] or row["episode"] or 0),
+            "number": self._numbers(row)[0],
             # A job that finished once but whose copy is gone (pruned, the file replaced): not
             # "ready" without a video, prepared again on the next request.
             "state": "ready" if prepared else _job_state_without_copy(job),
@@ -2139,6 +2342,11 @@ class IPhoneMedia:
         row = self._episode_row(episode_id)
         # Downloaded or streamed: the final episode's next entry is ready when it ends.
         self._warm_finale(episode_id, row)
+        try:
+            self.ahead.asked(row, quality)
+        except Exception:  # noqa: BLE001 - only what is prepared ahead goes by it
+            log_ignored()
+        encodes = self.encodes(episode_id, quality)
         key = self._job_key(episode_id, quality)
         with self.lock:
             job = self.video_jobs.get(key)
@@ -2146,15 +2354,58 @@ class IPhoneMedia:
             if self._prepared_video(episode_id, touch=True, quality=quality) is None and not (
                 job and job.get("state") == "preparing"
             ):
-                self.video_jobs[key] = {"state": "preparing", "progress": 0.0, "message": ""}
-                threading.Thread(
-                    target=self._prepare_worker,
-                    # The original's call as before (one argument).
-                    args=(episode_id,) if quality == "original" else (episode_id, quality),
-                    name=f"iphone-video-{episode_id}" + ("" if quality == "original" else f"-{quality}"),
-                    daemon=True,
-                ).start()
+                nearly = self.ahead.give_way(key, encodes=encodes)
+                self.video_jobs[key] = nearly or {"state": "preparing", "progress": 0.0, "message": ""}
+                if nearly is None:
+                    threading.Thread(
+                        target=self._prepare_worker,
+                        # The original's call as before (one argument).
+                        args=(episode_id,) if quality == "original" else (episode_id, quality),
+                        name=f"iphone-video-{episode_id}" + ("" if quality == "original" else f"-{quality}"),
+                        daemon=True,
+                    ).start()
         return self.episode(episode_id, quality=quality)
+
+    def preparing(self) -> bool:
+        """A phone waits for a copy being prepared now."""
+        return any(job.get("state") == "preparing" for job in list(self.video_jobs.values()))
+
+    def encodes(self, episode_id: int, quality: str, *, wait: bool = False) -> bool:
+        """The copy's video is re-encoded: a minute, not seconds (``wait=False``: also when the
+        file was not looked at yet)."""
+        if quality != "original":
+            return True
+        try:
+            source = Path(str(self._episode_row(episode_id)["video_path"]))
+        except MediaError:
+            return False
+        facts = self._facts(source, wait=wait)
+        return not wait if facts is None else not facts["copies"]
+
+    def copy_bytes(self, episode_id: int, quality: str) -> int:
+        """About how big the copy gets (2 GB when that is not known)."""
+        source = Path(str(self._episode_row(episode_id)["video_path"]))
+        sizes = {item["id"]: item.get("sizeBytes") for item in self._qualities(episode_id, source, wait=True)}
+        return int(sizes.get(quality) or 2 * 1024**3)
+
+    def wait_for_video(
+        self, episode_id: int, *, quality: str = "original", wanted: Callable[[], bool], step: float = 0.5
+    ) -> dict[str, Any] | None:
+        """The episode's copy as ``episode`` lists it, prepared first when there is none yet.
+        None: nobody waits for it any more (``wanted``); the preparation still goes on."""
+        quality = video_quality(quality)
+        key = self._job_key(episode_id, quality)
+        state = self.prepare_episode(episode_id, quality=quality)
+        while state.get("state") == "preparing":
+            time.sleep(step)
+            if not wanted():
+                return None
+            # The whole state is read again only when the job is over.
+            if (self.video_jobs.get(key) or {}).get("state") != "preparing":
+                state = self.episode(episode_id, quality=quality)
+        if state.get("state") != "ready":
+            raise MediaError(str(state.get("message") or "The Mac could not prepare this episode"))
+        return dict(state["video"])
 
     def _tools(self) -> tuple[str, str]:
         tools = (
@@ -2166,28 +2417,36 @@ class IPhoneMedia:
             getattr(tools, "ffprobe", None) or "ffprobe"
         )
 
-    def _prepare_worker(self, episode_id: int, quality: str = "original") -> None:
+    def _prepare_worker(self, episode_id: int, quality: str = "original", ahead: Any = None) -> None:
+        """``ahead`` (iphone_ahead.AheadRun): nobody asked for this copy yet. It runs in the
+        background with a job of its own, among the phones' ones once a phone asks for it."""
         started = time.monotonic()
-        key = self._job_key(episode_id, quality)
+        job = (
+            self.video_jobs.setdefault(self._job_key(episode_id, quality), {}) if ahead is None else ahead.job
+        )
         try:
             row = self._episode_row(episode_id)
             source = Path(str(row["video_path"]))
             stat = source.stat()
             self._log(
-                "EVENT iphone.video_prepare start episode=%s source_size=%s video=%r quality=%s",
+                "EVENT iphone.video_prepare start episode=%s source_size=%s video=%r quality=%s ahead=%s",
                 episode_id,
                 stat.st_size,
                 source.name,
                 quality,
+                int(ahead is not None),
             )
             ffmpeg, ffprobe = self._tools()
+            if ahead is None:
+                self._make_room(episode_id, quality)
             result = prepare_video(
                 source,
                 self.service.root / "video",
                 ffmpeg=ffmpeg,
                 ffprobe=ffprobe,
-                progress=lambda value: self.video_jobs.get(key, {}).update(progress=value),
+                progress=(lambda value: job.update(progress=value)) if ahead is None else ahead.progress,
                 quality=quality,
+                **({} if ahead is None else {"run": ahead.run}),
             )
             self._touch_video(result["path"])
             sha = self.service.file_sha256(result["path"])
@@ -2197,7 +2456,7 @@ class IPhoneMedia:
                 # answered from the cache instead of parsed a second time in parallel.
                 self.episode_subtitles(episode_id)
             except Exception:  # noqa: BLE001 - subtitles are fetched again by the phone
-                pass
+                log_ignored()
             resource = str(uuid.uuid5(uuid.UUID(self.service.server_id), "video:" + sha))
             stored = {
                 "resourceId": resource,
@@ -2219,7 +2478,7 @@ class IPhoneMedia:
                         json.dumps(stored),
                     ),
                 )
-            self.video_jobs[key] = {"state": "ready", "progress": 1.0, "message": ""}
+            job.update(state="ready", progress=1.0, message="")
             self._log(
                 "EVENT iphone.video_prepare done episode=%s size=%s seconds=%.1f quality=%s",
                 episode_id,
@@ -2227,12 +2486,18 @@ class IPhoneMedia:
                 time.monotonic() - started,
                 quality,
             )
+        except PrepareCancelled:
+            self._log(
+                "EVENT iphone.video_prepare called_off episode=%s at=%.2f seconds=%.1f quality=%s",
+                episode_id,
+                float(job.get("progress") or 0),
+                time.monotonic() - started,
+                quality,
+            )
+            job.update(state="idle", progress=0.0)
+            return
         except Exception as exc:  # noqa: BLE001 - reported to the phone
-            self.video_jobs[key] = {
-                "state": "failed",
-                "progress": 0.0,
-                "message": str(exc)[-300:] or "Preparation failed",
-            }
+            job.update(state="failed", progress=0.0, message=str(exc)[-300:] or "Preparation failed")
             self._log(
                 "EVENT iphone.video_prepare failed episode=%s seconds=%.1f error=%r",
                 episode_id,
@@ -2240,49 +2505,153 @@ class IPhoneMedia:
                 str(exc)[-300:],
             )
             return
+        # Outside the preparation: a copy that could not be pruned (an external volume, a
+        # permission) never turns this finished preparation into "failed".
+        self.tidy_videos()
+
+    def tidy_videos(self) -> None:
+        """The copies nobody needs go: after each preparation and every few minutes (iphone_ahead)."""
+        error = ""
         try:
-            # Outside the preparation: a copy that could not be pruned (an external volume, a
-            # permission) never turns this finished preparation into "failed".
             self._prune_videos()
         except Exception as exc:  # noqa: BLE001
-            self._log("FAIL step=iphone.video_prune error=%r", str(exc)[:200])
+            error = str(exc)[:200]
+            if error != self._tidy_error:  # once, not every few minutes
+                self._log("FAIL step=iphone.video_prune error=%r", error)
+        self._tidy_error = error
 
-    def _prune_videos(self) -> None:
-        """Keep the prepared copies within the size budget, least recently used first.
-
-        A copy a phone asked for recently or is downloading now is never removed (a phone
-        queue of a whole season prepares one episode after the other); a removed copy is
-        prepared again when a phone asks for it.
-        """
-        folder = self.service.root / "video"
-        # A phone that went away while streaming no longer holds its copy.
-        self._expire_streams()
+    def _video_files(self) -> list[tuple[float, int, Path]]:
+        """The prepared copies: last use, size, path. What an interrupted preparation left a day
+        ago goes; one still being written is no copy yet."""
         now = time.time()
         files: list[tuple[float, int, Path]] = []
-        for path in folder.glob("*.mp4"):
+        for path in (self.service.root / "video").glob("*.mp4"):
             try:
                 stat = path.stat()
             except OSError:
                 continue
             if path.name.endswith(".part.mp4"):
-                # A preparation still being written; one a day old was left by an interrupted run.
                 if now - stat.st_mtime > 86400:
                     path.unlink(missing_ok=True)
                 continue
             with self._video_lock:
                 used = max(stat.st_mtime, self._video_used.get(str(path), 0.0))
             files.append((used, stat.st_size, path))
+        return files
+
+    def _video_episodes(self) -> dict[str, list[tuple[int, str]]]:
+        """Prepared copy (file name) -> its episode and quality; more than one when the
+        episode's row was made again."""
+        with self.service.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT source,result FROM iphone_prepared WHERE source>='video:' AND source<'video;'"
+            ).fetchall()
+        copies: dict[str, list[tuple[int, str]]] = {}
+        for row in rows:
+            # "video:<episode>" or "video:<episode>:<quality>" (_prepared_key).
+            _video, number, quality = f"{row['source']}:".split(":")[:3]
+            try:
+                name, episode = Path(json.loads(row["result"])["path"]).name, int(number)
+            except (KeyError, TypeError, ValueError):
+                continue
+            copies.setdefault(name, []).append((episode, video_quality(quality)))
+        return copies
+
+    def _video_stays(self, names: set[str]) -> dict[str, float]:
+        """How long these prepared copies stay unused, by file name. A copy known under two
+        episode ids stays for the longer one."""
+        from .iphone_inventory import episodes_on_devices
+
+        held = episodes_on_devices(self.service.db)
+        with self.service.db.connect() as conn:
+            unwatched = {
+                int(row["id"])
+                for row in conn.execute(
+                    "SELECT id FROM episodes WHERE state NOT IN ('watched','dropped') AND watched_at IS NULL"
+                )
+            }
+
+        def stay(episode: int, quality: str) -> float:
+            if episode in held:
+                return _VIDEO_ON_PHONE_SECONDS
+            encoded = episode in unwatched and self.encodes(episode, quality)
+            return _VIDEO_ENCODED_SECONDS if encoded else _VIDEO_DONE_SECONDS
+
+        copies = self._video_episodes()
+        return {name: max(stay(*copy) for copy in copies[name]) for name in names if name in copies}
+
+    def _make_room(self, episode_id: int, quality: str) -> None:
+        """Disk space for the copy a phone waits for (a film can take 30 GB). Others go as far as
+        that needs: the ones no phone is expected to ask for, the longest unused first, then what
+        was made ahead, the least likely first. MediaError: it does not fit all the same."""
+        from .disk_space import GB, available_bytes
+
+        folder = self.service.root / "video"
+        needed = self.copy_bytes(episode_id, quality)
+
+        def missing() -> int:
+            free = available_bytes(folder)
+            return 0 if free is None else max(0, needed + _VIDEO_FREE_BYTES - free)
+
+        if not missing():
+            return
+        copies = self._video_episodes()
+
+        def worth(file: tuple[float, int, Path]) -> tuple[float, float]:
+            episodes = copies.get(file[2].name, [])
+            return max((self.ahead.score(episode) for episode, _quality in episodes), default=0.0), file[0]
+
+        self._expire_streams()
+        for used, size, path in sorted(self._video_files(), key=worth):
+            with self._video_lock:
+                idle = time.time() - max(used, self._video_used.get(str(path), 0.0))
+                if str(path) in self._video_streams or idle < _VIDEO_ON_PHONE_SECONDS:
+                    continue
+                path.unlink(missing_ok=True)
+            self._log(
+                "EVENT iphone.video_prune file=%s size=%s idle_s=%.0f reason=room", path.name, size, idle
+            )
+            if not missing():
+                return
+        free = available_bytes(folder) or 0
+        raise MediaError(
+            f"There is no room for this copy on the Mac: it takes {needed / GB:.1f} GB, "
+            f"{free / GB:.1f} GB are free. Choose a smaller copy, or make room on the Mac."
+        )
+
+    def _prune_videos(self) -> None:
+        """Remove the prepared copies nobody needs any more (_video_stays), then keep the rest
+        within the size budget, least recently used first.
+
+        A copy a phone is downloading or playing now is never removed, nor for the budget one it
+        asked for recently (a phone queue of a whole season prepares one episode after the
+        other); a removed copy is prepared again when a phone asks for it.
+        """
+        # A phone that went away while streaming no longer holds its copy.
+        self._expire_streams()
+        now = time.time()
+        files = self._video_files()
+        if not files:
+            return
         files.sort(key=lambda item: item[0], reverse=True)
+        stays = self._video_stays({path.name for _used, _size, path in files})
         total = 0
         for used, size, path in files:
             total += size
-            if total <= _VIDEO_BUDGET_BYTES:
+            stay = stays.get(path.name, _VIDEO_DONE_SECONDS)
+            if now - self._video_watched.get(str(path), 0.0) < _VIDEO_PIN_SECONDS:
+                # Watched from here (another device has it downloaded): the player was only
+                # closed for a while.
+                stay = max(stay, _VIDEO_PIN_SECONDS)
+            if total > _VIDEO_BUDGET_BYTES:
+                stay = min(stay, _VIDEO_PIN_SECONDS)
+            if now - used < stay:
                 continue
             with self._video_lock:
                 # Checked and removed under one lock: a phone that asks for the copy or starts a
                 # transfer or stream meanwhile keeps it (its time read again here).
                 used = max(used, self._video_used.get(str(path), 0.0))
-                if str(path) in self._video_streams or now - used < _VIDEO_PIN_SECONDS:
+                if str(path) in self._video_streams or now - used < stay:
                     continue
                 path.unlink(missing_ok=True)
             total -= size
@@ -2346,6 +2715,8 @@ class IPhoneMedia:
         row = self._episode_row(episode_id)
         path = self._subtitle_file(row)
         if path is None:
+            if self._watched_without_subtitles()(row):
+                return {"schema": 1, "tokenized": True, "cues": []}
             raise MediaError("This episode has no Japanese subtitles")
         stat = path.stat()
         # Whose word IDs the cues carry is part of it: after switching the study provider to
@@ -2368,11 +2739,7 @@ class IPhoneMedia:
         ]
         tokenized = self._tokenize_cues(cues)
         value = {"schema": 1, "tokenized": tokenized, "cues": cues}
-        untokenized = self.__dict__.setdefault("_untokenized_cues", {})
-        if tokenized:
-            untokenized.pop(int(episode_id), None)
-        else:
-            untokenized[int(episode_id)] = time.time()
+        self._note_untokenized(int(episode_id), not tokenized)
         cache.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_json(cache, value, ensure_ascii=False, separators=(",", ":"))
         return value
@@ -2380,9 +2747,31 @@ class IPhoneMedia:
     def _untokenized_suffix(self, episode_id: int) -> str:
         """Cues sent without words (Jiten down or busy): the revision changes every hour until
         they are split, so the phone asks again (it kept them wordless for good)."""
-        if int(episode_id) not in self.__dict__.get("_untokenized_cues", {}):
+        if int(episode_id) not in self._untokenized():
             return ""
         return f"-p{int(time.time() // 3600)}"
+
+    def _untokenized(self) -> set[int]:
+        """Episodes whose cues went to a phone without words. Kept in a file: a Mac started again
+        before the phone's next look said nothing about them, and they stayed wordless."""
+        known = self.__dict__.get("_untokenized_cues")
+        if known is None:
+            try:
+                rows = json.loads((self.service.root / "video" / "without-words.json").read_text("utf-8"))
+                known = {int(row) for row in rows}
+            except (OSError, ValueError, TypeError):
+                known = set()
+            self.__dict__["_untokenized_cues"] = known
+        return known
+
+    def _note_untokenized(self, episode_id: int, wordless: bool) -> None:
+        known = self._untokenized()
+        if wordless == (episode_id in known):
+            return
+        (known.add if wordless else known.discard)(episode_id)
+        target = self.service.root / "video" / "without-words.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(target, sorted(known))
 
     def _tokenize_cues(self, cues: list[dict[str, Any]]) -> bool:
         """Jiten tokens for each cue."""
@@ -2424,6 +2813,7 @@ class IPhoneMedia:
                 for text, group in zip(batch, groups):
                     views.append(paragraph_view(text, group, parsed.get("vocabulary") or [], settings))
         except Exception:  # noqa: BLE001 - Jiten offline: plain text still shows
+            log_ignored()
             return None
         self.live_word_states(views)
         return views
@@ -2441,9 +2831,7 @@ class IPhoneMedia:
         if watched_at and time.time() - watched_at < self.WATCH_RETRY_WINDOW_SECONDS:
             return True
         media_id = int(row.get("media_id") or 0)
-        episode = int(row.get("media_episode_end") or 0) or int(
-            row.get("media_episode") or row.get("episode") or 0
-        )
+        episode = self._numbers(row)[1]
         if not media_id or not episode:
             return False
         from .anilist_tracking import pending_progress
@@ -2465,9 +2853,12 @@ class IPhoneMedia:
         """
         # The watch happened on the phone: counting it does not need the Mac's
         # copy of the file any more (cleanup, a replaced release, a moved folder).
-        row = self._episode_row(episode_id, require_file=False)
+        row = self._marked_row(episode_id)
         api = self.api
         video = Path(str(row["video_path"]))
+        if self._read_before_progress_reset(episode_id, self._observed(value)):
+            # Watched there before the title's progress was reset, sent late: taken back with it.
+            return {"ok": False, "outcome": "reset", "message": ""}
         if self._watch_just_counted(row):
             # Counted already (this is the phone retrying a lost answer): adding
             # its seconds again or re-queueing would count the watch twice. A
@@ -2482,8 +2873,7 @@ class IPhoneMedia:
 
         active = max(active, watch_coverage.coverage(self.service.db, str(row["video_path"])))
         required = max(180.0, duration * 0.65) if duration > 0 else 300.0
-        first_episode = int(row.get("media_episode") or row.get("episode") or 0)
-        last_episode = int(row.get("media_episode_end") or 0) or first_episode
+        first_episode, last_episode = self._numbers(row)
         if last_episode > first_episode and duration > 0 and row.get("media_id"):
             # Two episodes in one file (audit 17А): when the first one is
             # already counted, the second needs 65 % of its own half.
@@ -2497,7 +2887,9 @@ class IPhoneMedia:
                 and int(progress_rows[0].get("progress") or 0) >= first_episode
                 and 0 < boundary < duration
             ):
-                required = max(180.0, (duration - boundary) * 0.65)
+                # On top of what was seen of the first one when it was counted on its own.
+                before = float(self.service.db.get_state(self._part_one_key(row), "") or 0)
+                required = before + max(180.0, (duration - boundary) * 0.65)
         if active + 0.5 < required:
             return {
                 "ok": False,
@@ -2515,7 +2907,7 @@ class IPhoneMedia:
         result: dict[str, Any] = {"ok": True, "outcome": "counted", "message": ""}
         list_status = None
         if media_id and episode and getattr(config.anilist, "access_token", ""):
-            from .anilist_tracking import queue_pending_progress
+            from .anilist_tracking import queue_pending_progress, send_queued_first, status_after_watch
             from .providers.anilist import AniListClient, AniListError
 
             total = None
@@ -2525,6 +2917,7 @@ class IPhoneMedia:
                 total = int(anime[0]["episodes"])
             client = AniListClient(config.anilist.endpoint, access_token=config.anilist.access_token)
             try:
+                send_queued_first(db, client, config, getattr(api, "logger", None), media_id)
                 update = client.update_progress(
                     media_id,
                     episode,
@@ -2541,7 +2934,12 @@ class IPhoneMedia:
                 queue_pending_progress(
                     db, media_id=media_id, episode=episode, total_episodes=total, video=str(video)
                 )
-                update = {"updated": False, "reason": "queued", "progress": episode}
+                update = {
+                    "updated": False,
+                    "reason": "queued",
+                    "progress": episode,
+                    "status": status_after_watch(db.get_anime(media_id), episode, total, config),
+                }
                 result["anilist"] = "queued"
                 result["message"] = str(exc)
                 logger = getattr(api, "logger", None)
@@ -2570,21 +2968,26 @@ class IPhoneMedia:
                     "UPDATE anime SET progress=MAX(progress,?),updated_at=? WHERE media_id=?",
                     (int(update.get("progress") or episode), time.time(), media_id),
                 )
-        db.schedule_cleanup(
-            video,
-            config.agent.delete_after_watched_hours,
-            list_status=list_status,
-            media_id=media_id or None,
-            episode=episode or None,
-        )
+        if row.get("gone"):
+            gone_episodes.mark_watched(db, row, list_status=list_status)
+        else:
+            db.schedule_cleanup(
+                video,
+                config.agent.delete_after_watched_hours,
+                list_status=list_status,
+                media_id=media_id or None,
+                episode=episode or None,
+            )
         if media_id and episode:
             try:
                 for number in range(first_episode or episode, episode + 1):
                     if db.mark_personal_release_watched(media_id, number, watched_at=time.time()):
                         result["schedule"] = "watched"
             except Exception:  # noqa: BLE001 - schedules are optional
-                pass
+                log_ignored()
         watch_coverage.clear(self.service.db, str(row["video_path"]))
+        if last_episode > first_episode:
+            self.service.db.delete_state(self._part_one_key(row))
         logger = getattr(api, "logger", None)
         if logger is not None:
             logger.info(
@@ -2603,7 +3006,7 @@ class IPhoneMedia:
         if finale is None or not finale.warm_due(episode_id):
             return
         try:
-            finale.warm(row if row is not None else self._episode_row(episode_id, require_file=False))
+            finale.warm(row if row is not None else self._marked_row(episode_id))
         except Exception as exc:  # noqa: BLE001 - only a warm-up
             self._log("FAIL step=iphone.finale_warm episode=%s error=%r", episode_id, str(exc)[:200])
 
@@ -2613,10 +3016,7 @@ class IPhoneMedia:
         from .iphone_finale import finale
 
         try:
-            number = int(row.get("media_episode_end") or 0) or int(
-                row.get("media_episode") or row.get("episode") or 0
-            )
-            value = finale(self.api.manager.db, int(row.get("media_id") or 0), number)
+            value = finale(self.api.manager.db, int(row.get("media_id") or 0), self._numbers(row)[1])
         except Exception as exc:  # noqa: BLE001 - the watch counts anyway
             self._log("FAIL step=iphone.finale episode=%s error=%r", row.get("id"), str(exc)[:200])
             value = None
@@ -2628,10 +3028,18 @@ class IPhoneMedia:
         seconds = max(0.0, float(value.get("seconds") or 0))
         duration = max(0.0, float(value.get("duration") or 0))
         observed = self._observed(value)
+        try:
+            episode_id = int(self._marked_row(episode_id)["id"])
+        except MediaError:
+            return {"ok": True}  # an episode this library never had
+        if self._read_before_progress_reset(episode_id, observed):
+            # Read there before the title's progress was reset (sent late): neither the place nor
+            # the parts played come back; the parts counted the reset episode as watched again.
+            return {"ok": True, "kept": "newer"}
         # The parts played there count for watched credit even when the place itself is older
         # than the stored one (sent late after watching offline).
         counted = self._add_watched_parts(episode_id, seconds, duration, value.get("ranges"))
-        stale, stored = self._stale_position(
+        stale = self._stale_position(
             "SELECT playback_position,playback_updated_at FROM episodes WHERE id=?",
             episode_id,
             observed,
@@ -2639,25 +3047,35 @@ class IPhoneMedia:
         )
         if counted:
             # Counted as watched (its place was cleared as for a finished watch).
-            try:
-                row = self._episode_row(episode_id, require_file=False)
-            except MediaError:
-                return {"ok": True, "counted": True}
-            return self._with_finale({"ok": True, "counted": True}, row)
+            return self._with_finale({"ok": True, "counted": True}, self._marked_row(episode_id))
         if stale:
             return {"ok": True, "kept": "newer"}
         # Played there (a download, offline too): the final episode's next entry is ready.
         self._warm_finale(episode_id)
-        # The time it was watched there (as for reading places), never earlier than the place it
-        # replaces: with the arrival time, a place sent late kept out a later one of another device.
         now = time.time()
-        stamp = now if observed is None else max(stored, min(observed, now))
         from .database import _UI_STATE_BUMP_SQL, _resumable
 
-        with self.service.db.connect() as conn:
+        with self.service.db.connection_scope() as conn:
+            if not conn.in_transaction:
+                # The check and the write are one step: mpv saving between them (the check above
+                # read the place before it) had its newer place replaced by this older one.
+                conn.execute("BEGIN IMMEDIATE")
             before = conn.execute(
-                "SELECT state,playback_position,playback_duration FROM episodes WHERE id=?", (episode_id,)
+                "SELECT state,playback_position,playback_duration,playback_updated_at FROM episodes WHERE id=?",
+                (episode_id,),
             ).fetchone()
+            stored = float(before["playback_updated_at"] or 0) if before is not None else 0.0
+            if (
+                before is not None
+                and observed is not None
+                and stored > observed
+                and seconds <= float(before["playback_position"] or 0)
+            ):
+                return {"ok": True, "kept": "newer"}
+            # The time it was watched there (as for reading places), never earlier than the place
+            # it replaces: with the arrival time, a place sent late kept out a later one of another
+            # device.
+            stamp = now if observed is None else max(stored, min(observed, now))
             conn.execute(
                 "UPDATE episodes SET playback_position=?,playback_duration=CASE WHEN ?>0 THEN ? ELSE playback_duration END,"
                 "playback_updated_at=? WHERE id=?",
@@ -2671,6 +3089,57 @@ class IPhoneMedia:
                 conn.execute(_UI_STATE_BUMP_SQL)
         return {"ok": True}
 
+    @staticmethod
+    def _part_one_key(row: dict[str, Any]) -> str:
+        """The state that holds the seconds seen when episode one of a two-episode file was
+        counted (the same as the Mac player's)."""
+        return f"double_episode_part_one:{Path(str(row['video_path'])).expanduser()}"
+
+    def _count_first_part(
+        self, row: dict[str, Any], seconds: float, duration: float, parts: list[tuple[float, float]]
+    ) -> None:
+        """Episode one of a two-episode file is watched when the second one begins, as in the
+        Mac's player: on the phone it counted only with the end of the file."""
+        from . import watch_coverage
+        from .anilist_tracking import queue_pending_progress, send_queued_first, status_after_watch
+        from .providers.anilist import AniListClient, AniListError
+
+        first, last = self._numbers(row)
+        media_id = int(row.get("media_id") or 0)
+        boundary = float(row.get("part_boundary") or 0) or duration / 2
+        if not media_id or last != first + 1 or not 0 < boundary < duration or seconds < boundary:
+            return
+        api, video = self.api, str(row["video_path"])
+        db, config = api.manager.db, api.config
+        anime = db.get_anime(media_id)
+        if anime is None or int(anime.progress or 0) >= first:
+            return
+        seen = watch_coverage.covered_seconds(
+            (start, min(end, boundary)) for start, end in parts if start < boundary
+        )
+        if seen + 0.5 < max(180.0, boundary * 0.65):
+            return
+        total = int(anime.episodes or 0) or None
+        status = status_after_watch(anime, first, total, config)
+        if getattr(config.anilist, "access_token", ""):
+            queue_pending_progress(
+                db, media_id=media_id, episode=first, total_episodes=total, video=video, part_one=True
+            )
+        db.raise_anime_progress(media_id, first)
+        if status:
+            db.set_anime_status(media_id, status)
+        db.set_state(self._part_one_key(row), f"{watch_coverage.covered_seconds(parts):.1f}")
+        self._log("EVENT iphone.first_part_watched media_id=%s episode=%s seen=%.0f", media_id, first, seen)
+        if not getattr(config.anilist, "access_token", ""):
+            return
+        client = AniListClient(config.anilist.endpoint, access_token=config.anilist.access_token)
+        try:
+            send_queued_first(db, client, config, getattr(api, "logger", None), media_id)
+        except AniListError as exc:
+            self._log("RETRY step=iphone.first_part media_id=%s error=%r", media_id, str(exc)[:200])
+        finally:
+            client.close()
+
     # A union count AniList refused is tried again after this long (the place is sent every 15 s).
     UNION_RETRY_SECONDS = 600.0
 
@@ -2682,10 +3151,7 @@ class IPhoneMedia:
         parts = watch_coverage.parse_ranges(ranges)
         if not parts:
             return False
-        try:
-            row = self._episode_row(episode_id, require_file=False)
-        except MediaError:
-            return False
+        row = self._marked_row(episode_id)
         if str(row.get("state") or "") == "watched":
             return False
         duration = duration or float(row.get("playback_duration") or 0)
@@ -2697,6 +3163,10 @@ class IPhoneMedia:
             end_reached=watch_coverage.reaches_end(seconds, parts, duration),
         )
         covered = watch_coverage.covered_seconds(stored["intervals"])
+        try:
+            self._count_first_part(row, seconds, duration, stored["intervals"])
+        except Exception as exc:  # noqa: BLE001 - counted with the end of the file at the latest
+            self._log("FAIL step=iphone.first_part episode=%s error=%r", episode_id, str(exc)[:200])
         if (
             not stored["end_reached"]
             or duration <= 0
@@ -2836,6 +3306,7 @@ class IPhoneMedia:
         try:
             namespace = str(self.api.light_novels.study_token_namespace() or "jiten").casefold()
         except Exception:  # noqa: BLE001 - no reader service yet: Jiten, as before
+            log_ignored()
             return "jiten"
         return namespace if namespace in {"jiten", "jpdb"} else "jiten"
 
@@ -2854,6 +3325,7 @@ class IPhoneMedia:
         try:
             live = api.study_state({"word_id": word, "reading_index": reading}) or {}
         except Exception:  # noqa: BLE001 - state is optional
+            log_ignored()
             live = {}
         return self._word_view(word, reading, detail, live, str(value.get("surface") or ""))
 
@@ -2908,11 +3380,9 @@ class IPhoneMedia:
                 readings.append(text)
         spelling = str(detail.get("spelling") or detail.get("wordTextPlain") or surface or "")
         card = {**detail, **{k: live[k] for k in ("states", "normalizedState") if k in live}}
-        decks = (
-            live.get("studyDeckIds")
-            if isinstance(live.get("studyDeckIds"), list)
-            else detail.get("studyDeckIds")
-        )
+        member = deck_membership(live)
+        if member is None:
+            member = deck_membership(detail)
         return {
             "wordId": word,
             "readingIndex": reading,
@@ -2927,7 +3397,7 @@ class IPhoneMedia:
                 card, str(live.get("rawStateLabel") or detail.get("rawStateLabel") or "")
             ),
             "frequencyRank": frequency_rank(detail, reading),
-            "inDeck": bool(decks) if isinstance(decks, list) else None,
+            "inDeck": member,
             "complete": bool(detail.get("dictionary_complete")),
         }
 
@@ -2935,6 +3405,7 @@ class IPhoneMedia:
         try:
             settings = self.api.light_novels.settings()
         except Exception:  # noqa: BLE001 - no reader service yet: no keys
+            log_ignored()
             return {}
         return {
             "jiten": str(getattr(settings, "jiten_api_key", "") or "").strip(),
@@ -2985,7 +3456,7 @@ class IPhoneMedia:
                 try:
                     reader.invalidate_jiten_live_state(word, reading)
                 except Exception:  # noqa: BLE001 - only a cache: the state comes fresh later anyway
-                    pass
+                    log_ignored()
             accepted += 1
             self._log(
                 "EVENT iphone_direct_grade provider=%s word=%s reading=%s grade=%s outcome=%s",
@@ -3006,15 +3477,19 @@ class IPhoneMedia:
         if not result.get("ok", True):
             raise MediaTemporaryError(str(result.get("message") or "Jiten states are unavailable"))
         furigana, marked = _state_sets(self._reader_settings())
+        ranks = self._word_ranks(pairs)
         rows = []
         for item in result.get("states") or []:
             if not isinstance(item, dict):
                 continue
             try:
-                pair = [int(item.get("wordId")), int(item.get("readingIndex"))]
+                pair = (int(item.get("wordId")), int(item.get("readingIndex")))
             except (TypeError, ValueError):
                 continue
-            rows.append([*pair, state_code(item), token_flags(item, furigana, marked)])
+            flags = token_flags(item, furigana, marked, pair[1])
+            if not flags >> RANK_SHIFT:
+                flags |= rank_flags(ranks.get(pair))
+            rows.append([*pair, state_code(item), flags])
         return {"rows": rows}
 
     def study_parse(self, value: dict[str, Any]) -> dict[str, Any]:
@@ -3052,15 +3527,35 @@ class IPhoneMedia:
             "deck_id": str(value.get("deckId") or ""),
             "sentence": str(value.get("sentence") or "")[:1000],
             "attempt_id": attempt,
+            # The word as it is in the sentence: a long sentence is cut around it, a card's marks it.
+            "surface": str(value.get("surface") or "")[:60],
+            # An add that may have gone through before (sent without the Mac): the decks are read first.
+            "recheck": value.get("recheck") is True,
             # jpdb IDs with jpdb as the provider: the Mac refused every grade of them as "jiten".
             "id_namespace": self._study_namespace(),
         }
+        clip = subtitle_clip.parse(value.get("clip"))
+        if clip is not None:
+            payload["media_source"] = "anime"
         if action == "review":
             payload["grade"] = str(value.get("grade") or "")
         try:
             result = api.study_action(payload) or {}
         except Exception as exc:  # noqa: BLE001 - shown on the phone, never retried silently
-            return {"ok": False, "outcome": "failed", "message": str(exc)}
+            failed: dict[str, Any] = {"ok": False, "outcome": "failed", "message": str(exc)}
+            if _not_sent(exc):
+                failed["later"] = True  # nothing reached the provider: a waiting add goes on waiting
+            return failed
+        if clip is not None and (
+            result.get("auto_added") is True or (action == "add" and result.get("ok") is not False)
+        ):
+            # The word is in the deck: its frame and line go to the card behind the answer.
+            threading.Thread(
+                target=self._card_clip_logged,
+                args=(payload["word_id"], payload["reading_index"], clip),
+                name="iphone-card-clip",
+                daemon=True,
+            ).start()
         if result.get("outcome") == "unknown":
             return {
                 "ok": False,
@@ -3079,6 +3574,74 @@ class IPhoneMedia:
             answer["row"] = row
         return answer
 
+    def study_clip(self, value: dict[str, Any]) -> dict[str, Any]:
+        """The frame and line of a word the phone added to its deck without the Mac.
+
+        ``state``: "done"; "skipped" (never possible: no Jiten+, the episode is gone, the word is
+        in no deck); "later" (Jiten does not answer now: the phone sends it again)."""
+        clip = subtitle_clip.parse(value.get("clip"))
+        word, reading = int(value.get("wordId") or 0), int(value.get("readingIndex") or 0)
+        if clip is None or word <= 0 or reading < 0:
+            raise MediaError("Invalid clip")
+        state, message = self._card_clip_logged(word, reading, clip, check_deck=True)
+        return {"ok": state != "later", "state": state, "message": message}
+
+    def _card_clip_logged(
+        self, word: int, reading: int, clip: subtitle_clip.SubtitleClip, *, check_deck: bool = False
+    ) -> tuple[str, str]:
+        started = time.monotonic()
+        try:
+            state, message = self._card_clip(word, reading, clip, check_deck=check_deck)
+        except Exception as exc:  # noqa: BLE001 - only the card's picture and sound: the word is added
+            state, message = ("later" if _not_sent(exc) else "skipped"), str(exc) or type(exc).__name__
+        self._log(
+            "EVENT iphone.card_clip word=%s reading=%s episode=%s state=%s seconds=%.1f detail=%r",
+            word,
+            reading,
+            clip.episode_id,
+            state,
+            time.monotonic() - started,
+            message[:200],
+        )
+        return state, message
+
+    def _card_clip(
+        self, word: int, reading: int, clip: subtitle_clip.SubtitleClip, *, check_deck: bool
+    ) -> tuple[str, str]:
+        if self._study_namespace() != "jiten":
+            return "skipped", "only Jiten cards hold a picture and a sound"
+        reader = self.api.light_novels
+        if check_deck:
+            decks = reader.fresh_study_deck_ids(word, reading)
+            if decks is None:
+                return "later", "Jiten did not say whether the word is in a deck"
+            if not decks:
+                return "skipped", "the word is in no deck"
+        video = Path(str(self._episode_row(clip.episode_id)["video_path"]))
+        # A picture or sound the card has already (JitenMPV, another line) stays.
+        row = reader.jiten_card_media([(word, reading)]).get((word, reading)) or {}
+        kinds = tuple(
+            kind
+            for kind in ("image", "audio")
+            if not (isinstance(row.get(kind), dict) and row[kind].get("url"))
+        )
+        if not kinds:
+            return "done", "the card has both already"
+        ffmpeg, ffprobe = self._tools()
+        parts = subtitle_clip.cut(video, clip, ffmpeg=ffmpeg, ffprobe=ffprobe, kinds=kinds)
+        if not parts:
+            return "skipped", "ffmpeg could not read the video there"
+        sent = []
+        for kind, name, mime in (
+            ("image", "pudge-anime-frame.jpg", "image/jpeg"),
+            ("audio", "pudge-anime-line.mp3", "audio/mpeg"),
+        ):
+            if kind in parts and reader.jiten_upload_card_media(
+                word, reading, parts[kind], filename=name, mime=mime
+            ):
+                sent.append(f"{kind} {len(parts[kind])} B")
+        return ("done", ", ".join(sent)) if sent else ("skipped", "card media needs Jiten+")
+
     def _graded_state_row(self, word: int, reading: int) -> list[int] | None:
         """The word's state after a grade or an add, [wordId, readingIndex, state, flags], for the
         phone to recolour every occurrence at once; None when Jiten's answer is not fresh (an old
@@ -3088,6 +3651,7 @@ class IPhoneMedia:
         try:
             result = self.api.study_states({"pairs": [[word, reading]]}) or {}
         except Exception:  # noqa: BLE001 - the phone asks for the state itself
+            log_ignored()
             return None
         if not result.get("ok", True):
             return None
@@ -3158,6 +3722,17 @@ class IPhoneMedia:
         sentence = (
             str(example.get("text") or card.get("pudgeContextSentence") or "").replace("**", "").strip()
         )
+        # Which of the words written this way is asked, on the front already (as the Mac's card):
+        # the review's other words spelled like it (confusable_words) and Jiten's other readings.
+        dont_confuse = [
+            {
+                "reading": str(row.get("reading") or "").strip(),
+                "meaning": str(row.get("meaning") or "").strip(),
+            }
+            for row in card.get("pudgeConfusables") or []
+            if isinstance(row, dict)
+        ]
+        other_readings = [str(value or "").strip() for value in card.get("confusableReadings") or []]
         return {
             "wordId": int(card.get("wordId") or 0),
             "readingIndex": wanted,
@@ -3166,6 +3741,8 @@ class IPhoneMedia:
             "meanings": meanings[:8],
             "sentence": sentence,
             "frequencyRank": int(card.get("frequencyRank") or 0) or None,
+            "dontConfuse": [row for row in dont_confuse if row["reading"] or row["meaning"]][:3],
+            "confusableReadings": list(dict.fromkeys(filter(None, other_readings)))[:5],
         }
 
     def _gate_view(self, status: dict[str, Any]) -> dict[str, Any]:
@@ -3507,14 +4084,8 @@ class IPhoneMedia:
             payload = {"page_count": pages, "dwell_policy": "page-dwell-v1"}
             method = "iphone_reader_visible"
         elif kind == "anime":
-
-            def episode_media() -> Any:
-                # The file may already be cleaned up after watching; its row still names the episode.
-                with self.service.db.connect() as conn:
-                    row = conn.execute("SELECT video_path FROM episodes WHERE id=?", (item,)).fetchone()
-                return ledger.anime_episode_media(Path(str(row["video_path"]))) if row else None
-
-            ref = media("anime", episode_media)
+            # The file may already be cleaned up after watching, or its row replaced or deleted.
+            ref = media("anime", lambda: ledger.anime_row_media(self._marked_row(item)))
             first = {"position_seconds": max(0.0, float(first.get("seconds") or 0))}
             last = {"position_seconds": max(0.0, float(last.get("seconds") or 0))}
             moved = last["position_seconds"] - first["position_seconds"]
@@ -3664,9 +4235,9 @@ def streak(days: list[dict[str, Any]], today: str | None = None) -> int:
     return count
 
 
-# Phone copies of an episode. "original": as before (video copied when the iPhone decodes it,
-# else H.264 3.5 Mbit/s). The smaller ones are HEVC re-encodes (VideoToolbox on the Mac: the
-# hardware encoder, several times real time) for keeping more episodes on the device: about
+# Phone copies of an episode. "original": the video copied when the iPhone decodes it, else
+# 10-bit HEVC 2.5 Mbit/s. The smaller ones are HEVC re-encodes (VideoToolbox on the Mac: the
+# hardware encoder, many times real time) for keeping more episodes on the device: about
 # 270 MB / 140 MB per 24 min instead of 1.5 GB. Timing is the source's either way (no seek, no
 # offset): the Mac's subtitles fit every copy.
 VIDEO_QUALITIES: dict[str, dict[str, int]] = {
@@ -3677,7 +4248,12 @@ VIDEO_QUALITIES: dict[str, dict[str, int]] = {
 # Container overhead of an MP4 over its streams' bit rates.
 _MP4_OVERHEAD = 1.015
 # Bit rates of an original copy that is re-encoded (not H.264 4:2:0 or HEVC).
-_ORIGINAL_ENCODE_KBPS = 3500 + 160
+_ORIGINAL_ENCODE_KBPS = 2500 + 160
+# VideoToolbox's HEVC in 10 bits with speed before size. Measured on 1080p (M4 Max): 650 frames
+# a second where its H.264 at 3.5 Mbit/s made 430, a third smaller and nearer to the source
+# (VMAF 96 against 95 on three shows, and no worse in their worst frames); at 720p 1000 where
+# 8-bit HEVC made 670. Every device of the app (iOS 17) decodes it in hardware.
+_FAST_HEVC = ["-c:v", "hevc_videotoolbox", "-prio_speed", "1", "-profile:v", "main10", "-pix_fmt", "p010le"]
 
 
 def video_quality(value: Any) -> str:
@@ -3725,25 +4301,30 @@ def _video_key(source: Path, stat: os.stat_result, quality: str) -> str:
     ).hexdigest()[:32]
 
 
+def _original_video_options(*, darwin: bool) -> list[list[str]]:
+    """ffmpeg's video options of an original the iPhone does not decode (10-bit H.264, VP9, AV1),
+    best first; H.264 for a Mac (or an ffmpeg) without the fast HEVC, and elsewhere."""
+    fit = ["-vf", "scale='min(1920,iw)':-2"]
+    encoder = "h264_videotoolbox" if darwin else "libx264"
+    h264 = ["-c:v", encoder, "-b:v", "3500k", "-pix_fmt", "yuv420p", *fit, "-tag:v", "avc1"]
+    return [[*_FAST_HEVC, "-b:v", "2500k", *fit, "-tag:v", "hvc1"], h264] if darwin else [h264]
+
+
 def _smaller_video_options(quality: str, source_kbps: int, *, darwin: bool) -> list[list[str]]:
-    """ffmpeg's video options of a smaller copy, best first: VideoToolbox HEVC on the Mac, H.264
-    from VideoToolbox when the Mac's GPU has no HEVC encoder; libx265 elsewhere (tests, Linux)."""
+    """ffmpeg's video options of a smaller copy, best first: VideoToolbox HEVC on the Mac (8 bits,
+    also in software, when it has no 10-bit encoder), H.264 from VideoToolbox when the Mac's GPU
+    has no HEVC encoder; libx265 elsewhere (tests, Linux)."""
     settings = VIDEO_QUALITIES[quality]
     kbps = _reencode_kbps(settings["videoKbps"], source_kbps)
     # Scaled down only (a 480p source stays 480p); the display aspect is kept (scale keeps it
     # through the sample aspect ratio). A keyframe every 4-5 s: a seek lands quickly.
     # The height rounded down to even as well: yuv420p encoders refuse an odd one (a cropped
     # 405p/531p source kept its odd height; -2 only rounds the width).
-    common = [
-        "-vf",
-        f"scale=-2:'2*trunc(min({settings['height']},ih)/2)'",
-        "-pix_fmt",
-        "yuv420p",
-        "-g",
-        "120",
-    ]
+    fit = ["-vf", f"scale=-2:'2*trunc(min({settings['height']},ih)/2)'", "-g", "120"]
+    common = [*fit, "-pix_fmt", "yuv420p"]
     if darwin:
         return [
+            [*_FAST_HEVC, "-b:v", f"{kbps}k", *fit, "-tag:v", "hvc1"],
             [
                 "-c:v",
                 "hevc_videotoolbox",
@@ -3776,6 +4357,59 @@ def _smaller_video_options(quality: str, source_kbps: int, *, darwin: bool) -> l
     ]
 
 
+def _with_audio(
+    videos: list[list[str]], audio: dict[str, Any] | None, settings: dict[str, int], *, darwin: bool
+) -> list[list[str]]:
+    """Each attempt's video options with those of its sound: an original's AAC copied, else AAC in
+    stereo. On a Mac the first attempt has AudioToolbox's encoder, at its quick setting where the
+    video is only copied (the sound is then all there is to wait for: 4 s where ffmpeg's took 13,
+    no farther from the source and starting on the same sample); every fallback has ffmpeg's."""
+    if audio is None:
+        return videos
+    if not settings and audio.get("codec_name") == "aac":
+        return [[*video, "-c:a", "copy"] for video in videos]
+    stereo = ["-b:a", f"{settings['audioKbps'] if settings else 160}k", "-ac", "2"]
+    plain = [[*video, "-c:a", "aac", *stereo] for video in videos]
+    if not darwin:
+        return plain
+    quick = "2" if "copy" in videos[0] else "0"
+    first = [*videos[0], "-c:a", "aac_at", "-aac_at_quality", quick, *stereo]
+    if (_positive_int(audio.get("sample_rate")) or 0) > 48000:
+        first += ["-ar", "48000"]  # the highest it takes
+    return [first, *(plain[1:] or plain)]
+
+
+class PrepareCancelled(Exception):
+    """A preparation called off (``PrepareRun.cancel``): nothing failed."""
+
+
+class PrepareRun:
+    """A preparation nobody waits for: it runs behind everything else on the Mac and can be
+    called off (iphone_ahead)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cancelled = False
+        self._process: subprocess.Popen[str] | None = None
+
+    def start(self, command: list[str], **options: Any) -> subprocess.Popen[str]:
+        with self._lock:
+            if self._cancelled:
+                raise PrepareCancelled
+            self._process = subprocess.Popen(background_command(command), **options)
+            return self._process
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._cancelled = True
+            if self._process is not None and self._process.poll() is None:
+                self._process.kill()
+
+    @property
+    def cancelled(self) -> bool:
+        return self._cancelled
+
+
 def prepare_video(
     source: Path,
     folder: Path,
@@ -3784,10 +4418,12 @@ def prepare_video(
     ffprobe: str,
     progress: Callable[[float], Any] | None = None,
     quality: str = "original",
+    run: PrepareRun | None = None,
 ) -> dict[str, Any]:
     """MP4 that AVPlayer plays offline: video copied when the iPhone decodes it, Japanese audio as AAC.
 
-    ``quality`` "smaller" / "saver" (VIDEO_QUALITIES): a smaller HEVC copy, kept separately."""
+    ``quality`` "smaller" / "saver" (VIDEO_QUALITIES): a smaller HEVC copy, kept separately.
+    ``run``: in the background, ended by its ``cancel`` (PrepareCancelled)."""
     from .subtitles.stt import _select_japanese_audio_stream
 
     quality = video_quality(quality)
@@ -3800,7 +4436,7 @@ def prepare_video(
             "-v",
             "error",
             "-show_entries",
-            "stream=index,codec_type,codec_name,pix_fmt:format=duration,bit_rate",
+            "stream=index,codec_type,codec_name,pix_fmt,sample_rate:format=duration,bit_rate",
             "-of",
             "json",
             str(source),
@@ -3841,35 +4477,15 @@ def prepare_video(
             source_kbps = int(float((info.get("format") or {}).get("bit_rate") or 0) / 1000)
         except (TypeError, ValueError):
             source_kbps = 0
-        attempts = _smaller_video_options(quality, source_kbps, darwin=darwin)
+        videos = _smaller_video_options(quality, source_kbps, darwin=darwin)
     elif _copies_video(codec, str(video.get("pix_fmt") or "yuv420p")):
-        attempts = [["-c:v", "copy", "-tag:v", "hvc1" if codec == "hevc" else "avc1"]]
+        videos = [["-c:v", "copy", "-tag:v", "hvc1" if codec == "hevc" else "avc1"]]
     else:
-        encoder = "h264_videotoolbox" if darwin else "libx264"
-        attempts = [
-            [
-                "-c:v",
-                encoder,
-                "-b:v",
-                "3500k",
-                "-pix_fmt",
-                "yuv420p",
-                "-vf",
-                "scale='min(1920,iw)':-2",
-                "-tag:v",
-                "avc1",
-            ]
-        ]
-    tail: list[str] = []
-    if audio is not None:
-        if settings:
-            tail += ["-c:a", "aac", "-b:a", f"{settings['audioKbps']}k", "-ac", "2"]
-        elif audio.get("codec_name") == "aac":
-            tail += ["-c:a", "copy"]
-        else:
-            tail += ["-c:a", "aac", "-b:a", "160k", "-ac", "2"]
-    temporary = target.with_name(target.stem + ".part.mp4")
-    tail += [
+        videos = _original_video_options(darwin=darwin)
+    attempts = _with_audio(videos, audio, settings, darwin=darwin)
+    # A run called off removes its own file only: the one that replaced it writes by then.
+    temporary = target.with_name(target.stem + (".ahead.part.mp4" if run is not None else ".part.mp4"))
+    tail = [
         "-sn",
         "-dn",
         "-map_metadata",
@@ -3883,12 +4499,13 @@ def prepare_video(
     ]
     for number, options in enumerate(attempts):
         try:
-            _run_prepare(command + options + tail, temporary, target, duration, progress)
+            _run_prepare(command + options + tail, temporary, target, duration, progress, run)
             break
         except MediaTemporaryError:
             raise
         except MediaError:
-            # VideoToolbox without an HEVC encoder (an older Mac): its H.264 next.
+            # VideoToolbox without that encoder (an older Mac), an ffmpeg without the option or
+            # without AudioToolbox: the next one.
             if number == len(attempts) - 1:
                 raise
     return {"path": target, "durationMs": round(duration * 1000)}
@@ -3900,6 +4517,7 @@ def _run_prepare(
     target: Path,
     duration: float,
     progress: Callable[[float], Any] | None,
+    run: PrepareRun | None = None,
 ) -> None:
     # ffmpeg's messages go to a file: through a second pipe read only after stdout ended, a
     # damaged file's decoder errors (over ~64 KB) blocked ffmpeg and Pudge for good and the
@@ -3907,7 +4525,8 @@ def _run_prepare(
     limit = video_prepare_timeout(duration)
     timed_out = threading.Event()
     with tempfile.TemporaryFile() as messages:
-        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=messages, text=True)
+        start = subprocess.Popen if run is None else run.start
+        process = start(command, stdout=subprocess.PIPE, stderr=messages, text=True)
 
         def stop() -> None:
             timed_out.set()
@@ -3930,6 +4549,8 @@ def _run_prepare(
                         pass
             code = process.wait()
             watchdog.cancel()
+            if run is not None and run.cancelled:
+                raise PrepareCancelled
             if timed_out.is_set():
                 raise MediaTemporaryError(
                     f"ffmpeg did not finish preparing the episode within {round(limit / 60)} min"

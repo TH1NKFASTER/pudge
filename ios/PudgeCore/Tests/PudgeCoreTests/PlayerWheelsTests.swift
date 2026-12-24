@@ -68,6 +68,19 @@ final class PlayerWheelsTests: XCTestCase {
         XCTAssertFalse(MacWatchedEpisodes.watchedOnMac(number: 1, listed: false, progress: 0))
     }
 
+    func testAProgressResetTakesBackWhatWasWatchedBefore() {
+        func forgets(_ resetAt: Double?, watched: Bool = false, countedAt: Double? = nil, partsSince: Double? = nil, placeAt: Double) -> Bool {
+            ProgressReset.forgets(resetAt: resetAt, watched: watched, countedAt: countedAt, partsSince: partsSince, placeAt: placeAt)
+        }
+        XCTAssertFalse(forgets(nil, partsSince: 10, placeAt: 20))
+        XCTAssertTrue(forgets(100, partsSince: 90, placeAt: 120))  // the first minutes are from before
+        XCTAssertFalse(forgets(100, partsSince: 110, placeAt: 120))
+        XCTAssertTrue(forgets(100, watched: true, countedAt: 95, partsSince: 50, placeAt: 120))
+        XCTAssertFalse(forgets(100, watched: true, countedAt: 130, partsSince: 50, placeAt: 130))  // watched again since
+        XCTAssertTrue(forgets(100, placeAt: 80))   // an older build's record: by its place
+        XCTAssertFalse(forgets(100, placeAt: 120))
+    }
+
     func testThePhonesOwnPlaceOrWatchWins() {
         func adopts(watchedHere: Bool = false, unsent: Bool = false, playing: Bool = false) -> Bool {
             MacWatchedEpisodes.adopts(number: 4, listed: false, progress: 4, watchedHere: watchedHere,

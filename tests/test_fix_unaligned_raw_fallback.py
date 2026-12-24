@@ -8,6 +8,7 @@ subtitles at all ("waiting_subtitles").
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 from pudge import syncing
 from pudge.cli import _confident_raw_unsynced_candidate
@@ -75,6 +76,7 @@ def test_the_phone_is_told_the_subtitles_are_not_aligned(tmp_path: Path) -> None
 
     media = object.__new__(IPhoneMedia)
     media.video_jobs = {}
+    media.service = SimpleNamespace(root=tmp_path)  # type: ignore[assignment]
     media._prepared_video = lambda *a, **k: None  # type: ignore[method-assign]
     row = {
         "id": 3, "media_id": 9, "number": 7, "number_end": None, "anime_title": "Show", "title": "",

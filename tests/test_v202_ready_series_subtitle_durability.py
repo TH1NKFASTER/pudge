@@ -295,7 +295,7 @@ def test_successful_subtitle_job_stores_durable_selection_not_cache_path(tmp_pat
                 "",
             )
 
-    monkeypatch.setattr("pudge.manager.subprocess.Popen", FakeProcess)
+    monkeypatch.setattr("pudge.prepare_worker.subprocess.Popen", FakeProcess)
     assert manager.process_subtitle_jobs(limit=1) == 1
 
     row = manager.db.episode_by_path(video)

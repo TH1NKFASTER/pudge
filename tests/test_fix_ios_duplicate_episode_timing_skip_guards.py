@@ -45,7 +45,7 @@ def test_one_copy_per_episode_and_no_second_download() -> None:
     download = _flat(
         MEDIA,
         "func download(_ episode: EpisodeItem, quality chosen: VideoQuality? = nil) async {",
-        "videoCancelled.remove(episode.id)",
+        "let run = videoRuns.begin(episode.id)",
     )
     assert "if let other = otherCopy(of: episode) {" in download and "return" in download
     after = _flat(
@@ -54,9 +54,43 @@ def test_one_copy_per_episode_and_no_second_download() -> None:
         "let background",
     )
     assert after.index("otherCopy(of: episode)") < after.index("videoJobItems[episode.id] = episode")
-    assert "defer { videoJobs[episode.id] = nil videoJobItems[episode.id] = nil" in _flat(MEDIA)
+    flat = _flat(MEDIA)
+    assert "videoJobs[episode.id] = nil videoJobItems[episode.id] = nil downloadingCopies" in flat
     all_ = _flat(MEDIA, "func downloadAll(_ items: [EpisodeItem]) {", "guard !pending.isEmpty")
-    assert "EpisodeCopies.unique(items)" in all_ and "otherCopy(of: item) == nil" in all_
+    assert "EpisodeCopies.uniqueByTitle(items)" in all_ and "otherCopy(of: item) == nil" in all_
+    tapped = _flat(MEDIA, "func downloadNext(_ item: EpisodeItem", "/// Downloads many episodes")
+    assert tapped.index("if let other = otherCopy(of: item) {") < tapped.index("queue([item], tapped: true)")
+
+
+def test_a_download_cancelled_and_started_again_at_once_is_the_only_one() -> None:
+    """The old one slept up to 15 s between two attempts, saw no cancel any more (the new one had
+    cleared it) and went on: two wrote one partial file (PudgeCore testDownloadRuns...)."""
+    media = source(MEDIA)
+    assert "videoCancelled" not in media and "readingCancelled" not in media
+    cancel = _flat(MEDIA, "func cancelDownload(_ id: Int) {", "func videoQuality(")
+    assert "videoRuns.cancel(id)" in cancel
+    download = _flat(
+        MEDIA,
+        "func download(_ episode: EpisodeItem, quality chosen: VideoQuality? = nil) async {",
+        "private func preparedVideo(",
+    )
+    # Its row, its files and its marks stay when it ends as the replaced one.
+    assert download.index("if !videoRuns.isReplaced(episode.id, run) {") < download.index(
+        "videoJobs[episode.id] = nil"
+    )
+    failed = download[download.index("} catch { // Cut by the network") :]
+    assert failed.index("if videoRuns.isReplaced(episode.id, run) { return }") < failed.index(
+        "Self.removePartial("
+    )
+    # Every wait of the download asks: the Mac's preparation, the pause between two attempts.
+    assert download.count("stopped: stopped) else { return }") == 2
+    fetch = _flat(MEDIA, "private func fetch(", "private func transfer(")
+    assert "cancelled: { !self.videoRuns.isCurrent(id, run) }" in fetch
+    reading = _flat(MEDIA, "func downloadReading(", "private nonisolated static func packageRecord(")
+    assert "cancelled: { !self.readingRuns.isCurrent(key, run) }" in reading
+    assert reading.index("if readingRuns.isReplaced(key, run) { return false }") < reading.index(
+        "app.message = error.localizedDescription } return false"
+    )
 
 
 def test_timing_wheel_has_its_own_state_and_is_kept_per_episode() -> None:
@@ -69,7 +103,7 @@ def test_timing_wheel_has_its_own_state_and_is_kept_per_episode() -> None:
     # wheel picker was set back mid-flick (tests/test_fix_ios_player_handles_wheels_size_watched.py).
     assert "CompactWheel(values: SubtitleDelayWheel.values, value: $tenths," in sheet
     assert (
-        ".onChange(of: tenths) { _, value in delays.set(SubtitleDelayWheel.ms(fromTenths: value), for: episodeId) }"
+        ".onChange(of: tenths) { _, value in delays.set(SubtitleDelayWheel.ms(fromTenths: value), for: episodeId, source: source) }"
         in sheet
     )
     assert "Binding(get:" not in sheet
@@ -91,12 +125,13 @@ def test_timing_wheel_has_its_own_state_and_is_kept_per_episode() -> None:
     media = _flat(MEDIA)
     assert "await sendSubtitleDelays(client)" in media
     assert (
-        'client.media("episodes/\\(id)/subtitle-delay", post: SubtitleDelayRequest(ms: ms), as: OkResponse.self)'
+        'client.media("episodes/\\(id)/subtitle-delay", post: SubtitleDelayRequest(ms: ms, source: source), as: OkResponse.self)'
         in media
     )
     assert "subtitleDelays.adopt(mac: item.subtitleDelayMs, for: item.id)" in media
     for name in (
         "testTimingIsKeptPerEpisodeAndTheMacValueOnlyWhenNothingWaits",
+        "testTimingKeepsTheSubtitleItWasSetFor",
         "testOneItemPerEpisodeNumberKeepsTheDownloadedCopy",
     ):
         assert f"func {name}()" in source(CORE_TESTS)

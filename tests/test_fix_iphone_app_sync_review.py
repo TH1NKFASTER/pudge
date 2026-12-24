@@ -60,7 +60,8 @@ def test_ios3_books_the_mac_replaced_or_removed_are_marked_and_rejections_are_sh
     refresh = _swift(MODEL, "func refresh() async {", "private func moveCarriedPlaces(")
     # Round 5: also not while a book of the catalog was left out as unreadable.
     assert (
-        "if catalog.preparing != true, (catalog.errors ?? []).isEmpty, catalog.skipped.isEmpty {" in refresh
+        "if catalog.preparing != true, (catalog.errors ?? []).isEmpty, catalog.skipped.isEmpty, justPrepared.isEmpty {"
+        in refresh
     )
     assert "try store.retireMissing(serverId: catalog.serverId, listed: catalog.items" in refresh
     retire = _swift(STORE, "public func retireMissing(", "public func retiredReasons(")
@@ -68,7 +69,11 @@ def test_ios3_books_the_mac_replaced_or_removed_are_marked_and_rejections_are_sh
     assert 'assets.contains(book.assetId) ? "edition" : "removed"' in retire
     reload = _swift(MODEL, "func reloadLocal() {", "func reloadTransfers()")
     # IOSPERF: published only when changed.
-    assert "let shown = allBooks.filter { retired[$0.id] == nil || (try? store.ready($0)) == true }" in reload
+    # Shown while downloaded, unless a downloaded book of the Mac has all its files (isPart).
+    assert (
+        "retired[book.id] == nil || ((try? store.ready(book)) == true "
+        "&& !listed.contains { book.isPart(of: $0) && (try? store.ready($0)) == true })" in reload
+    )
     assert "if shown != books { books = shown }" in reload
     status = _swift(MODEL, "func syncStatus(", "private func configure(")
     assert '"Older edition: the Mac has a newer one"' in status
@@ -139,7 +144,7 @@ def test_ios10_hashing_frees_each_chunk_and_a_download_is_hashed_once() -> None:
         TRANSFERS, "didFinishDownloadingTo location: URL)", "func urlSession(_ session: URLSession, task:"
     )
     assert (
-        "try FileIntegrity.verify(temporary, sha256: record.part.sha256, sizeBytes: record.part.sizeBytes)"
+        "try FileIntegrity.verify(whole, sha256: record.part.sha256, sizeBytes: record.part.sizeBytes)"
         in finished
     )
     assert "try store.markVerified(record.part, at: final, hashed: record.part.sha256)" in finished
@@ -150,9 +155,9 @@ def test_ios10_hashing_frees_each_chunk_and_a_download_is_hashed_once() -> None:
 
 def test_ios11_download_progress_reloads_only_the_transfers() -> None:
     progress = _swift(TRANSFERS, "didWriteData bytesWritten: Int64,", "func urlSessionDidFinishEvents(")
-    assert "try? store.saveTransfer(record); notifyProgress()" in progress
+    assert "try? store.saveTransfer(record) } notifyProgress()" in progress
     model = _swift(MODEL)
-    assert "transferManager?.onProgress = { [weak self] in self?.reloadTransfers() }" in model
+    assert "transferManager?.onProgress = { [weak self] in self?.reloadTransfers(); " in model
     assert (
         "func reloadTransfers() { if let records = try? store.transfers(), records != transfers { transfers = records } }"
         in model
@@ -168,16 +173,16 @@ def test_ios15_only_covers_are_fetched_for_books_not_downloaded() -> None:
     assert "[$0.cover, $0.readAlong]" not in covers
 
 
-def test_ios7_books_the_mac_prepares_on_request_are_listed_with_a_prepare_button() -> None:
+def test_ios7_books_the_mac_prepares_on_request_are_listed_and_download_like_the_others() -> None:
     refresh = _swift(MODEL, "func refresh() async {", "private func moveCarriedPlaces(")
     assert 'let lazy = macSupports("lazy-catalog")' in refresh
     assert '"/api/v2/catalog?lazy=1"' in refresh
-    prepare = _swift(MODEL, "func prepareOnMac(", "/// Statistics: time read and watched here")
+    prepare = _swift(MODEL, "private func prepareWanted(", "/// Statistics: time read and watched here")
     assert (
         'connection.post("/api/v2/assets/prepare", value: Request(assetId: item.assetId), as: PrepareAnswer.self)'
         in prepare
     )
-    assert "Task { await model.prepareOnMac(item) }" in _swift(LIBRARY)
+    assert "Button { model.download(item) } label: { BookDownloadLabel() }" in _swift(LIBRARY)
 
 
 def test_websec7_the_phone_finds_its_mac_under_any_advertised_name() -> None:
@@ -196,7 +201,7 @@ def test_websec7_the_phone_finds_its_mac_under_any_advertised_name() -> None:
         CONNECTION, "func send<T: Decodable>(", "/// Raw bytes of a small resource"
     )
     found = _swift(MODEL, "discovery.onAddress = {", "discovery.start(serverId:")
-    assert "if named { self.macAvailable = false }" in found
+    assert "if named, self.paired?.samePairing(as: saved) == true { self.macAvailable = false }" in found
     assert "guard info.serverId == mac.serverId && info.protocolMajor == 2" in found
 
 

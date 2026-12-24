@@ -42,7 +42,7 @@ def _api(tmp_path: Path, episodes=None):
 def _episode(tmp_path: Path, number: int):
     path = tmp_path / f"{number:02d}.mkv"
     path.write_bytes(b"x")
-    return SimpleNamespace(video_path=path, episode=number)
+    return LibraryEpisode(media_id=99, title="Planning Test", episode=number, video_path=path)
 
 
 def test_planning_download_button_hidden_while_job_is_running(tmp_path: Path) -> None:

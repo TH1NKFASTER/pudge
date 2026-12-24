@@ -37,6 +37,7 @@ from .archive_limits import (
     ArchiveBudget,
     ArchiveTooLargeError,
     extract_member,
+    open_archive,
     read_member,
 )
 from .branding import APP_SLUG
@@ -73,6 +74,8 @@ from .jpdb_parse import (
 )
 from .word_states import (
     DEFAULT_WORD_COLORS,
+    POPULAR_WORD_COLOR,
+    POPULAR_WORD_RANK,
     WORD_STATES,
     jiten_profile_colors,
     normalized_word_state,
@@ -97,7 +100,9 @@ from .review_providers import (
     ReviewProviderError,
     credential_account_key,
     provider_capabilities,
+    reviewed_after,
 )
+from .logging_utils import log_ignored
 
 
 class LightNovelError(RuntimeError):
@@ -157,6 +162,8 @@ def permanent_import_failure(exc: BaseException) -> bool:
 # a request that hangs longer is settled later from the review history
 # (review_unknown.py) instead of holding the grades queued behind it.
 STRICT_REVIEW_TIMEOUT_SECONDS = 15.0
+# An Undo this long after its grade first asks Jiten whether the card was reviewed again since.
+UNDO_LOOKS_AFTER_SECONDS = 120.0
 
 
 class JitenUnavailableError(LightNovelError):
@@ -698,6 +705,10 @@ def _romaji_to_hiragana(value: str) -> str:
             out.append("っ")
             index += 1
             continue
+        if text.startswith("tch", index):  # Hepburn: Botchan, matcha
+            out.append("っ")
+            index += 1
+            continue
         matched = False
         for width in (3, 2, 1):
             kana = table.get(text[index : index + width])
@@ -914,13 +925,20 @@ def _epub_join(parent: PurePosixPath, href_path: str) -> str:
     return joined
 
 
+def _epub_member(zf: zipfile.ZipFile, name: str, *, limit: int, budget: ArchiveBudget) -> bytes:
+    try:
+        return read_member(zf, name, limit=limit, budget=budget)
+    except RuntimeError as exc:  # zipfile: "password required for extraction"
+        raise LightNovelError(err("archive.encrypted")) from exc
+
+
 def _epub_cover_blob(path: Path) -> tuple[bytes, str] | None:
     """Read only an EPUB cover without parsing chapter bodies."""
-    with zipfile.ZipFile(path) as zf:
+    with open_archive(path) as zf:
         budget = ArchiveBudget(BOOK_ARCHIVE_LIMIT)
 
         def read(name: str, limit: int = TEXT_MEMBER_LIMIT) -> bytes:
-            return read_member(zf, name, limit=limit, budget=budget)
+            return _epub_member(zf, name, limit=limit, budget=budget)
 
         try:
             container = _xml_root(read("META-INF/container.xml"))
@@ -1018,12 +1036,12 @@ _EPUB_RAW_REUSE_LIMIT = 64 * 1024 * 1024
 
 
 def _epub_metadata(path: Path) -> tuple[str, list[tuple[str, str]], tuple[bytes, str] | None]:
-    with zipfile.ZipFile(path) as zf:
+    with open_archive(path) as zf:
         # Members are read with size caps: a tiny EPUB could unpack to gigabytes.
         budget = ArchiveBudget(BOOK_ARCHIVE_LIMIT)
 
         def read(name: str, limit: int = TEXT_MEMBER_LIMIT) -> bytes:
-            return read_member(zf, name, limit=limit, budget=budget)
+            return _epub_member(zf, name, limit=limit, budget=budget)
 
         try:
             container = _xml_root(read("META-INF/container.xml"))
@@ -1618,6 +1636,9 @@ class LightNovelSettings:
     word_color_blacklisted: str = DEFAULT_WORD_COLORS["blacklisted"]
     word_color_suspended: str = DEFAULT_WORD_COLORS["suspended"]
     word_color_redundant: str = DEFAULT_WORD_COLORS["redundant"]
+    # New words in no deck up to this frequency rank have a colour of their own (0: they have not).
+    popular_word_rank: int = POPULAR_WORD_RANK
+    word_color_popular: str = POPULAR_WORD_COLOR
     pitch_accent_color: str = "#9ec5ff"
     translation_language: str = "en"
     audiobook_generation_provider: str = "off"
@@ -1669,6 +1690,19 @@ def jiten_marked_sentence(sentence: str, surface: str) -> str:
         after = after[:keep_after]
         before, after = before.lstrip(), after.rstrip()
     return f"{before}**{word}**{after}"
+
+
+def jiten_deck_sentence(sentence: str, surface: str = "") -> str | None:
+    """The sentence a word goes to a study deck with, None for none.
+
+    Jiten takes 150 characters (AddDeckWordRequest) and refuses the whole add for a longer one,
+    so a long sentence (light novels) is cut around the word.
+    """
+    text = str(sentence or "")
+    if len(text) <= JITEN_SENTENCE_MAX:
+        return text or None
+    marked = jiten_marked_sentence(text, surface)
+    return marked.replace("**", "") if marked else text[:JITEN_SENTENCE_MAX].rstrip()
 
 
 def _same_file_content(first: Path, second: Path) -> bool:
@@ -1784,6 +1818,8 @@ class LightNovelService:
             "highlight_optimal_words",
             "word_color_theme",
             *(f"word_color_{state}" for state in WORD_STATES),
+            "popular_word_rank",
+            "word_color_popular",
             "pitch_accent_color",
             "audiobook_generation_provider",
             "audiobook_tts_model",
@@ -1855,6 +1891,14 @@ class LightNovelService:
         if not result:
             result = [part for part in default.split(",") if part]
         return ",".join(result)
+
+    @staticmethod
+    def _popular_rank(value: Any, fallback: int) -> int:
+        """A frequency limit of the settings: 0 is off; what is no number keeps ``fallback``."""
+        try:
+            return max(0, min(1_000_000, int(float(value))))
+        except (TypeError, ValueError, OverflowError):
+            return fallback
 
     @staticmethod
     def _word_color(value: Any, fallback: str) -> str:
@@ -2356,6 +2400,8 @@ class LightNovelService:
             highlight_optimal_words=values.get("highlight_optimal_words", "1") != "0",
             word_color_theme=color_theme,
             **{f"word_color_{state}": color for state, color in word_colors.items()},
+            popular_word_rank=self._popular_rank(values.get("popular_word_rank"), POPULAR_WORD_RANK),
+            word_color_popular=word_color(values.get("word_color_popular"), POPULAR_WORD_COLOR),
             pitch_accent_color=self._word_color(values.get("pitch_accent_color"), "#9ec5ff"),
             # Selection translation is intentionally not an independent setting.
             # It always follows General -> Language; legacy ln_settings rows are ignored.
@@ -2503,6 +2549,10 @@ class LightNovelService:
                 )
                 for state in WORD_STATES
             },
+            "popular_word_rank": str(
+                self._popular_rank(values.get("popular_word_rank"), current.popular_word_rank)
+            ),
+            "word_color_popular": word_color(values.get("word_color_popular"), current.word_color_popular),
             "pitch_accent_color": self._word_color(
                 values.get("pitch_accent_color", current.pitch_accent_color),
                 current.pitch_accent_color,
@@ -2641,6 +2691,8 @@ class LightNovelService:
             "highlight_optimal_words": s.highlight_optimal_words,
             "word_color_theme": s.word_color_theme,
             **{f"word_color_{state}": getattr(s, f"word_color_{state}") for state in WORD_STATES},
+            "popular_word_rank": s.popular_word_rank,
+            "word_color_popular": s.word_color_popular,
             "pitch_accent_color": s.pitch_accent_color,
             "translation_language": s.translation_language,
             "translation_google_fallback": s.translation_google_fallback,
@@ -2888,7 +2940,7 @@ class LightNovelService:
         restored = 0
         try:
             self.cover_cache_dir.mkdir(parents=True, exist_ok=True)
-            with zipfile.ZipFile(source) as zf:
+            with open_archive(source) as zf:
                 budget = ArchiveBudget(BOOK_ARCHIVE_LIMIT)
                 for info in zf.infolist():
                     if (
@@ -3120,7 +3172,7 @@ class LightNovelService:
             # order without sending binary/image markup to Jiten.
             image_urls: dict[str, str] = {}
             try:
-                with zipfile.ZipFile(source) as zf:
+                with open_archive(source) as zf:
                     budget = ArchiveBudget(BOOK_ARCHIVE_LIMIT)
                     for _chapter_title, chapter_text in chapters:
                         for marker in re.findall(r"\[\[PUDGE_EPUB_IMAGE:[A-Za-z0-9_-]+\]\]", chapter_text):
@@ -3890,9 +3942,10 @@ class LightNovelService:
             except Exception:
                 detail = str(getattr(response, "text", "") or "").strip()
             detail = detail[:200]
-            raise LightNovelError(
-                err("ln.jitenHttp", status=response.status_code, detail=": " + detail if detail else "")
-            )
+            failure = err("ln.jitenHttp", status=response.status_code, detail=": " + detail if detail else "")
+            if response.status_code == 429:
+                raise JitenUnavailableError(failure, reason="rate_limited")  # not applied: may go later
+            raise LightNovelError(failure)
         try:
             data = response.json() if response.content else {}
         except ValueError as exc:
@@ -4123,7 +4176,7 @@ class LightNovelService:
                     key,
                 )
         except Exception:  # noqa: BLE001 - no database (test double): memory is enough
-            pass
+            log_ignored()
 
     def _invalidated_since(self, key: tuple[str, int, int], started: float) -> bool:
         """The word changed (graded, added) after a request for its state was sent: that answer
@@ -4162,6 +4215,7 @@ class LightNovelService:
                             fetched = now - (now_wall - float(row["fetched_at"] or 0.0))
                             found[(int(row["word_id"]), int(row["reading_index"]))] = (fetched, payload)
         except Exception:  # noqa: BLE001 - an unreadable cache is only a miss
+            log_ignored()
             return {}
         if stale_row is not None and float(stale_row["stale_before"] or 0.0) > 0:
             mono = now - (now_wall - float(stale_row["stale_before"]))
@@ -4259,7 +4313,7 @@ class LightNovelService:
                     (account_key, time.time()),
                 )
         except Exception:  # noqa: BLE001
-            pass
+            log_ignored()
 
     def check_jiten_overview_version(self, token: str, account_key: str) -> bool | None:
         """Ask Jiten's overview-version once; True when it changed (all states are then stale)."""
@@ -4279,6 +4333,7 @@ class LightNovelService:
                 return None
             data = response.json()
         except Exception:  # noqa: BLE001 - states keep their 15 minutes
+            log_ignored()
             return None
         raw_version = data.get("version") if isinstance(data, dict) else data
         # No version in the answer is no version (not the text "None", which never changed).
@@ -4305,7 +4360,7 @@ class LightNovelService:
                     (account_key, version),
                 )
         except Exception:  # noqa: BLE001 - no database: compare within this run only
-            pass
+            log_ignored()
         # The version this process saw last decides (another Pudge process, the agent or
         # the mpv study helper, may have saved the new one already); on the first check of
         # a run, the version the last run saved.
@@ -4919,27 +4974,39 @@ class LightNovelService:
         value = str(query or "").strip()
         if not value:
             return []
-        match = re.fullmatch(r"(?:https://jiten\.moe/decks/media/)?([1-9][0-9]*)(?:/detail/?)?", value)
-        if match:
-            deck_id = int(match.group(1))
-            main, _children = self._jiten_detail_with_subdecks(deck_id)
-            if not main:
-                raise LightNovelError(err("ln.jitenDeckNotFound"))
-            return [dict(main, deckId=deck_id)]
+        link = re.fullmatch(r"https://jiten\.moe/decks/media/([1-9][0-9]*)(?:/detail/?)?", value)
+        if link:
+            return [self._jiten_deck(int(link.group(1)))]
         payload = self._jiten_get(
             "media-deck/get-media-decks",
             {"titleFilter": value[:300], "mediaType": self._jiten_media_type("novel", "NOVEL"), "offset": 0},
         )
-        return [
+        rows = [
             row
             for row in (payload.get("data") or [])
             if isinstance(row, dict) and int(row.get("deckId") or 0) > 0
         ][:30]
+        if re.fullmatch(r"[1-9][0-9]*", value):
+            # A deck's number, or a title that is one: 86 was only ever deck 86.
+            try:
+                deck = self._jiten_deck(int(value))
+            except LightNovelError:
+                if not rows:
+                    raise
+            else:
+                rows = [row for row in rows if int(row["deckId"]) != int(value)][:29] + [deck]
+        return rows
+
+    def _jiten_deck(self, deck_id: int) -> dict[str, Any]:
+        main, _children = self._jiten_detail_with_subdecks(deck_id)
+        if not main:
+            raise LightNovelError(err("ln.jitenDeckNotFound"))
+        return dict(main, deckId=deck_id)
 
     def bind_jiten_book(self, book_id: int, deck_id: int | None) -> dict[str, Any]:
         self.book(book_id)
         if deck_id is not None:
-            self.search_jiten_books(str(int(deck_id)))  # Validate the selected deck before writing.
+            self._jiten_deck(int(deck_id))  # Validate the selected deck before writing.
         with self._connection() as conn:
             conn.execute(
                 "UPDATE ln_books SET jiten_deck_id=?,updated_at=? WHERE id=?", (deck_id, time.time(), book_id)
@@ -5158,7 +5225,16 @@ class LightNovelService:
             with self._connection() as conn:
                 word_lexicon.remember(conn, vocabulary, digest=str(digest or ""))
         except Exception:  # noqa: BLE001 - names of words are a convenience of the word lists
-            pass
+            log_ignored()
+
+    def word_ranks(self, pairs: list[tuple[int, int]]) -> dict[tuple[int, int], int]:
+        """Jiten's frequency ranks of words met in parsed texts (never asks Jiten)."""
+        try:
+            with self._connection() as conn:
+                return word_lexicon.ranks(conn, pairs)
+        except Exception:  # noqa: BLE001 - an unreadable table is only a miss
+            log_ignored()
+            return {}
 
     def word_names(self, pairs: list[tuple[int, int]], *, fetch: int = 0) -> dict[tuple[int, int], dict]:
         """Spelling, reading, meaning and parts of speech of many words, without waiting for
@@ -5172,6 +5248,7 @@ class LightNovelService:
             with self._connection() as conn:
                 found = word_lexicon.lookup(conn, wanted)
         except Exception:  # noqa: BLE001 - an unreadable table is only a miss
+            log_ignored()
             found = {}
         missing = [pair for pair in wanted if pair not in found]
         if not missing:
@@ -5377,12 +5454,17 @@ class LightNovelService:
     def prune_study_parses(self, *, now: float | None = None) -> int:
         """Drop Jiten parses of one-off study texts unused for 90 days, and the oldest beyond 50k.
 
-        Only Jiten study texts (``jiten-v1`` rows that are no book chapter) are pruned: jpdb
-        parses (their keys are account-scoped, not chapter hashes), book chapters and the
-        bubbles of manga volumes still in the library (their OCR text) are kept. Batches
-        left by a chapter that never finished parsing go after 90 days."""
+        Of the Jiten parses only study texts (``jiten-v1`` rows that are no book chapter) are
+        pruned: book chapters and the bubbles of manga volumes still in the library (their OCR
+        text) are kept. jpdb parses are keyed by account and text together: those of the
+        library's chapters for the account in Settings are kept, others go after 90 days (without
+        a jpdb account in Settings nobody can tell them apart: after a year). Batches left by a
+        chapter that never finished parsing go after 90 days."""
         moment = time.time() if now is None else float(now)
         cutoff = moment - self.STUDY_PARSE_KEEP_SECONDS
+        # Before the connection: settings() opens one of its own. Outside WAL a chapter being opened
+        # meanwhile wrote after the first one and before the second, and all three waited 30 s.
+        token = self.settings().jpdb_api_token
         with self._connection() as conn:
             conn.execute("CREATE TEMP TABLE IF NOT EXISTS pudge_parse_keep(text_hash TEXT PRIMARY KEY)")
             conn.execute("DELETE FROM temp.pudge_parse_keep")
@@ -5403,6 +5485,15 @@ class LightNovelService:
                 conn.executemany(
                     "INSERT OR IGNORE INTO temp.pudge_parse_keep VALUES(?)", ((key,) for key in keys)
                 )
+            if token:
+                scope = ("jpdb", credential_account_key("jpdb", token))
+                conn.executemany(
+                    "INSERT OR IGNORE INTO temp.pudge_parse_keep VALUES(?)",
+                    [
+                        (self._parse_cache_key(str(row[0]), scope),)
+                        for row in conn.execute("SELECT DISTINCT text_hash FROM ln_chapters").fetchall()
+                    ],
+                )
             one_off = (
                 "parser_schema='jiten-v1' AND text_hash NOT IN (SELECT text_hash FROM ln_chapters) "
                 "AND text_hash NOT IN (SELECT text_hash FROM temp.pudge_parse_keep)"
@@ -5413,6 +5504,11 @@ class LightNovelService:
             ).rowcount
             removed += conn.execute(
                 f"DELETE FROM ln_parse_cache WHERE {one_off} AND COALESCE(used_at,created_at)<?", (cutoff,)
+            ).rowcount
+            removed += conn.execute(
+                "DELETE FROM ln_parse_cache WHERE parser_schema=? AND COALESCE(used_at,created_at)<? "
+                "AND text_hash NOT IN (SELECT text_hash FROM temp.pudge_parse_keep)",
+                (JPDB_PARSER_SCHEMA, cutoff if token else moment - 4 * self.STUDY_PARSE_KEEP_SECONDS),
             ).rowcount
             removed += conn.execute(
                 f"DELETE FROM ln_parse_cache WHERE text_hash IN (SELECT text_hash FROM ln_parse_cache "
@@ -6867,6 +6963,9 @@ class LightNovelService:
             restored = re.sub(flexible, preferred, restored, flags=re.IGNORECASE)
         return restored
 
+    # Until then (monotonic) a stored Google translation is shown without asking an LLM that failed.
+    _llm_translation_retry_at = 0.0
+
     def translate_selection(
         self,
         text: str,
@@ -6902,13 +7001,24 @@ class LightNovelService:
             row = conn.execute(
                 "SELECT translation,provider FROM ln_translation_cache WHERE cache_key=?", (cache_key,)
             ).fetchone()
-        if row is not None:
-            return {
+        stored = (
+            {
                 "translation": str(row["translation"]),
                 "target_language": target,
                 "provider": str(row["provider"] or ""),
                 "cached": True,
             }
+            if row is not None
+            else None
+        )
+        # Google's translation from before the LLM was on, or while it did not answer, is not
+        # the answer for ever: the LLM is asked, and Google's stays while it still does not.
+        if stored and not (
+            stored["provider"] == "google"
+            and self.config.llm.enabled
+            and time.monotonic() >= self._llm_translation_retry_at
+        ):
+            return stored
         settings = self.settings()
         if self.config.llm.enabled:
             provider = "local_llm"
@@ -6926,6 +7036,10 @@ class LightNovelService:
                     self._translate_online(protected, target), replacements
                 )
         except Exception as primary_exc:
+            if provider == "local_llm":
+                self._llm_translation_retry_at = time.monotonic() + 600
+            if stored:
+                return stored
             if provider == "local_llm" and not (
                 google_fallback and settings.translation_google_fallback and settings.google_translate
             ):
@@ -7185,25 +7299,38 @@ class LightNovelService:
         }
 
     def set_position(
-        self, book_id: int, chapter_index: int, offset: float, *, known_at: float | None = None
+        self,
+        book_id: int,
+        chapter_index: int,
+        offset: float,
+        *,
+        known_at: float | None = None,
+        read_at: float | None = None,
     ) -> bool:
         """The reading place alone (where the volume opens, progress); the marker keeps its rules.
 
         With ``known_at`` (see save_bookmark) a place behind one stored after that time is
-        not saved: False."""
+        not saved: False. ``read_at``: when it was read, on a phone, which may send it later. It is
+        kept out the same way and gets that time, never one earlier than the place it replaces
+        (with the time it arrived, a place read offline and sent late kept out another device's
+        later reading; the Mac reader keeps out its own older saves by it)."""
         now = time.time()
         chapter = max(0, int(chapter_index))
         position = max(0.0, min(1.0, float(offset)))
+        since = known_at if known_at is not None else read_at
         with self._connection() as conn:
+            # The check and the write are one step: a place saved between them was replaced.
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT current_chapter,current_offset,position_updated_at FROM ln_books WHERE id=?",
                 (int(book_id),),
             ).fetchone()
             if row is None:
                 raise LightNovelError(err("ln.notFound"))
+            stored = float(row["position_updated_at"] or 0.0)
             if (
-                known_at is not None
-                and float(row["position_updated_at"] or 0.0) > float(known_at)
+                since is not None
+                and stored > float(since)
                 and (chapter, position)
                 < (int(row["current_chapter"] or 0), float(row["current_offset"] or 0.0))
             ):
@@ -7213,9 +7340,10 @@ class LightNovelService:
                     chapter,
                 )
                 return False
+            at = now if read_at is None else max(stored + 0.001, min(float(read_at), now))
             conn.execute(
                 "UPDATE ln_books SET current_chapter=?,current_offset=?,position_updated_at=?,updated_at=? WHERE id=?",
-                (chapter, position, now, now, int(book_id)),
+                (chapter, position, at, now, int(book_id)),
             )
         return True
 
@@ -7511,6 +7639,7 @@ class LightNovelService:
         backend = str(settings.study_backend or "jiten").casefold()
         if backend != "jiten":
             raise LightNovelError(err("ln.strictGateJitenOnly"))
+        asked_at = time.time()
         try:
             provider = JitenReviewProvider(settings.jiten_api_key)
             result = provider.list_strict_review_candidates(
@@ -7519,6 +7648,7 @@ class LightNovelService:
                 trusted_previous_keys=set(trusted_previous_keys or set()),
             )
             cards = [card for card in (result.get("cards") or []) if isinstance(card, dict)]
+            self.note_offered(cards, asked_at)
             self.cache_jiten_words(cards, resolve=8)  # gate cards are shown next: fetch their entries
 
             def enrich_media():
@@ -7539,7 +7669,7 @@ class LightNovelService:
                             )
                     except Exception:
                         # User card media is optional and must never make the gate fail.
-                        pass
+                        log_ignored()
                     result["cards"] = cards
 
             result["cards"] = cards
@@ -7548,6 +7678,32 @@ class LightNovelService:
             return result
         except ReviewProviderError as exc:
             raise LightNovelError(str(exc)) from exc
+
+    def _review_moments(self) -> dict[str, Any]:
+        return self.__dict__.setdefault(
+            "_review_moments_state",
+            {"lock": threading.Lock(), "offered": {}, "graded": {}, "sending": set()},
+        )
+
+    def _review_card(self, word_id: int, reading_index: int) -> tuple[str, int, int]:
+        key = credential_account_key("jiten", self.settings().jiten_api_key)
+        return key, int(word_id), int(reading_index)
+
+    def note_offered(self, cards: Iterable[dict[str, Any]], at: float) -> None:
+        """Jiten said at ``at`` that these cards are due (strict_review_submit)."""
+        moments = self._review_moments()
+        rows = {
+            self._review_card(card["wordId"], card["readingIndex"]): float(at)
+            for card in cards
+            if card.get("wordId") is not None and card.get("readingIndex") is not None
+        }
+        with moments["lock"]:
+            offered = moments["offered"]
+            for card in rows:
+                offered.pop(card, None)  # the last ones told stay the longest
+            offered.update(rows)
+            for card in list(offered)[: max(0, len(offered) - 4000)]:
+                del offered[card]
 
     def strict_review_submit(
         self,
@@ -7570,6 +7726,16 @@ class LightNovelService:
             raise LightNovelError(err("ln.strictGateJitenOnly"))
         review_count_before: int | None = None
         attempted_at = time.time()
+        moments, card = self._review_moments(), self._review_card(word_id, reading_index)
+        with moments["lock"]:
+            if card in moments["sending"]:
+                # The Mac and a phone graded the card at the same moment, in two gates: the
+                # second one waits, and is told below that the card was reviewed.
+                raise JitenUnavailableError(
+                    err("review.jitenCardBeingGraded"), reason="in_flight", retry_after=2.0
+                )
+            moments["sending"].add(card)
+            offered_at = moments["offered"].get(card)
         try:
             provider = JitenReviewProvider(settings.jiten_api_key)
             # Revalidate immediately before the mutation. This prevents a stale
@@ -7579,6 +7745,10 @@ class LightNovelService:
             # review-history from a slow POST /review.
             started = time.perf_counter()
             state = provider.validate_strict_review_candidate(int(word_id), int(reading_index))
+            if offered_at is not None and reviewed_after(state, offered_at):
+                # On a phone or on Jiten's own page, while the card waited here: a second grade
+                # would count twice in its schedule.
+                raise ReviewProviderError(err("review.jitenCardReviewedElsewhere"))
             review_count_before = int(state.get("review_count") or 0)
             revalidate_ms = round((time.perf_counter() - started) * 1000.0, 1)
             mutation_started = time.perf_counter()
@@ -7591,6 +7761,10 @@ class LightNovelService:
                 timeout=timeout,
             )
             self.invalidate_jiten_live_state(int(word_id), int(reading_index))
+            with moments["lock"]:
+                moments["graded"][card] = time.time()
+                if len(moments["graded"]) > 2000:
+                    del moments["graded"][next(iter(moments["graded"]))]
             result["revalidate_ms"] = revalidate_ms
             result["mutation_ms"] = round((time.perf_counter() - mutation_started) * 1000.0, 1)
             result["provider_total_ms"] = round((time.perf_counter() - started) * 1000.0, 1)
@@ -7610,6 +7784,9 @@ class LightNovelService:
             raise JitenUnavailableError(str(exc), reason="rate_limited", retry_after=exc.retry_after) from exc
         except ReviewProviderError as exc:
             raise LightNovelError(str(exc)) from exc
+        finally:
+            with moments["lock"]:
+                moments["sending"].discard(card)
 
     def strict_review_resolve(
         self,
@@ -7686,9 +7863,17 @@ class LightNovelService:
         backend = str(settings.study_backend or "jiten").casefold()
         if backend != "jiten":
             raise LightNovelError(err("ln.strictGateJitenOnly"))
+        moments, card = self._review_moments(), self._review_card(word_id, reading_index)
+        with moments["lock"]:
+            graded_at = moments["graded"].get(card)
         try:
             provider = JitenReviewProvider(settings.jiten_api_key)
             started = time.perf_counter()
+            if graded_at is not None and time.time() - graded_at > UNDO_LOOKS_AFTER_SECONDS:
+                # Jiten takes back the card's last review, whoever gave it: after a while that
+                # may be one given on a phone or on Jiten's own page.
+                if reviewed_after(provider.lookup_state(int(word_id), int(reading_index)), graded_at):
+                    raise ReviewProviderError(err("review.undoNewerReview"))
             result = provider.undo_review(int(word_id), int(reading_index))
             self.invalidate_jiten_live_state(int(word_id), int(reading_index))
             result["mutation_ms"] = round((time.perf_counter() - started) * 1000.0, 1)
@@ -7725,10 +7910,26 @@ class LightNovelService:
         *,
         filename: str = "pudge-manga-page.jpg",
     ) -> None:
-        if not image_bytes:
-            return
+        self.jiten_upload_card_media(
+            word_id,
+            reading_index,
+            image_bytes,
+            filename=str(filename or "pudge-manga-page.jpg"),
+            mime="image/jpeg",
+        )
+
+    def jiten_upload_card_media(
+        self, word_id: int, reading_index: int, data: bytes, *, filename: str, mime: str
+    ) -> bool:
+        """Put a picture or a sound on the word's Jiten card (Jiten tells them apart by the type).
+
+        False when nothing was sent: no data, or Jiten said before that the account has no
+        Jiten+. Raises JitenUnavailableError when it may be tried again later.
+        """
+        if not data:
+            return False
         if getattr(self, "_jiten_card_media_denied", False):
-            return  # card media needs Jiten+; said once this session, not on every add
+            return False  # card media needs Jiten+; said once this session, not on every add
         token = str(self.settings().jiten_api_key or "").strip()
         if not token:
             raise LightNovelSetupRequired(err("ln.jitenTokenMissing"))
@@ -7743,11 +7944,11 @@ class LightNovelService:
                 "POST",
                 url,
                 headers=headers,
-                files={"file": (str(filename or "pudge-manga-page.jpg"), image_bytes, "image/jpeg")},
+                files={"file": (filename, data, mime)},
                 timeout=30,
             )
-        except (httpx.TimeoutException, httpx.NetworkError, jiten_client.JitenRefused) as exc:
-            raise LightNovelError(err("ln.jitenMediaUploadFailed", error=exc)) from exc
+        except (httpx.TransportError, jiten_client.JitenRefused) as exc:
+            raise JitenUnavailableError(err("ln.jitenMediaUploadFailed", error=exc)) from exc
         if response.status_code >= 400:
             detail = ""
             try:
@@ -7759,9 +7960,13 @@ class LightNovelService:
             if response.status_code in {402, 403}:
                 self._jiten_card_media_denied = True
                 raise LightNovelError(err("ln.jitenPlusRequired"))
-            raise LightNovelError(
-                err("ln.jitenMediaHttp", status=response.status_code, detail=": " + detail if detail else "")
+            failure = err(
+                "ln.jitenMediaHttp", status=response.status_code, detail=": " + detail if detail else ""
             )
+            if response.status_code in {408, 429} or response.status_code >= 500:
+                raise JitenUnavailableError(failure)
+            raise LightNovelError(failure)
+        return True
 
     def _resolve_review_grade(self, provider: str, grade: str) -> str:
         """UI action id of the active review mode -> provider wire grade."""
@@ -7812,7 +8017,7 @@ class LightNovelService:
             previous = store.get(key)
             store[key] = (previous[0] if previous else now, str(attempt_id))
 
-    def _fresh_study_deck_ids(self, word_id: int, reading_index: int) -> list[int] | None:
+    def fresh_study_deck_ids(self, word_id: int, reading_index: int) -> list[int] | None:
         """Jiten deck membership read right now; None when Jiten did not say (unknown or stale)."""
         try:
             rows = self.jiten_live_states([(int(word_id), int(reading_index))], force=True)
@@ -7850,6 +8055,7 @@ class LightNovelService:
         media_filename: str = "",
         media_source: str = "",
         surface: str = "",
+        recheck: bool = False,
     ) -> dict[str, Any]:
         backend = backend.casefold()
         namespace = str(id_namespace or ("jiten" if backend == "jiten" else "")).casefold()
@@ -7917,7 +8123,7 @@ class LightNovelService:
             # Legacy review callers without a selected deck keep the single-send path.
             selected_deck = int(deck_id) if str(deck_id or "").isdigit() else None
             if selected_deck is not None:
-                deck_ids = self._fresh_study_deck_ids(*pair)
+                deck_ids = self.fresh_study_deck_ids(*pair)
                 if deck_ids is None:
                     mining_skipped = True
                     self._log(
@@ -7936,7 +8142,7 @@ class LightNovelService:
                                     "wordId": int(word_id),
                                     "readingIndex": int(reading_index),
                                     "occurrences": 1,
-                                    "sentence": (sentence[:150] if sentence else None),
+                                    "sentence": jiten_deck_sentence(sentence, surface),
                                     "source": "pudge",
                                 },
                             )
@@ -8049,13 +8255,14 @@ class LightNovelService:
             if deck_id is None or not str(deck_id).isdigit():
                 raise LightNovelError(err("ln.chooseJitenDeck"))
             # Even when the page image could not be prepared, a manga add keeps its sentence.
-            # A VN line (Screen text panel / VN page) is mined like a manga page.
-            from_manga = bool(media_image) or str(media_source or "").casefold() in {"manga", "vn"}
+            # A VN line (Screen text panel / VN page) and a subtitle line of the iPhone's player
+            # are mined like a manga page.
+            from_manga = bool(media_image) or str(media_source or "").casefold() in {"manga", "vn", "anime"}
             already_added = False
-            if self._study_unknown_entry("add", pair) is not None:
-                # An earlier add of this word may have reached Jiten: read the deck
-                # membership before adding again.
-                deck_ids = self._fresh_study_deck_ids(*pair)
+            if recheck or self._study_unknown_entry("add", pair) is not None:
+                # An earlier add of this word may have reached Jiten (also one the iPhone sent
+                # itself, `recheck`): read the deck membership before adding again.
+                deck_ids = self.fresh_study_deck_ids(*pair)
                 if deck_ids is None:
                     return {
                         "ok": False,
@@ -8073,10 +8280,7 @@ class LightNovelService:
                             "wordId": int(word_id),
                             "readingIndex": int(reading_index),
                             "occurrences": 1,
-                            # From the manga reader, like mining from a review: the deck
-                            # keeps 150 characters and the full sentence is attached to
-                            # the card. Other adds keep the whole sentence as before.
-                            "sentence": ((sentence[:150] if from_manga else sentence) if sentence else None),
+                            "sentence": jiten_deck_sentence(sentence, surface),
                             "source": "pudge",
                         },
                     )
@@ -8998,6 +9202,7 @@ class LightNovelService:
             try:
                 book = self.book(book_id)
             except Exception:  # noqa: BLE001 - a deleted book only loses the better name
+                log_ignored()
                 book = {}
             if not media_id:
                 media_id = int(book.get("anilist_id") or 0)
@@ -9098,7 +9303,7 @@ class LightNovelService:
                 try:
                     qbt.delete(added_hash, delete_files=True)
                 except Exception:
-                    pass
+                    log_ignored()
             raise
         finally:
             qbt.close()
@@ -9285,7 +9490,7 @@ class LightNovelService:
                 raise LightNovelError(err("ln.archiveMissing", name=relative.name))
             archives.append(source)
             if suffix == ".zip":
-                with zipfile.ZipFile(source) as archive:
+                with open_archive(source) as archive:
                     members = [
                         name
                         for name in archive.namelist()
@@ -9473,6 +9678,7 @@ class LightNovelService:
         try:
             return self.volume_downloads()
         except Exception:  # noqa: BLE001 - the notice list never breaks the Light novels page
+            log_ignored()
             return []
 
     def dismiss_volume_download(self, torrent_hash: str, volume: int) -> dict[str, Any]:

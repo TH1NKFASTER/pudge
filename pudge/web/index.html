@@ -1609,7 +1609,6 @@ function scheduleLnStatePoll(){
 }
 
 function lnBookCard(book,compact=false){
-  const chapterCount=Number(book.chapter_count||book.chapters?.length||0);
   const readingProgress=Math.max(0,Math.min(1,Number(book.reading_progress||0))),percent=book.finished?100:Math.min(99,Math.round(readingProgress*100));
   const anilistUrl=book.anilist_id?`https://anilist.co/manga/${Number(book.anilist_id)}`:'';
   const coverAttr=anilistUrl?` data-ln-anilist-url="${escapeHtml(anilistUrl)}"`:'';
@@ -1868,8 +1867,11 @@ function renderLightNovels(){
   box.dataset.lnRenderVersion=String(Number(ui.lnState.version||0));
   box.dataset.lnRenderLanguage=ui.lang;
   ui.lnRenderSignature=lnStateRenderSignature(ui.lnState);
-  hydrateLnCardJiten();updatePageSelectionActions();focusSeriesScrollersSoon(box);window.PudgeLnLibrary?.refresh?.();
-  if(anchor&&scrollHost)requestAnimationFrame(()=>window.PudgeLibraryShelves?.restoreScrollAnchor?.(box,scrollHost,anchor));
+  hydrateLnCardJiten();updatePageSelectionActions();
+  // Each series' list gets its height first: before that the page is shorter, and one read near its
+  // end came back a hundred pixels higher.
+  focusSeriesScrollers(box);focusSeriesScrollersSoon(box);window.PudgeLnLibrary?.refresh?.();
+  if(anchor&&scrollHost)window.PudgeLibraryShelves?.restoreScrollAnchor?.(box,scrollHost,anchor);
 }
 function injectLnBook(book){
   if(!book)return;
@@ -1967,6 +1969,11 @@ const LN_WORD_STATES=['new','not_in_deck','young','mature','mastered','due','bla
 // Raw state classes next to the word's colour class, minus the other colour states'
 // names (a Mature+Due word must not also match .state-due).
 function lnRawStateClasses(states,normalized){return [...new Set((states||[]).map(x=>String(x||'').toLowerCase().replace(/[^a-z0-9-]/g,'-')))].filter(x=>x&&(x===normalized||!LN_WORD_STATES.includes(x))).map(x=>`state-${x}`);}
+// Everything a word's look comes from: its mark, its state's colour, the raw states, a popular new word.
+function lnStudyWordClasses(card={},states=card.cardState||card.states||[]){
+  const normalized=lnStudyNormalizedState(card),marked=lnCardMatchesStates(card,ui.lnUnderlineStates??ui.lnState?.settings?.underline_states??LN_DEFAULT_UNDERLINE_STATES);
+  return [...new Set([...(marked?['ln-study-mark-enabled']:[]),`state-${normalized}`,...lnRawStateClasses(states,normalized),...(globalThis.PudgeReadingTools?.study?.isPopularNewWord?.(card)?['pudge-popular-word']:[])])];
+}
 function lnKanaForRuby(value){return String(value||'').normalize('NFKC').replace(/[ァ-ヶ]/g,ch=>String.fromCharCode(ch.charCodeAt(0)-0x60));}
 function lnFallbackTokenReading(surface,token,card={}){
   const tokenReading=String(token?.reading||'').replace(/[^\u3040-\u30ffー]/g,'');
@@ -2185,7 +2192,7 @@ function lnScrollPerfFinish(){
 }
 async function exportLnPairedTrace(){const payload={schema:1,perf_revision:'ln-paired-v178',clock_revision:'paired-clock-v180',scroll_perf_revision:'ln-scroll-v181',book:{id:Number(ui.lnBook?.id||0),title:String(ui.lnBook?.title||''),audiobook_id:Number(ui.lnPairedState?.audiobook_id||0)},chapter:{index:Number(ui.lnChapter?.chapter_index||0),title:String(ui.lnChapter?.title||'')},alignment:ui.lnPairedState?.alignment||null,events:Array.isArray(ui.lnPairedTrace)?ui.lnPairedTrace:[],scroll_perf:{revision:'ln-scroll-v181',capabilities:ui.lnScrollPerfCapabilities||null,events:Array.isArray(ui.lnScrollPerfTrace)?ui.lnScrollPerfTrace:[],visible_images:ui.lnScrollPerfVisibleImages instanceof Map?[...ui.lnScrollPerfVisibleImages.values()]:[]},select_debug:window.PudgeSelect?.trace?.()||[],selection_debug:{history:Array.isArray(ui.lnSelectionTrace)?ui.lnSelectionTrace:[],current:lnSelectionState()}};const result=await pywebview.api.light_novel_export_audio_sync_trace(payload);toast(PudgeI18n.t('ui.traceSaved',{path:result.path}));return result;}
 function renderLnTokenBody(surface,token,card){
-  const settings=ui.lnChapter?.settings||ui.lnState?.settings||{},state=lnStudyNormalizedState(card),unknown=!['mature','mastered','redundant','blacklisted','suspended'].includes(state);
+  const settings=ui.lnChapter?.settings||ui.lnState?.settings||{};
   const unknownOnly=true,wantsFurigana=(ui.lnFuriganaEnabled??settings.show_furigana)!==false&&lnCardMatchesStates(card,ui.lnFuriganaStates??settings.furigana_states??LN_DEFAULT_FURIGANA_STATES),contextFurigana=settings.furigana_on_hover!==false||settings.furigana_on_reading!==false;
   if(wantsFurigana&&unknownOnly)return renderLnRubySurface(surface,token,card);
   if(contextFurigana)return `<span class="ln-context-furigana">${renderLnRubySurface(surface,token,card)}</span>`;
@@ -2234,7 +2241,7 @@ function renderLnParagraph(text,tokens,pIndex,vocab,audioBase=0,contextText="",c
     const token=ordered[i],rawStart=Number(token.start||0),rawEnd=Number(token.end??(rawStart+Number(token.length||0)));
     if(!Number.isFinite(rawStart)||!Number.isFinite(rawEnd)||rawEnd<=rawStart||rawStart<pos||rawStart>text.length)continue;
     const start=rawStart,end=Math.min(text.length,rawEnd);appendGap(start);const surface=text.slice(start,end);if(!surface){pos=end;continue;}
-    const card=token.card||vocab.get(`${token.wordId}:${token.readingIndex}`)||{};const states=(card.cardState||card.states||[]).map(x=>String(x));const normalized=lnStudyNormalizedState(card);const key=`${pIndex}:${i}`,sentence=String(contextText||text),offset=contextText?Number(contextOffset||0):0;ui.lnTokenMap.set(key,{...token,card,surface,sentence,contextStart:start+offset,contextEnd:end+offset});const raw=lnRawStateClasses(states,normalized).join(' ');const markEnabled=lnCardMatchesStates(card,ui.lnUnderlineStates??ui.lnState?.settings?.underline_states??LN_DEFAULT_UNDERLINE_STATES);const body=renderLnTokenBody(surface,token,card),audioStart=audioBase+audioLocal;audioLocal+=lnAudioTextLength(surface);const audioEnd=audioBase+audioLocal;const audioDetail=lnRenderAudioDetail()?` data-ln-audio-weights="${lnAudioReadingWeights(surface,token,card).join(',')}" data-ln-audio-reading="${escapeHtml(lnAudioInflectedNotation(surface,lnAudioTokenReading(token,card)))}"`:'';out+=`<span class="ln-word ${markEnabled?'ln-study-mark-enabled ':''}state-${escapeHtml(normalized)} ${raw}" data-ln-token="${key}" data-ln-audio-start="${audioStart}" data-ln-audio-end="${audioEnd}"${audioDetail}>${body}</span>`;pos=end;
+    const card=token.card||vocab.get(`${token.wordId}:${token.readingIndex}`)||{};const key=`${pIndex}:${i}`,sentence=String(contextText||text),offset=contextText?Number(contextOffset||0):0;ui.lnTokenMap.set(key,{...token,card,surface,sentence,contextStart:start+offset,contextEnd:end+offset});const body=renderLnTokenBody(surface,token,card),audioStart=audioBase+audioLocal;audioLocal+=lnAudioTextLength(surface);const audioEnd=audioBase+audioLocal;const audioDetail=lnRenderAudioDetail()?` data-ln-audio-weights="${lnAudioReadingWeights(surface,token,card).join(',')}" data-ln-audio-reading="${escapeHtml(lnAudioInflectedNotation(surface,lnAudioTokenReading(token,card)))}"`:'';out+=`<span class="ln-word ${escapeHtml(lnStudyWordClasses(card).join(' '))}" data-ln-token="${key}" data-ln-audio-start="${audioStart}" data-ln-audio-end="${audioEnd}"${audioDetail}>${body}</span>`;pos=end;
   }
   appendGap(text.length);const audioEnd=audioBase+audioLocal;return `<p data-ln-paragraph="${Number(pIndex)}" data-ln-audio-start="${audioBase}" data-ln-audio-end="${audioEnd}">${out}</p>`;
 }
@@ -2335,7 +2342,10 @@ function updateLnFindResults(){
       from=index+Math.max(1,query.length);
     }
   }
+  const direct=lnFindHits.length;
   for(const row of allTokens){if(directTokens.has(row.key)||!row.node)continue;if(!lnFindTokenCandidates(row.token).some(candidate=>candidate.includes(query)))continue;row.node.classList.add('ln-find-hit');lnFindHits.push({anchor:row.node,nodes:[row.node]});}
+  // Words found by their reading stand between the others, in the order of the text.
+  if(direct&&lnFindHits.length>direct)lnFindHits.sort((a,b)=>a.anchor.compareDocumentPosition(b.anchor)&Node.DOCUMENT_POSITION_FOLLOWING?-1:1);
   lnFindIndex=lnFindHits.length?0:-1;syncLnFindActive();const elapsed=performance.now()-started;if(elapsed>80)console.info(`[LN perf] find query_len=${query.length} paragraphs=${paragraphs.length} tokens=${allTokens.length} hits=${lnFindHits.length} total_ms=${elapsed.toFixed(1)}`);
 }
 function moveLnFind(step){
@@ -2400,13 +2410,19 @@ function applyLnOptimalHighlights(){
   const entries=[];for(const [key,token] of ui.lnTokenMap){if(token?.fallback)continue;const node=nodes.get(String(key));if(node)entries.push({token,node});}
   helper(entries,{enabled,frequencyLimit:globalThis.PudgeReadingTools?.study?.optimalWordLimit?.()||1000});
 }
-// A review/add elsewhere (study card, gate, sidebar) refreshed some pairs: recolour
-// the LN reader tokens and its cached vocabulary so a re-render keeps the state.
+// Fresh Jiten states of some words (the chapter opened; a review or an add elsewhere: study card,
+// gate, sidebar): the reader's words, and the chapter's cached vocabulary so a re-render keeps them.
 function applyLnLiveStateRows(rows){
   const byPair=new Map((rows||[]).filter(row=>row?.ok).map(row=>[`${Number(row.wordId||0)}:${Number(row.readingIndex??-1)}`,row]));if(!byPair.size||!ui.lnTokenMap?.size)return;
-  for(const item of ui.lnChapter?.vocabulary||[]){const row=byPair.get(`${Number(item?.wordId||0)}:${Number(item?.readingIndex??-1)}`);if(!row)continue;const states=(row.states||[]).map(value=>String(value||'').toLowerCase());item.states=states;item.knownState=states;item.normalizedState=String(row.normalizedState||'new');item.studyDeckIds=Array.isArray(row.studyDeckIds)?row.studyDeckIds.map(Number).filter(Number.isInteger):[];}
+  const rowOf=item=>byPair.get(`${Number(item?.wordId||0)}:${Number(item?.readingIndex??-1)}`);
+  const take=(card,row)=>{const states=(row.states||[]).map(value=>String(value||'').toLowerCase());return Object.assign(card,{states,knownState:states,normalizedState:String(row.normalizedState||'new'),rawStateLabel:String(row.rawStateLabel||''),knowledgeStatus:String(row.knowledgeStatus||'live_provider_batch'),studyDeckIds:Array.isArray(row.studyDeckIds)?row.studyDeckIds.map(Number).filter(Number.isInteger):[]});};
+  for(const item of ui.lnChapter?.vocabulary||[]){const row=rowOf(item);if(row)take(item,row);}
   const nodes=new Map();for(const node of $('lnReader')?.querySelectorAll?.('[data-ln-token]')||[])nodes.set(String(node.dataset.lnToken||''),node);
-  for(const [key,token] of ui.lnTokenMap){const row=byPair.get(`${Number(token?.wordId||0)}:${Number(token?.readingIndex??-1)}`);if(!row)continue;const card=token.card||(token.card={}),states=(row.states||[]).map(value=>String(value||'').toLowerCase());card.states=states;card.knownState=states;card.normalizedState=String(row.normalizedState||'new');card.rawStateLabel=String(row.rawStateLabel||'');card.knowledgeStatus=String(row.knowledgeStatus||'live_provider_batch');card.studyDeckIds=Array.isArray(row.studyDeckIds)?row.studyDeckIds.map(Number).filter(Number.isInteger):[];const node=nodes.get(String(key));if(!node)continue;for(const cls of [...node.classList])if(cls.startsWith('state-'))node.classList.remove(cls);const normalized=lnStudyNormalizedState(card);node.classList.add(`state-${normalized}`);for(const cls of lnRawStateClasses(states,normalized))node.classList.add(cls);node.classList.toggle('ln-study-mark-enabled',lnCardMatchesStates(card,ui.lnUnderlineStates??ui.lnState?.settings?.underline_states??LN_DEFAULT_UNDERLINE_STATES));}
+  for(const [key,token] of ui.lnTokenMap){
+    const row=rowOf(token);if(!row)continue;const card=take(token.card||(token.card={}),row),node=nodes.get(String(key));if(!node)continue;
+    for(const name of [...node.classList])if(name.startsWith('state-')||name==='ln-study-mark-enabled'||name==='pudge-popular-word')node.classList.remove(name);
+    node.classList.add(...lnStudyWordClasses(card,card.states));
+  }
   applyLnOptimalHighlights();
 }
 window.addEventListener('pudge-study-pairs-updated',event=>{if(String(event?.detail?.backend||'jiten')==='jiten')applyLnLiveStateRows(event.detail.rows);});
@@ -2420,15 +2436,11 @@ async function hydrateLnChapterLiveStates(payload,generation){
   const rows=[];
   try{for(let offset=0;offset<pairs.length;offset+=500){rows.push(...await lookup(pairs.slice(offset,offset+500)));if(generation!==lnLiveStateHydrationGeneration)return;}}catch(_e){return;}
   if(generation!==lnLiveStateHydrationGeneration||ui.lnChapter!==payload)return;
-  const byPair=new Map(rows.map(row=>[`${Number(row?.wordId||0)}:${Number(row?.readingIndex??-1)}`,row]));
-  for(const item of payload?.vocabulary||[]){const row=byPair.get(`${Number(item?.wordId||0)}:${Number(item?.readingIndex??-1)}`);if(!row)continue;const states=(row.states||[]).map(value=>String(value||'').toLowerCase());item.states=states;item.knownState=states;item.normalizedState=String(row.normalizedState||'new');item.rawStateLabel=String(row.rawStateLabel||'');item.knowledgeStatus=String(row.knowledgeStatus||'live_provider_batch');item.studyDeckIds=Array.isArray(row.studyDeckIds)?row.studyDeckIds.map(Number).filter(Number.isInteger):[];}
-  const nodes=new Map();for(const node of $('lnReader')?.querySelectorAll?.('[data-ln-token]')||[])nodes.set(String(node.dataset.lnToken||''),node);
-  for(const [key,token] of ui.lnTokenMap){const row=byPair.get(`${Number(token?.wordId||0)}:${Number(token?.readingIndex??-1)}`);if(!row)continue;const card=token.card||(token.card={}),states=(row.states||[]).map(value=>String(value||'').toLowerCase());card.states=states;card.knownState=states;card.normalizedState=String(row.normalizedState||'new');card.rawStateLabel=String(row.rawStateLabel||'');card.knowledgeStatus=String(row.knowledgeStatus||'live_provider_batch');card.studyDeckIds=Array.isArray(row.studyDeckIds)?row.studyDeckIds.map(Number).filter(Number.isInteger):[];const node=nodes.get(String(key));if(!node)continue;for(const cls of [...node.classList])if(cls.startsWith('state-'))node.classList.remove(cls);const normalized=lnStudyNormalizedState(card);node.classList.add(`state-${normalized}`);for(const cls of lnRawStateClasses(states,normalized))node.classList.add(cls);node.classList.toggle('ln-study-mark-enabled',lnCardMatchesStates(card,ui.lnUnderlineStates??ui.lnState?.settings?.underline_states??LN_DEFAULT_UNDERLINE_STATES));}
-  applyLnOptimalHighlights();
+  applyLnLiveStateRows(rows);
 }
 // A chapter payload carries the settings of the moment it was fetched (prefetched and cached
 // chapters too): the reader's own layout and appearance settings always come from the current ones.
-const LN_READER_LOCAL_SETTING_KEYS=new Set(['blur_images','show_furigana','furigana_on_hover','furigana_on_reading','word_mark_style','custom_css']);
+const LN_READER_LOCAL_SETTING_KEYS=new Set(['popular_word_rank','blur_images','show_furigana','furigana_on_hover','furigana_on_reading','word_mark_style','custom_css']);
 function lnCurrentReaderSettings(payload){const current=ui.lnState?.settings;if(!current)return payload?.settings||{};const merged={...(payload?.settings||{})};for(const [key,value] of Object.entries(current))if(key.startsWith('reader_')||key.startsWith('word_color_')||LN_READER_LOCAL_SETTING_KEYS.has(key))merged[key]=value;return payload?.settings?merged:{...current};}
 // Pudge stores EPUB illustrations as local covers/ files. Any other address in a
 // marker came from the book text itself: shown as text, never loaded (the page
@@ -2540,9 +2552,9 @@ function lnPairedTransportClockNow(state={}){
 function lnPairedTransportClockSetDesired(desired,state={}){
   const now=performance.now(),wasPlaying=ui.lnPairedTransportClockPlaying===true,position=lnPairedTransportClockNow(state),backend=Math.max(0,Number(state.position||position||0));ui.lnPairedTransportClockCorrection=0;ui.lnPairedTransportClockPosition=position;ui.lnPairedTransportClockAt=now;ui.lnPairedTransportClockSpeedAnchor=Math.max(.5,Number(state.speed||ui.lnPairedState?.speed||1));ui.lnPairedTransportClockPlaying=Boolean(desired);if(Boolean(desired)&&!wasPlaying){ui.lnPairedTransportStartupBaseline=backend;ui.lnPairedTransportStartupAt=now;ui.lnPairedTransportStartupWaiting=false;ui.lnPairedTransportStartupWatch=true;}else if(!desired){ui.lnPairedTransportStartupWatch=false;ui.lnPairedTransportStartupWaiting=false;}return position;
 }
-function lnPairedTransportClockReconcile(state={},options={}){
+function lnPairedTransportClockReconcile(state={}){
   const backend=Number(state.position),now=performance.now();if(!Number.isFinite(backend))return {position:lnPairedTransportClockNow(state),drift:0,snap:false};
-  const local=lnPairedTransportClockNow(state),pending=typeof ui.lnPairedTransportDesired==='boolean',desired=pending?Boolean(ui.lnPairedTransportDesired):Boolean(state.playing),settled=options.settled===true,drift=backend-local;let correction=0,position=backend,snap=false,staleBackward=false,startupWaiting=ui.lnPairedTransportStartupWaiting===true,startupRebase=false;
+  const local=lnPairedTransportClockNow(state),pending=typeof ui.lnPairedTransportDesired==='boolean',desired=pending?Boolean(ui.lnPairedTransportDesired):Boolean(state.playing),drift=backend-local;let correction=0,position=backend,snap=false,staleBackward=false,startupWaiting=ui.lnPairedTransportStartupWaiting===true,startupRebase=false;
   // The speed changed since the last anchor (another player): when is unknown, so the
   // local clock is off by an unknown amount and the player position is the reference.
   const speed=Math.max(.5,Number(state.speed||ui.lnPairedState?.speed||1)),anchoredSpeed=Number(ui.lnPairedTransportClockSpeedAnchor),speedChanged=anchoredSpeed>0&&Math.abs(anchoredSpeed-speed)>.001;
@@ -2577,7 +2589,7 @@ function lnPairedTransportClockReconcile(state={},options={}){
       else if(drift>=0&&drift<=.45){position=local;correction=drift*.35;}
       else if(drift>.45&&drift<=.9){position=local;correction=drift*.2;}
       else{position=backend;snap=Math.abs(drift)>.9;}
-    }else if(!settled&&pending&&desired&&Number.isFinite(local)&&local>backend)position=local;
+    }
   }
   ui.lnPairedTransportStartupWaiting=startupWaiting;ui.lnPairedTransportClockCorrection=correction;ui.lnPairedTransportClockPosition=position;ui.lnPairedTransportClockAt=now;ui.lnPairedTransportClockSpeedAnchor=speed;ui.lnPairedTransportClockPlaying=desired&&!startupWaiting;return {position,drift,snap,backend,local,lead:position-backend,staleBackward,startupWaiting,startupRebase,speedChanged};
 }
@@ -2745,7 +2757,7 @@ function renderLnPairedPosition(state,offsetValue=null,options={}){
   if(!speechActive){if(!speechActive&&!seekJump){if(!seekJump){frozen=true;word=previous||null;candidate=word;if(previousWord)word=previousWord;else word=null;lnPairedTrace('speech_pause',state,{sourceOffset:rawOffset,renderedOffset:offset,speech_active:false});}}}
   if(seekJump)ui.lnPairedPendingWord=null;
   if(speechActive&&previous&&candidate&&candidate!==previous&&!seekJump&&!largeDisplayJump){
-    const candidateKey=String(candidate.dataset.lnToken||candidate.dataset.lnAudioStart||''),pending=ui.lnPairedPendingWord,progress=parseFloat(previous.style.getPropertyValue('--ln-paired-word-progress')||'0'),now=performance.now();
+    const candidateKey=String(candidate.dataset.lnToken||candidate.dataset.lnAudioStart||''),progress=parseFloat(previous.style.getPropertyValue('--ln-paired-word-progress')||'0'),now=performance.now();
     if(resumeCatchup){
       if(Number(ui.lnPairedCatchupHoldUntil||0)>now){
         previous.style.setProperty('--ln-paired-word-progress','100%');word=previous;blocked=true;
@@ -2775,7 +2787,7 @@ function renderLnPairedPosition(state,offsetValue=null,options={}){
       if(previewCandidate&&previewCandidate!==word){previewCandidate.classList.add('ln-paired-furigana-preview');ui.lnPairedPreviewWord=previewCandidate;}
     }
   }
-  const active=blocked?previous:word,paintActive=speechActive||seekJump;
+  const active=blocked?previous:word;
   const paintWordProgress=()=>{const start=Number(active.dataset.lnAudioStart||0),end=Math.max(start+.001,Number(active.dataset.lnAudioEnd||start+1)),progress=blocked?100:Math.max(0,Math.min(100,(offset-start)/(end-start)*100));active.style.setProperty('--ln-paired-word-progress',`${progress.toFixed(1)}%`);scheduleLnPairedFuriganaExpiry(active,progress);};
   if(active&&Number.isFinite(offset)&&!frozen&&speechActive)paintWordProgress();
   else if(active&&Number.isFinite(offset)&&!frozen&&seekJump)paintWordProgress();
@@ -2854,7 +2866,7 @@ function pollLnPaired(){
         finally{ui.lnBoundaryReviewBusy=false;}
         syncLnPairedTray({...state,playing:false,paused:true});delay=350;return;
       }
-      const pending=typeof ui.lnPairedTransportDesired==='boolean',desiredPlaying=pending?Boolean(ui.lnPairedTransportDesired):Boolean(state.playing),clock=lnPairedTransportClockReconcile(state,{settled:!pending});
+      const pending=typeof ui.lnPairedTransportDesired==='boolean',desiredPlaying=pending?Boolean(ui.lnPairedTransportDesired):Boolean(state.playing),clock=lnPairedTransportClockReconcile(state);
       if(clock.snap&&desiredPlaying)ui.lnPairedResumeNeedsSnap=true;syncLnPairedTray(state);
       if(!desiredPlaying)cancelLnPairedInterpolation();
       if(desiredPlaying){const backendPosition=Number(state.position);await applyLnPairedPosition({...state,playing:true,paused:false,position:clock.position,_backend_audio_position:backendPosition,_transport_drift:clock.drift,_transport_lead:clock.lead});}
@@ -2917,8 +2929,10 @@ async function toggleLnPairedPlayback(){
   const worker=(async()=>{
     let settled=ui.lnPairedState||{};
     let appliedDesired=Boolean(settled.playing);
+    let askedGeneration=-1,unanswered=0;
     while(typeof ui.lnPairedTransportDesired==='boolean'){
       const generation=Number(ui.lnPairedTransportGeneration||0);
+      if(generation!==askedGeneration){askedGeneration=generation;unanswered=0;}
       const wanted=Boolean(ui.lnPairedTransportDesired);
       let state=settled?.audiobook_id?settled:(ui.lnPairedState||{});
       const forceReaderStart=wanted&&Number(ui.lnPairedStartFromReaderGeneration||0)===generation;
@@ -2980,12 +2994,15 @@ async function toggleLnPairedPlayback(){
       settled=await pywebview.api.light_novel_paired_state(Number(ui.lnBook.id));
       if(generation!==Number(ui.lnPairedTransportGeneration||0))continue;
       const actual=Boolean(settled.playing);
-      if(actual!==wanted&&settled.player_running){
-        await new Promise(resolve=>setTimeout(resolve,15));
+      if(actual!==wanted&&settled.player_running&&unanswered<80){
+        // The player takes a moment. One that stays as it was (paused again from the phone, or
+        // hung) is shown as it is after some seconds instead of being asked without end.
+        unanswered+=1;
+        await new Promise(resolve=>setTimeout(resolve,unanswered<20?15:60));
         continue;
       }
       appliedDesired=actual;
-      const clockResult=typeof lnPairedTransportClockReconcile==='function'?lnPairedTransportClockReconcile(settled,{settled:true}):null;if(clockResult?.snap&&wanted)ui.lnPairedResumeNeedsSnap=true;
+      const clockResult=typeof lnPairedTransportClockReconcile==='function'?lnPairedTransportClockReconcile(settled):null;if(clockResult?.snap&&wanted)ui.lnPairedResumeNeedsSnap=true;
       syncLnPairedTray(settled);
       if(typeof lnPairedTrace==='function')lnPairedTrace(wanted?'transport_resume':'transport_pause',settled,{sourceOffset:Number(settled.chapter_char_offset_exact??settled.chapter_char_offset??ui.lnPairedLastDisplayOffset),renderedOffset:Number(ui.lnPairedLastDisplayOffset),optimistic_audio_position:Number(clockResult?.position??settled.position),clock_drift_seconds:Number(clockResult?.drift||0),generation,coalesced:true});
       if(wanted){await applyLnPairedPosition(settled);if(settled.player_running)pollLnPaired();}
@@ -3376,7 +3393,6 @@ async function openAniListTokenPage(inputId,tokenInputId){const clientId=String(
 function renderSettings(){
   if(!ui.state?.settings){$('settingsContent').innerHTML=`<div class="empty">${t('uiB.settings.loading')}</div>`;return;}
   const s=ui.state.settings||{};
-  const ln=s.light_novels||{};
   const watchedShortcut=shortcutDisplay(s.shortcut_mpv_mark_watched||'');
   const reasoningLabels={none:t('uiB.settings.reasoningNone'),low:t('uiB.settings.reasoningLow'),medium:t('uiB.settings.reasoningMedium'),high:t('uiB.settings.reasoningHigh'),xhigh:t('uiB.settings.reasoningXhigh'),max:t('uiB.settings.reasoningMax')};
   const reasoningOptions=Object.entries(reasoningLabels).map(([value,label])=>`<option value="${value}">${label}</option>`).join('');
@@ -3468,11 +3484,15 @@ const LN_WORD_COLOR_STATES=[['new','lnrWordNew','settings.lnWordNew'],['not_in_d
 const LN_WORD_COLOR_PRESETS={balanced:['#f3f6fb','#f3f6fb','#f4bd63','#57d38c','#57d38c','#ff7d8c','#7d8795','#7d8795','#57d38c'],jiten:['#f43f5e','#f43f5e','#f59e0b','#4ade80','#2dd4bf','#f97316','#9ca3af','#9ca3af','#0ea5e9'],jpdb:['#4b8dff','#4b8dff','#55b87a','#8acb88','#8acb88','#e03030','#888888','#888888','#8acb88'],focus:['#4b8dff','#4b8dff','#f4bd63','#57d38c','#57d38c','#ff7d8c','#7d8795','#7d8795','#57d38c'],underline:['#4b8dff','#4b8dff','#e8a020','#57d38c','#57d38c','#e03030','#7d8795','#7d8795','#57d38c'],none:['#f3f6fb','#f3f6fb','#f4bd63','#57d38c','#57d38c','#ff7d8c','#7d8795','#7d8795','#57d38c']};
 function lnWordColorValue(id){return String($(id)?.value||'').toLowerCase();}
 /* Every state has a real colour: a missing, empty (older saves) or invalid one is the state's default. */
-function lnWordColorDefault(id){return LN_WORD_COLOR_PRESETS.jiten[LN_WORD_COLOR_STATES.findIndex(([,other])=>other===id)]||'#9aa8ba';}
+function lnWordColorDefault(id){return id==='lnrWordPopular'?'#fde047':LN_WORD_COLOR_PRESETS.jiten[LN_WORD_COLOR_STATES.findIndex(([,other])=>other===id)]||'#9aa8ba';}
 function setLnWordColor(id,value){const input=$(id);if(input)input.value=/^#[0-9a-f]{6}$/i.test(String(value||''))?String(value).toLowerCase():lnWordColorDefault(id);}
 // WebKit shows a colour input's datalist as the top swatch row: the other states' colours.
 function syncLnWordColorPalettes(){const values=LN_WORD_COLOR_STATES.map(([,id])=>lnWordColorValue(id));LN_WORD_COLOR_STATES.forEach(([,id],index)=>{const list=$(`${id}Palette`);if(!list)return;const unique=[...new Set(values.filter((value,other)=>other!==index&&value))];list.innerHTML=unique.map(value=>`<option value="${escapeHtml(value)}"></option>`).join('');});}
-function ensureLnWordColorControls(){const grid=$('lnReaderAppearance')?.querySelector('.form-grid'),anchor=$('lnrCustomCss')?.previousElementSibling;if(!grid||!anchor||$('lnrWordTheme'))return;const picker=(id,label)=>`<span class="ln-word-color-name" id="${id}Name">${label}</span><div class="ln-word-color-picker"><input id="${id}" type="color" list="${id}Palette" aria-labelledby="${id}Name"><datalist id="${id}Palette"></datalist></div>`;anchor.insertAdjacentHTML('beforebegin',`<label for="lnrWordTheme">${t('settings.lnWordTheme')}</label><select id="lnrWordTheme"><option value="balanced">${t('settings.lnWordBalanced')}</option><option value="jiten">Jiten</option><option value="jpdb">JPDB</option><option value="focus">${t('settings.lnWordFocus')}</option><option value="underline">${t('settings.lnWordUnderline')}</option><option value="none">${t('settings.lnWordNone')}</option><option value="custom">${t('settings.lnWordCustom')}</option></select>${LN_WORD_COLOR_STATES.map(([,id,label])=>picker(id,t(label))).join('')}<span></span><div class="ln-word-color-jiten"><button id="lnrWordJitenProfile" type="button">${t('settings.lnWordJitenLoad')}</button><span id="lnrWordJitenProfileNote" class="ln-status" role="status"></span></div>`);}
+// A new word in no deck up to this frequency rank has the colour above (0: off).
+const LN_POPULAR_RANKS=[0,1000,2000,3000,5000,7500,10000,15000,20000,25000,30000,40000,50000,75000,100000];
+function lnPopularRankOptions(ranks=LN_POPULAR_RANKS){return ranks.map(rank=>`<option value="${rank}">${rank?PudgeI18n.number(rank):escapeHtml(t('ui.off'))}</option>`).join('');}
+function setLnPopularRank(value){const select=$('lnrPopularRank'),rank=Math.max(0,Math.round(Number(value??30000))||0);if(!select)return;if(!LN_POPULAR_RANKS.includes(rank))select.innerHTML=lnPopularRankOptions([...LN_POPULAR_RANKS,rank].sort((a,b)=>a-b));select.value=String(rank);}
+function ensureLnWordColorControls(){const grid=$('lnReaderAppearance')?.querySelector('.form-grid'),anchor=$('lnrCustomCss')?.previousElementSibling;if(!grid||!anchor||$('lnrWordTheme'))return;const picker=(id,label)=>`<span class="ln-word-color-name" id="${id}Name">${label}</span><div class="ln-word-color-picker"><input id="${id}" type="color" list="${id}Palette" aria-labelledby="${id}Name"><datalist id="${id}Palette"></datalist></div>`;anchor.insertAdjacentHTML('beforebegin',`<label for="lnrWordTheme">${t('settings.lnWordTheme')}</label><select id="lnrWordTheme"><option value="balanced">${t('settings.lnWordBalanced')}</option><option value="jiten">Jiten</option><option value="jpdb">JPDB</option><option value="focus">${t('settings.lnWordFocus')}</option><option value="underline">${t('settings.lnWordUnderline')}</option><option value="none">${t('settings.lnWordNone')}</option><option value="custom">${t('settings.lnWordCustom')}</option></select>${LN_WORD_COLOR_STATES.map(([,id,label])=>picker(id,t(label))).join('')}${picker('lnrWordPopular',t('settings.lnWordPopular'))}<label for="lnrPopularRank">${t('settings.lnPopularRank')}</label><select id="lnrPopularRank">${lnPopularRankOptions()}</select><span></span><div class="ln-word-color-jiten"><button id="lnrWordJitenProfile" type="button">${t('settings.lnWordJitenLoad')}</button><span id="lnrWordJitenProfileNote" class="ln-status" role="status"></span></div>`);}
 function ensureLnStudyControls(){
   const cssLabel=document.querySelector('label[for="lnrCustomCss"]');if(!cssLabel||$('lnrStudyMode'))return;
   cssLabel.insertAdjacentHTML('beforebegin',`<label for="lnrStudyMode">${PudgeI18n.t('ui.jitenCard')}</label><select id="lnrStudyMode"><option value="button">${PudgeI18n.t('ui.byTrigger')}</option><option value="hover">${PudgeI18n.t('ui.onHover')}</option></select><label>${PudgeI18n.t('ui.jitenTriggers')}</label><div><div id="lnrStudyTriggerList" class="ln-study-trigger-list"></div><button id="lnrAddStudyTrigger" class="ln-study-trigger-capture" type="button">${PudgeI18n.t('ui.addTrigger')}</button></div>`);
@@ -3553,7 +3573,7 @@ function syncLnColorPickersFromCss(){const css=$('lnrCustomCss')?.value||'';let 
 function writeLnManagedColorCss(){const textarea=$('lnrCustomCss');if(!textarea)return;const start='/* Pudge colors */',end='/* /Pudge colors */',pattern=/\/\* Pudge colors \*\/[\s\S]*?\/\* \/Pudge colors \*\//g;const declarations=LN_COLOR_CSS_FIELDS.map(([id,variable])=>`  ${variable}: ${lnWordColorValue(id)||lnWordColorDefault(id)};`).join('\n'),block=`${start}\n:root {\n${declarations}\n}\n${end}`;textarea.value=(String(textarea.value||'').replace(pattern,'').trimEnd()+'\n\n'+block).trimStart();}
 function syncLnReaderControlAvailability(){
   const lnSettings=ui.lnState?.settings||{},hasJiten=lnSettings.jiten_configured??!!String(lnSettings.jiten_api_key||'').trim();
-  for(const id of ['lnrWordTheme',...LN_WORD_COLOR_CONTROL_IDS,'lnrWordJitenProfile','lnrStudyMode'])setStandaloneSettingAvailability($(id),hasJiten);
+  for(const id of ['lnrWordTheme',...LN_WORD_COLOR_CONTROL_IDS,'lnrWordPopular','lnrPopularRank','lnrWordJitenProfile','lnrStudyMode'])setStandaloneSettingAvailability($(id),hasJiten);
   const addTrigger=$('lnrAddStudyTrigger');if(addTrigger)setStandaloneSettingAvailability(addTrigger,hasJiten&&lnStudyMode()==='button');
   renderLnStudyTriggers();
 }
@@ -3563,12 +3583,12 @@ function syncLnFuriganaReadingSetting(st=ui.lnChapter?.settings||ui.lnState?.set
 }
 function populateLnReaderAppearance(st={}){
   ensureLnWordColorControls();ensureLnStudyControls();ensureLnBookmarkControls();const set=(id,v,check=false)=>{const el=$(id);if(!el)return;if(check)el.checked=!!v;else el.value=v??'';};
-  set('lnrFont',st.reader_font||'mincho');set('lnrFontSize',st.reader_font_size||30);set('lnrTheme',st.reader_theme||'sumi');set('lnrTextColor',st.reader_text_color||'#c9c7c2');set('lnrBgColor',st.reader_background_color||'#000000');set('lnrWidth',st.reader_width||10000);set('lnrLineHeight',st.reader_line_height||1.9);set('lnrIndent',st.reader_indent??1);set('lnrVertical',!!st.reader_vertical,true);set('lnrMode',st.reader_mode||'scroll');set('lnrBlurImages',!!st.blur_images,true);set('lnrFuriganaHover',st.furigana_on_hover!==false,true);set('lnrFuriganaReading',st.furigana_on_reading!==false,true);set('lnrWordTheme',st.word_color_theme||'jiten');LN_WORD_COLOR_STATES.forEach(([state,id],index)=>setLnWordColor(id,Object.prototype.hasOwnProperty.call(st,`word_color_${state}`)?st[`word_color_${state}`]:LN_WORD_COLOR_PRESETS.jiten[index]));set('lnrCustomCss',st.custom_css||'');set('lnrStudyMode',st.study_card_mode||'button');set('lnrAutoBookmark',st.auto_bookmarks!==false,true);set('lnrHighlightOptimal',st.highlight_optimal_words!==false,true);
+  set('lnrFont',st.reader_font||'mincho');set('lnrFontSize',st.reader_font_size||30);set('lnrTheme',st.reader_theme||'sumi');set('lnrTextColor',st.reader_text_color||'#c9c7c2');set('lnrBgColor',st.reader_background_color||'#000000');set('lnrWidth',st.reader_width||10000);set('lnrLineHeight',st.reader_line_height||1.9);set('lnrIndent',st.reader_indent??1);set('lnrVertical',!!st.reader_vertical,true);set('lnrMode',st.reader_mode||'scroll');set('lnrBlurImages',!!st.blur_images,true);set('lnrFuriganaHover',st.furigana_on_hover!==false,true);set('lnrFuriganaReading',st.furigana_on_reading!==false,true);set('lnrWordTheme',st.word_color_theme||'jiten');LN_WORD_COLOR_STATES.forEach(([state,id],index)=>setLnWordColor(id,Object.prototype.hasOwnProperty.call(st,`word_color_${state}`)?st[`word_color_${state}`]:LN_WORD_COLOR_PRESETS.jiten[index]));setLnWordColor('lnrWordPopular',st.word_color_popular);setLnPopularRank(st.popular_word_rank);set('lnrCustomCss',st.custom_css||'');set('lnrStudyMode',st.study_card_mode||'button');set('lnrAutoBookmark',st.auto_bookmarks!==false,true);set('lnrHighlightOptimal',st.highlight_optimal_words!==false,true);
   ui.lnWordMarkStyle=String(st.word_mark_style||'underline')==='none'?'color':String(st.word_mark_style||'underline');ui.lnFuriganaEnabled=st.show_furigana!==false;ui.lnFuriganaStates=lnStateArray(st.furigana_states,LN_DEFAULT_FURIGANA_STATES);ui.lnUnderlineStates=lnStateArray(st.underline_states,LN_DEFAULT_UNDERLINE_STATES);ui.lnFuriganaUnknownOnly=st.furigana_unknown_only!==false;ui.lnStudyTriggers=new Set(Array.isArray(st.study_card_triggers)&&st.study_card_triggers.length?st.study_card_triggers:['MouseLeft']);syncLnColorPickersFromCss();if(st.word_color_theme&&String(st.word_color_theme)!=='custom'&&LN_WORD_COLOR_PRESETS[String(st.word_color_theme)]){$('lnrWordTheme').value=String(st.word_color_theme);applyLnWordThemePreset();}syncLnWordColorOutputs();renderLnStudyTriggers();syncLnNativeReaderButtons(st);syncLnFuriganaReadingSetting(st);syncLnReaderControlAvailability();
 }
 function collectLnReaderAppearance(){
   const v=id=>$(id)?.value??'',c=id=>!!$(id)?.checked;
-  return {reader_font:v('lnrFont'),reader_font_size:Number(v('lnrFontSize')),reader_theme:v('lnrTheme'),reader_text_color:v('lnrTextColor'),reader_background_color:v('lnrBgColor'),reader_width:Number(v('lnrWidth')),reader_line_height:Number(v('lnrLineHeight')),reader_indent:Number(v('lnrIndent')),reader_vertical:c('lnrVertical'),reader_mode:v('lnrMode'),blur_images:c('lnrBlurImages'),show_furigana:ui.lnFuriganaEnabled!==false,furigana_on_hover:c('lnrFuriganaHover'),furigana_on_reading:c('lnrFuriganaReading'),furigana_states:lnStateArray(ui.lnFuriganaStates,LN_DEFAULT_FURIGANA_STATES),underline_states:lnStateArray(ui.lnUnderlineStates,LN_DEFAULT_UNDERLINE_STATES),furigana_unknown_only:ui.lnFuriganaUnknownOnly!==false,word_mark_style:String(ui.lnWordMarkStyle||'underline'),study_card_mode:lnStudyMode(),study_card_triggers:lnStudyTriggerCodes(),word_color_theme:v('lnrWordTheme'),...Object.fromEntries(LN_WORD_COLOR_STATES.map(([state,id])=>[`word_color_${state}`,lnWordColorValue(id)])),auto_bookmarks:c('lnrAutoBookmark'),highlight_optimal_words:c('lnrHighlightOptimal'),custom_css:v('lnrCustomCss')};
+  return {reader_font:v('lnrFont'),reader_font_size:Number(v('lnrFontSize')),reader_theme:v('lnrTheme'),reader_text_color:v('lnrTextColor'),reader_background_color:v('lnrBgColor'),reader_width:Number(v('lnrWidth')),reader_line_height:Number(v('lnrLineHeight')),reader_indent:Number(v('lnrIndent')),reader_vertical:c('lnrVertical'),reader_mode:v('lnrMode'),blur_images:c('lnrBlurImages'),show_furigana:ui.lnFuriganaEnabled!==false,furigana_on_hover:c('lnrFuriganaHover'),furigana_on_reading:c('lnrFuriganaReading'),furigana_states:lnStateArray(ui.lnFuriganaStates,LN_DEFAULT_FURIGANA_STATES),underline_states:lnStateArray(ui.lnUnderlineStates,LN_DEFAULT_UNDERLINE_STATES),furigana_unknown_only:ui.lnFuriganaUnknownOnly!==false,word_mark_style:String(ui.lnWordMarkStyle||'underline'),study_card_mode:lnStudyMode(),study_card_triggers:lnStudyTriggerCodes(),word_color_theme:v('lnrWordTheme'),...Object.fromEntries(LN_WORD_COLOR_STATES.map(([state,id])=>[`word_color_${state}`,lnWordColorValue(id)])),word_color_popular:lnWordColorValue('lnrWordPopular'),popular_word_rank:Number(v('lnrPopularRank')),auto_bookmarks:c('lnrAutoBookmark'),highlight_optimal_words:c('lnrHighlightOptimal'),custom_css:v('lnrCustomCss')};
 }
 function applyLnReaderThemePreset(){const colors=LN_THEME_PRESETS[$('lnrTheme')?.value||'custom'];if(!colors)return;if($('lnrTextColor'))$('lnrTextColor').value=colors[0];if($('lnrBgColor'))$('lnrBgColor').value=colors[1];}
 function applyLnWordThemePreset(){const colors=LN_WORD_COLOR_PRESETS[$('lnrWordTheme')?.value||'custom'];if(!colors)return;LN_WORD_COLOR_STATES.forEach(([,id],index)=>setLnWordColor(id,colors[index]));syncLnReaderControlAvailability();syncLnWordColorOutputs();}
@@ -3754,15 +3774,10 @@ function refreshTorrentToggle(){
   button.hidden=settings?.aria2_enabled===false&&settings?.qbt_enabled===false;
   if(button.hidden)return;
   const enabled=torrentToggleUiEnabled();
-  const downloads=ui.state?.downloads||[];
   const live=ui.torrentTraffic||{};
   const liveFresh=live.stale!==true&&live.enabled===enabled&&live.download_speed!=null&&Number(live.updated_at||0)>0&&(Date.now()/1000-Number(live.updated_at||0))<15;
   const down=liveFresh?Number(live.download_speed||0):null;
   const up=liveFresh?Number(live.upload_speed||0):null;
-  const fallbackWaiting=Math.max(Number(ui.state?.torrent_waiting_count||0),downloads.filter(row=>/waiting|queued|stalled/i.test(String(row.state||''))).length);
-  const waiting=liveFresh?Math.max(0,Number(live.waiting||0)):fallbackWaiting;
-  const fallbackPaused=downloads.filter(row=>/paused|stopped/i.test(String(row.state||''))&&Number(row.progress||0)<.999).length;
-  const paused=liveFresh?Math.max(fallbackPaused,Number(live.paused||0)):fallbackPaused;
   const title=enabled?(PudgeI18n.t('ui.torrentsOn')):(PudgeI18n.t('ui.torrentsOff2'));
   const detail=enabled?(live.stale===true?(PudgeI18n.t('ui.downloadStatusUnavailable')):(liveFresh?`↓ ${torrentRate(down)} · ↑ ${torrentRate(up)}`:'')):(live.transition==='off_confirmed'?'':live.transition==='stopping'?PudgeI18n.t('ui.torrentStopping'):(PudgeI18n.t('ui.shutdownNotConfirmed')));
   button.classList.toggle('torrent-on',enabled);button.classList.toggle('torrent-off',!enabled);
@@ -5293,10 +5308,13 @@ document.addEventListener('contextmenu',e=>{
   }
   if(openAnimeContextFromPointer(e)){e.preventDefault();e.stopImmediatePropagation();}
 },true);
+// A press that began somewhere else and ends on a card (a dragged selection) does not start it.
+document.addEventListener('pointerdown',e=>{ui.continueCardPressed=String(e.target.closest?.('[data-continue-card="1"]')?.dataset.path||'');},true);
 document.addEventListener('pointerup',async e=>{
   const card=e.target.closest?.('[data-continue-card="1"]');
   if(!card)return;
   if(e.button!==0||e.ctrlKey||e.defaultPrevented)return;
+  if(ui.continueCardPressed!==undefined&&ui.continueCardPressed!==String(card.dataset.path||''))return;
   if(card.classList.contains('play-starting'))return;
   if(e.target.closest?.('button,a,input,select,textarea,[data-context-action]'))return;
   e.preventDefault();e.stopImmediatePropagation();
@@ -5561,7 +5579,7 @@ document.addEventListener('click',async e=>{
   if(e.target.id==='testLlmProvider'){e.target.disabled=true;try{const values=collectSettings(),r=await pywebview.api.test_llm_provider({provider:values.llm_provider,url:values.llm_url,api_key:values.llm_api_key,model:values.llm_model,reasoning_effort:values.llm_reasoning_effort});const modelText=r.model?` · ${r.model}`:'';toast(`${r.provider==='openai'?t('uiC.settings.openaiCompatible'):'Ollama'}${modelText}: OK`);}catch(err){toast(t('error.generic',{error:err.message||err}));}finally{e.target.disabled=false;}}
   if(e.target.id==='installIrodoriTts'){e.target.disabled=true;try{await (e.target.dataset.irodoriAction==='update'?pywebview.api.update_irodori_tts():pywebview.api.install_irodori_tts());toast(PudgeI18n.t('ui.installationStarted'));await refreshIrodoriInstallStatus(false);}catch(err){toast(t('error.generic',{error:err.message||err}));e.target.disabled=false;}}
   if(e.target.id==='openIrodoriInstallLog'){try{toastActionFailure(await pywebview.api.reveal_irodori_install_log());}catch(err){toast(t('error.generic',{error:err.message||err}));}}
-  if(['testAudiobookGeneration','testAudiobookGenerationExternal'].includes(e.target.id)){e.target.disabled=true;try{const values=collectSettings(),r=await pywebview.api.test_audiobook_generation({provider:values.ln_audiobook_generation_provider,url:values.ln_irodori_tts_url,api_key:values.ln_irodori_tts_api_key,model:values.ln_audiobook_tts_model,voice:values.ln_irodori_tts_voice,speed:values.ln_irodori_tts_speed,caption:values.ln_irodori_tts_caption});toast(PudgeI18n.t('ui.audiobookGenerationIsReady'));}catch(err){toast(t('error.generic',{error:err.message||err}));}finally{e.target.disabled=false;}}
+  if(['testAudiobookGeneration','testAudiobookGenerationExternal'].includes(e.target.id)){e.target.disabled=true;try{const values=collectSettings();await pywebview.api.test_audiobook_generation({provider:values.ln_audiobook_generation_provider,url:values.ln_irodori_tts_url,api_key:values.ln_irodori_tts_api_key,model:values.ln_audiobook_tts_model,voice:values.ln_irodori_tts_voice,speed:values.ln_irodori_tts_speed,caption:values.ln_irodori_tts_caption});toast(PudgeI18n.t('ui.audiobookGenerationIsReady'));}catch(err){toast(t('error.generic',{error:err.message||err}));}finally{e.target.disabled=false;}}
   if(e.target.id==='cleanupTorrentDuplicates'){e.target.disabled=true;try{const r=await pywebview.api.cleanup_duplicate_torrents();ui.state=r.state;renderDataPages();toast(t('toast.duplicatesRemoved',{count:r.removed||0}));}catch(err){toast(t('error.generic',{error:err.message||err}));}finally{e.target.disabled=false;}}
   if(e.target.id==='chooseFolder'){const path=await pywebview.api.choose_library_folder();if(path)$('s_library').value=path;}
   if(e.target.id==='chooseWatchFolder'){const r=await pywebview.api.choose_watch_folder();if(r?.path){const el=$('s_watched_folders');const rows=(el.value||'').split(/\n+/).map(x=>x.trim()).filter(Boolean);if(!rows.includes(r.path))rows.push(r.path);el.value=rows.join('\n');}if(r?.path&&!r.access)toast(t('toast.folderAccessDenied'));}
@@ -6035,7 +6053,7 @@ document.addEventListener('click',async e=>{
       if(action==='jiten-search'){await showLnJitenSearch(book);return;}
       if(action==='pair-audiobook'){await showLnAudiobookLink(book);return;}
       if(action==='find-audiobook-nyaa'){await showLnAudiobookNyaa(book);return;}
-      if(action==='unpair-audiobook'){await pywebview.api.light_novel_unlink_audiobook(Number(book.id));await loadLightNovels();hideContextMenu();return;}
+      if(action==='unpair-audiobook'){await pywebview.api.light_novel_unlink_audiobook(Number(book.id));await loadLightNovels(true);hideContextMenu();return;}
       if(action==='export-speaker-markup'){const r=await pywebview.api.export_light_novel_speaker_markup(Number(book.id));toast(t('uiC.voiceMarkup.exported',{volumes:tn('uiC.count.volumes',Number(r?.book_count||0)),chapters:tn('uiC.count.chapters',Number(r?.chapter_count||0))}));return;}
       if(action==='import-speaker-markup'){const r=await pywebview.api.choose_light_novel_speaker_markup(Number(book.id));if(r?.error)throw new Error(r.error);if(r?.cancelled)return;await loadLightNovels(true);toast(t('uiC.voiceMarkup.imported',{spans:tn('uiC.count.dialogueSpans',Number(r?.assignments||0)),voices:tn('uiC.count.voices',Number(r?.profiles||0))}));return;}
       if(['generate-audiobook','resume-audiobook','regenerate-audiobook'].includes(action)){const bookId=Number(book.id);if(book.irodori_tts?.active||ui.lnIrodoriStarting.has(bookId))return;ui.lnIrodoriStarting.add(bookId);target.disabled=true;try{const r=action==='resume-audiobook'?await pywebview.api.resume_light_novel_tts(bookId):action==='regenerate-audiobook'?await pywebview.api.regenerate_light_novel_tts(bookId):await pywebview.api.generate_light_novel_tts(bookId);book.irodori_tts={...(book.irodori_tts||{}),...(r?.job||{}),active:true,state:r?.job?.state||'queued'};if(ui.lnState)ui.lnState.irodori_tts_active=true;patchLnAudiobookProgress(ui.lnState);scheduleLnStatePoll();toast(action==='regenerate-audiobook'?(PudgeI18n.t('ui.audiobookRegenerationStarted')):action==='resume-audiobook'?(PudgeI18n.t('ui.audiobookGenerationResumed')):(PudgeI18n.t('ui.audiobookGenerationStarted')));}finally{ui.lnIrodoriStarting.delete(bookId);}return;}
@@ -6049,8 +6067,20 @@ document.addEventListener('click',async e=>{
       if(action==='delete-series'&&series){if(!await pudgeConfirm(t('ui.removeAllVolumesOfThis')))return;deleteLnBooksOptimistic(series.map(item=>Number(item.id)));return;}
       if(action==='delete'){if(!await pudgeConfirm(t('ui.removeThisBookFromPudge')))return;deleteLnBooksOptimistic([Number(book.id)]);return;}
     }
-    if(target.dataset.lnLinkAudio){await pywebview.api.light_novel_link_audiobook(Number(target.dataset.lnBookId),Number(target.dataset.lnLinkAudio));$('modalBackdrop').classList.remove('open');ui.lnBook=await pywebview.api.light_novel_open(Number(target.dataset.lnBookId));await loadLightNovels(true);syncLnPairedTray(ui.lnBook.paired_audio||{});pollLnPaired();toast(PudgeI18n.t('ui.audiobookLinked'));return;}
-    if(target.dataset.lnUnlinkAudio){await pywebview.api.light_novel_unlink_audiobook(Number(target.dataset.lnUnlinkAudio));$('modalBackdrop').classList.remove('open');ui.lnBook=await pywebview.api.light_novel_open(Number(target.dataset.lnUnlinkAudio));stopLnPairedPoll();syncLnPairedTray({});return;}
+    if(target.dataset.lnLinkAudio||target.dataset.lnUnlinkAudio){
+      const linking=!!target.dataset.lnLinkAudio,bookId=Number(linking?target.dataset.lnBookId:target.dataset.lnUnlinkAudio);
+      if(linking)await pywebview.api.light_novel_link_audiobook(bookId,Number(target.dataset.lnLinkAudio));else await pywebview.api.light_novel_unlink_audiobook(bookId);
+      $('modalBackdrop').classList.remove('open');
+      // Opening a book puts it under Reading on AniList: only the one the reader shows is read again.
+      // Pairing a planned novel from the shelf started it.
+      const shown=$('lnReaderShell')?.classList.contains('open')&&Number(ui.lnBook?.id)===bookId;
+      if(shown)ui.lnBook=await pywebview.api.light_novel_open(bookId);
+      await loadLightNovels(true);
+      if(shown&&linking){syncLnPairedTray(ui.lnBook.paired_audio||{});pollLnPaired();}
+      else if(shown){stopLnPairedPoll();syncLnPairedTray({});}
+      if(linking)toast(PudgeI18n.t('ui.audiobookLinked'));
+      return;
+    }
     if(target.id==='lnImport'){const r=await pywebview.api.choose_light_novel_file();if(r?.error)throw new Error(r.error);if(!r?.cancelled){ui.lnState=r.state;renderLightNovels();buildPlannedOnce();updateCount();if(r.errors?.length)toast(r.errors.map(error=>PudgeI18n.message(error)).join(' • '));if(r.conflicts?.length)await window.PudgeLnImportConflicts?.resolve(r.conflicts);const first=(r.books||[]).find(b=>!b.anilist_id);if(first)await showLnAniListSearch(first.id,first.title);}return;}
     if(target.id==='lnAssistantToggle'){window.PudgeAssistant?.toggle?.();return;}
     if(target.id==='lnReaderClose'){ui.lnOpenRequestToken=Number(ui.lnOpenRequestToken||0)+1;window.PudgeAssistant?.close?.();if(ui.lnPairedState?.audiobook_id)void pywebview.api.audiobook_review_context?.(Number(ui.lnPairedState.audiobook_id),'sidebar');const closingPairedState=ui.lnPairedState,closingLnBook=ui.lnBook,readTogetherSession=ui.lnReadTogether||storedReadTogetherSession();if(typeof notifyLnReaderContext==='function')notifyLnReaderContext(false,Number(closingLnBook?.id||0),Number(closingLnBook?.paired_audio?.book?.id||closingLnBook?.paired_audio?.audiobook_id||closingPairedState?.audiobook_id||0));closeLnFind();closeLnChapterPicker();cancelLnAutoBookmark();stopLnParsePoll();stopLnPairedPoll();ui.lnChapterLoadToken++;hideLnTranslation();$('lnReaderAppearance').classList.remove('open');$('lnReaderShell').classList.remove('open');if(ui.lnShelfStale){ui.lnShelfStale=false;renderLightNovels();}$('lnStudyPop').classList.remove('open');ui.lnPairedExpanded=false;ui.lnPairedState=null;ui.lnChapterCacheGeneration++;ui.lnChapterPayloadCache.clear();ui.lnTokenMap.clear();ui.lnScrollPerfTrace=[];ui.lnChapter=null;ui.lnPopupToken=null;ui.lnPopupTarget=null;$('lnReader').replaceChildren();window.PudgeSidebarCompanion?.acceptPairedState?.(closingPairedState||{},closingLnBook);persistReadTogetherSession(null);await Promise.allSettled([pywebview.api.light_novel_cancel_reader_background(),Promise.resolve()]);if(readTogetherSession?.returnPage==='audiobooks'){const audioId=Number(readTogetherSession.audiobookId||0);persistReadTogetherSession(null);setPage('audiobooks');await window.PudgeMedia?.loadAudio?.();requestAnimationFrame(()=>document.querySelector(`[data-audiobook-id="${audioId}"]`)?.scrollIntoView({block:'center'}));}return;}
@@ -6166,8 +6196,8 @@ async function loadLnWordColorsFromJiten(){
 document.addEventListener('click',event=>{if(!event.target.closest?.('#lnrWordJitenProfile'))return;event.preventDefault();void loadLnWordColorsFromJiten();});
 const LN_WORD_COLOR_CONTROL_IDS=LN_WORD_COLOR_STATES.map(([,id])=>id);
 const LN_READER_COLOR_CONTROL_IDS=[...LN_WORD_COLOR_CONTROL_IDS];
-const LN_READER_CONTROL_IDS=new Set(['lnrFont','lnrFontSize','lnrTheme','lnrTextColor','lnrBgColor','lnrWidth','lnrLineHeight','lnrIndent','lnrVertical','lnrMode','lnrBlurImages','lnrFuriganaHover','lnrFuriganaReading','lnrWordTheme','lnrStudyMode','lnrAutoBookmark','lnrHighlightOptimal',...LN_READER_COLOR_CONTROL_IDS,'lnrCustomCss']);
-function handleLnReaderControl(target){if(target.id==='lnrCustomCss'&&!looksLikeLnCss(target.value))return;const rerenderFurigana=['lnrFuriganaHover','lnrFuriganaReading'].includes(target.id);if(target.id==='lnrTheme')applyLnReaderThemePreset();else if(target.id==='lnrWordTheme'){applyLnWordThemePreset();writeLnManagedColorCss();}else if(target.id==='lnrCustomCss')syncLnColorPickersFromCss();else if(['lnrTextColor','lnrBgColor'].includes(target.id)&&$('lnrTheme'))$('lnrTheme').value='custom';else if(LN_READER_COLOR_CONTROL_IDS.includes(target.id)){if(LN_WORD_COLOR_CONTROL_IDS.includes(target.id)&&$('lnrWordTheme'))$('lnrWordTheme').value='custom';writeLnManagedColorCss();}if(target.id==='lnrAutoBookmark'){if(target.checked)scheduleLnAutoBookmark();else cancelLnAutoBookmark();}syncLnReaderControlAvailability();syncLnWordColorOutputs();applyLnReaderAppearanceFromControls(true);if(target.id==='lnrHighlightOptimal')applyLnOptimalHighlights();if(rerenderFurigana&&ui.lnChapter)renderLnChapterPayload(ui.lnChapter);}
+const LN_READER_CONTROL_IDS=new Set(['lnrFont','lnrFontSize','lnrTheme','lnrTextColor','lnrBgColor','lnrWidth','lnrLineHeight','lnrIndent','lnrVertical','lnrMode','lnrBlurImages','lnrFuriganaHover','lnrFuriganaReading','lnrWordTheme','lnrStudyMode','lnrAutoBookmark','lnrHighlightOptimal','lnrWordPopular','lnrPopularRank',...LN_READER_COLOR_CONTROL_IDS,'lnrCustomCss']);
+function handleLnReaderControl(target){if(target.id==='lnrCustomCss'&&!looksLikeLnCss(target.value))return;const rerender=['lnrFuriganaHover','lnrFuriganaReading','lnrPopularRank'].includes(target.id);if(target.id==='lnrTheme')applyLnReaderThemePreset();else if(target.id==='lnrWordTheme'){applyLnWordThemePreset();writeLnManagedColorCss();}else if(target.id==='lnrCustomCss')syncLnColorPickersFromCss();else if(['lnrTextColor','lnrBgColor'].includes(target.id)&&$('lnrTheme'))$('lnrTheme').value='custom';else if(LN_READER_COLOR_CONTROL_IDS.includes(target.id)){if(LN_WORD_COLOR_CONTROL_IDS.includes(target.id)&&$('lnrWordTheme'))$('lnrWordTheme').value='custom';writeLnManagedColorCss();}if(target.id==='lnrAutoBookmark'){if(target.checked)scheduleLnAutoBookmark();else cancelLnAutoBookmark();}syncLnReaderControlAvailability();syncLnWordColorOutputs();applyLnReaderAppearanceFromControls(true);if(target.id==='lnrHighlightOptimal')applyLnOptimalHighlights();if(rerender&&ui.lnChapter)renderLnChapterPayload(ui.lnChapter);}
 document.addEventListener('input',e=>{if(LN_READER_CONTROL_IDS.has(e.target.id))handleLnReaderControl(e.target);});
 document.addEventListener('change',e=>{if(LN_READER_CONTROL_IDS.has(e.target.id))handleLnReaderControl(e.target);});
 $('lnReader').addEventListener('copy',event=>{

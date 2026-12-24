@@ -25,7 +25,7 @@ import pytest
 
 from pudge import ocr
 from pudge.subtitle_formats import convert_to_plain_srt, parse_srt, write_exact_srt
-from pudge.subtitles import small_cuts, timeline_alignment
+from pudge.subtitles import line_clocks, small_cuts, timeline_alignment
 
 # --- 1. small cuts: the chance tail of a long stretch --------------------------------------------
 
@@ -35,12 +35,12 @@ def test_small_cut_binomial_tail_is_exact_where_it_fitted_and_finite_beyond() ->
         return sum(math.comb(size, k) * rate**k * (1.0 - rate) ** (size - k) for k in range(hits, size + 1))
 
     for size, hits, rate in ((12, 9, 0.2), (300, 120, 0.3), (900, 400, 0.4)):
-        assert small_cuts._binomial_tail(size, hits, rate) == reference(size, hits, rate)
+        assert line_clocks.binomial_tail(size, hits, rate) == reference(size, hits, rate)
     with pytest.raises(OverflowError):
         reference(1200, 720, 0.2)  # what the step used to raise
-    tail = small_cuts._binomial_tail(1200, 720, 0.2)
+    tail = line_clocks.binomial_tail(1200, 720, 0.2)
     assert 0.0 <= tail < 1e-100
-    assert small_cuts._binomial_tail(3000, 10, 0.3) == pytest.approx(1.0)
+    assert line_clocks.binomial_tail(3000, 10, 0.3) == pytest.approx(1.0)
     # The log-space sum agrees with the exact one where both work.
     log_rate, log_rest, log_size = math.log(0.4), math.log1p(-0.4), math.lgamma(901)
     logged = sum(

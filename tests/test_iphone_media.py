@@ -623,6 +623,8 @@ def test_review_gate_is_compacted_for_the_phone(service, tmp_path):
             "meanings": ["to eat", "to live on"],
             "sentence": "食べるよ",
             "frequencyRank": None,
+            "dontConfuse": [],
+            "confusableReadings": [],
         }
     ]
     after = service.media.gate_review(

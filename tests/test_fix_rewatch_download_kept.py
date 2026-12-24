@@ -4,6 +4,7 @@ whose AniList progress came after the download are (behaviour; invented data).""
 
 from __future__ import annotations
 
+import os
 import time
 from pathlib import Path
 
@@ -31,6 +32,9 @@ def _episode(manager: AnimeManager, episode: int, *, downloaded_at: float) -> Pa
     folder.mkdir(parents=True, exist_ok=True)
     video = folder / f"[Grp] Invented Show - {episode:02d} (1080p).mkv"
     video.write_bytes(b"video")
+    # A downloaded file is written when it is downloaded (the AniList inference takes no
+    # download time later than the file's own: dec13a).
+    os.utime(video, (downloaded_at, downloaded_at))
     manager.db.upsert_episode(
         LibraryEpisode(MEDIA, "Invented Show", episode, video, state="ready", torrent_hash=HASH),
         downloaded_at=downloaded_at,

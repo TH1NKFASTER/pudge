@@ -61,22 +61,58 @@ def test_delay_is_kept_for_the_same_subtitle_only(tmp_path: Path) -> None:
 
 def test_playback_save_stores_the_delay(tmp_path: Path) -> None:
     db, video, subtitle = _library(tmp_path)
-    save_playback(db, video, position=100.0, duration=1440.0, sub_delay=2.5, subtitle=str(subtitle))
+    save_playback(
+        db,
+        video,
+        position=100.0,
+        duration=1440.0,
+        sub_delay=2.5,
+        subtitle=str(subtitle),
+        sub_delay_changed=True,
+    )
     assert remembered_subtitle_delay(db, video, subtitle=subtitle) == 2.5
     assert db.episode_by_path(video).playback_position == 100.0
     # An embedded-track playback (no external file) uses the episode's track.
     db.upsert_episode(LibraryEpisode(5, "Show", 5, video, state="ready", embedded_subtitle_id=4))
-    save_playback(db, video, position=110.0, duration=1440.0, sub_delay=-1.0, subtitle="")
+    save_playback(
+        db, video, position=110.0, duration=1440.0, sub_delay=-1.0, subtitle="", sub_delay_changed=True
+    )
     assert remembered_subtitle_delay(db, video, embedded_sid=4) == -1.0
     # Older scripts send no delay: nothing changes.
     save_playback(db, video, position=120.0, duration=1440.0)
     assert remembered_subtitle_delay(db, video, embedded_sid=4) == -1.0
     # The script names the launch track; zero for another subtitle keeps this one.
-    save_playback(db, video, position=125.0, duration=1440.0, sub_delay=0.5, subtitle="", subtitle_sid=2)
+    save_playback(
+        db,
+        video,
+        position=125.0,
+        duration=1440.0,
+        sub_delay=0.5,
+        subtitle="",
+        subtitle_sid=2,
+        sub_delay_changed=True,
+    )
     assert remembered_subtitle_delay(db, video, embedded_sid=2) == 0.5
-    save_playback(db, video, position=126.0, duration=1440.0, sub_delay=0.0, subtitle=str(subtitle))
+    save_playback(
+        db,
+        video,
+        position=126.0,
+        duration=1440.0,
+        sub_delay=0.0,
+        subtitle=str(subtitle),
+        sub_delay_changed=True,
+    )
     assert remembered_subtitle_delay(db, video, embedded_sid=2) == 0.5
-    save_playback(db, video, position=127.0, duration=1440.0, sub_delay=0.0, subtitle="", subtitle_sid=2)
+    save_playback(
+        db,
+        video,
+        position=127.0,
+        duration=1440.0,
+        sub_delay=0.0,
+        subtitle="",
+        subtitle_sid=2,
+        sub_delay_changed=True,
+    )
     assert remembered_subtitle_delay(db, video, embedded_sid=2) is None
 
 
@@ -91,6 +127,7 @@ def test_a_late_older_save_does_not_change_the_delay(tmp_path: Path) -> None:
         sequence=5,
         sub_delay=1.5,
         subtitle=str(subtitle),
+        sub_delay_changed=True,
     )
     # The HTTP save of sequence 4 arrives after the fallback of sequence 5.
     save_playback(
@@ -102,6 +139,7 @@ def test_a_late_older_save_does_not_change_the_delay(tmp_path: Path) -> None:
         sequence=4,
         sub_delay=0.0,
         subtitle=str(subtitle),
+        sub_delay_changed=True,
     )
     assert remembered_subtitle_delay(db, video, subtitle=subtitle) == 1.5
 
@@ -125,6 +163,7 @@ def test_playback_save_command_line_takes_the_delay(tmp_path: Path) -> None:
             "0.750",
             "--playback-subtitle",
             str(subtitle),
+            "--playback-sub-delay-changed",
         ]
     )
     assert code == 0
@@ -152,11 +191,19 @@ def test_web_playback_save_passes_the_delay(tmp_path: Path, monkeypatch) -> None
     captured: dict = {}
     monkeypatch.setattr(playback_save, "save_playback", lambda *_a, **kwargs: captured.update(kwargs))
     api.mpv_playback_save(
-        {"video": str(video), "position": 5, "duration": 10, "sub_delay": 1.5, "subtitle": str(subtitle)}
+        {
+            "video": str(video),
+            "position": 5,
+            "duration": 10,
+            "sub_delay": 1.5,
+            "subtitle": str(subtitle),
+            "sub_delay_changed": True,
+        }
     )
     assert captured["sub_delay"] == 1.5 and captured["subtitle"] == str(subtitle)
+    assert captured["sub_delay_changed"] is True
     api.mpv_playback_save({"video": str(video), "position": 6, "duration": 10, "sub_delay": "x"})
-    assert captured["sub_delay"] is None
+    assert captured["sub_delay"] is None and captured["sub_delay_changed"] is False
 
 
 def test_next_launch_passes_the_remembered_delay(tmp_path: Path, monkeypatch) -> None:
@@ -190,7 +237,9 @@ def test_next_launch_passes_the_remembered_delay(tmp_path: Path, monkeypatch) ->
     played = env["PUDGE_SUBTITLE_PATH"]
     assert env["PUDGE_SUBTITLE_SID"] == ""  # an external file, not an embedded track
     assert f"--sub-file={played}" in command
-    save_playback(db, video, position=300.0, duration=1440.0, sub_delay=1.5, subtitle=played)
+    save_playback(
+        db, video, position=300.0, duration=1440.0, sub_delay=1.5, subtitle=played, sub_delay_changed=True
+    )
     command, _env = launch()
     assert "--sub-delay=1.500" in command
     # An explicit value in the user's mpv arguments wins.

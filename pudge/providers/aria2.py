@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import functools
 import json
 import logging
 import os
@@ -15,7 +16,7 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator, TypeVar
 from urllib.parse import quote
 
 import httpx
@@ -137,6 +138,14 @@ _TORRENT_LAYOUT_CACHE_MAX = 2048
 _TORRENT_LAYOUT_CACHE_GUARD = threading.Lock()
 
 
+def _payload_written_at(content: Path) -> int:
+    """When a finished payload was last written (0 when it cannot be read)."""
+    try:
+        return int(content.stat().st_mtime)
+    except OSError:
+        return 0
+
+
 def _saved_torrent_layout(torrent: Path) -> tuple[str, list[tuple[str, int]], bool] | None:
     """``torrent_layout`` of a saved .torrent file, parsed again only when the file changed."""
     try:
@@ -176,6 +185,22 @@ _METADATA_LOCKS_GUARD = threading.Lock()
 
 # A finished download whose files are gone is forgotten only this long after it finished.
 _PRUNE_AFTER_SECONDS = 3600.0
+# One that aria2 no longer lists and whose finish was not recorded, this long after it was added.
+_PRUNE_UNFINISHED_AFTER_SECONDS = 30 * 86400.0
+
+
+_Method = TypeVar("_Method", bound=Callable[..., Any])
+
+
+def _starts_something(method: _Method) -> _Method:
+    """A client method after which something downloads: no idle stop falls into it."""
+
+    @functools.wraps(method)
+    def guarded(self: Any, *args: Any, **kwargs: Any) -> Any:
+        with self._start_or_stop(stopping=False):
+            return method(self, *args, **kwargs)
+
+    return guarded  # type: ignore[return-value]
 
 
 class Aria2Client:
@@ -433,7 +458,9 @@ class Aria2Client:
         The session file keeps paused downloads (with pause=true), so nothing
         is lost. The marker tells status reads that the stop was deliberate.
         """
-        with self._lock:
+        with self._lock, self._start_or_stop(stopping=True) as free:
+            if not free:
+                return False  # something is being started on it right now
             try:
                 if not self.is_idle():
                     return False
@@ -452,6 +479,28 @@ class Aria2Client:
                 except OSError:
                     pass
             return stopped
+
+    @contextmanager
+    def _start_or_stop(self, *, stopping: bool) -> Iterator[bool]:
+        """Starting something on the sidecar and stopping it for being idle exclude each other, in
+        all threads and processes: a release added between the idle check and the stop went down
+        with aria2 and waited for the next add. A start waits for a stop to end; a stop yields
+        False when something is being started."""
+        handle = None
+        try:
+            if fcntl is not None:
+                handle = os.open(self.state_dir / "idle-stop.lock", os.O_CREAT | os.O_RDWR, 0o600)
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB if stopping else fcntl.LOCK_SH)
+            free = True
+        except BlockingIOError:
+            free = False
+        except OSError:
+            free = True  # no such lock here (no folder yet, a network volume): as before
+        try:
+            yield free
+        finally:
+            if handle is not None:
+                os.close(handle)  # and with it the lock
 
     def mark_deliberately_stopped(self) -> bool:
         """Record that the sidecar is down on purpose (Torrents Off, app start or quit).
@@ -977,6 +1026,19 @@ class Aria2Client:
             raise Aria2Error(err("aria2.portInUse", port=self.rpc_port))
         raise Aria2Error(err("aria2.rpcNoResponse", port=self.rpc_port))
 
+    def _stop_for_restart(self) -> None:
+        """The running sidecar saves its session and ends, before another one takes its port (one
+        still saving when the next was started kept the port, and the old VPN interface)."""
+        try:
+            self._rpc_raw("aria2.saveSession")
+            self._rpc_raw("aria2.forceShutdown")
+        except Aria2Error:
+            pass
+        for delay in (0.1, 0.2, 0.4, 0.8, 1.2, 1.6, 2.0):
+            time.sleep(delay)
+            if not self._probe():
+                break
+
     def ensure_running(self) -> None:
         with self._lock:
             self._validate_network_guard()
@@ -993,15 +1055,7 @@ class Aria2Client:
                     # A managed sidecar started by an older Pudge needs the
                     # larger RPC limit and low-heat resume profile. Save its
                     # session, stop it cleanly and let aria2 resume every piece.
-                    try:
-                        self._rpc_raw("aria2.saveSession")
-                        self._rpc_raw("aria2.forceShutdown")
-                    except Aria2Error:
-                        pass
-                    for delay in (0.1, 0.2, 0.4, 0.8, 1.2):
-                        time.sleep(delay)
-                        if not self._probe():
-                            break
+                    self._stop_for_restart()
                     self._start()
                     return
                 try:
@@ -1011,12 +1065,7 @@ class Aria2Client:
                 if isinstance(current, dict):
                     running_interface = str(current.get("interface") or "").strip()
                     if running_interface != self.vpn_interface:
-                        try:
-                            self._rpc_raw("aria2.saveSession")
-                            self._rpc_raw("aria2.forceShutdown")
-                        except Aria2Error:
-                            pass
-                        time.sleep(0.2)
+                        self._stop_for_restart()
                         self._start()
                         return
                 self._apply_runtime_options()
@@ -1189,6 +1238,7 @@ class Aria2Client:
         returned = self._rpc_raw("aria2.addUri", [[source], options])
         return str(returned or options["gid"])
 
+    @_starts_something
     def add_release(
         self,
         release: NyaaRelease,
@@ -1319,6 +1369,7 @@ class Aria2Client:
             return False
         return hide_from_finder(path)
 
+    @_starts_something
     def start(self, torrent_hash: str) -> None:
         self.ensure_running()
         gid = self._resolve_gid(torrent_hash)
@@ -1479,6 +1530,7 @@ class Aria2Client:
             pass
         return True
 
+    @_starts_something
     def reconnect(self, torrent_hash: str) -> bool:
         """Reannounce a stall or safely reconstruct a lost BitTorrent control file."""
 
@@ -1599,6 +1651,33 @@ class Aria2Client:
             for gid, meta in self._load_metadata().items()
         )
 
+    def forget(self, torrent_hash: str) -> None:
+        """Drop Pudge's records of a download without the RPC (aria2 is stopped, its finished
+        tasks are not in the saved session)."""
+        wanted = str(torrent_hash or "").strip().lower()
+        if not wanted:
+            return
+        with self._metadata_transaction() as current:
+            for gid in [
+                gid
+                for gid, meta in current.items()
+                if wanted in {str(gid).lower(), str((meta or {}).get("info_hash") or "").lower()}
+            ]:
+                current.pop(gid, None)
+
+    def recorded_files(self, torrent_hash: str) -> list[Path]:
+        """The files of a download by its saved .torrent, inside the folder Pudge chose for it
+        ([]: not known). aria2 no longer tells them once it forgot the finished task."""
+        wanted = str(torrent_hash or "").strip().lower()
+        dirs = self._recorded_save_dirs(self._load_metadata(), "", wanted)
+        for folder in dirs:
+            layout = _saved_torrent_layout(folder / f"{wanted}.torrent")
+            if layout is not None:
+                name, files, multi = layout
+                paths = [folder / name / relative if multi else folder / name for relative, _size in files]
+                return [path for path in paths if self._inside_dirs(path, dirs)]
+        return []
+
     def has_torrent(self, torrent_hash: str) -> bool:
         """Whether aria2 already holds this torrent, so add_release would reuse it."""
         wanted = str(torrent_hash or "").strip().lower()
@@ -1673,6 +1752,7 @@ class Aria2Client:
             "seeder": str(item.get("seeder") or "false").casefold() == "true",
         }
 
+    @_starts_something
     def repair_stalled_release(self, torrent_hash: str, release: NyaaRelease) -> bool:
         """Replace a metadata-only magnet with Nyaa's tracker-rich torrent."""
 
@@ -1880,7 +1960,12 @@ class Aria2Client:
             release_episode=int(release_number) if release_number is not None else None,
             is_batch=is_batch,
             added_on=int(meta.get("added_on") or 0),
-            completed_on=int(meta.get("completed_on") or 0) or int(time.time()),
+            # Not known: when the payload was last written (as good as when it finished). "Now"
+            # moved on every sync: the episode looked downloaded after its AniList progress counted
+            # it, so it was never inferred watched (never deleted).
+            completed_on=int(meta.get("completed_on") or 0)
+            or _payload_written_at(content)
+            or int(time.time()),
             raw={
                 "backend": "aria2",
                 "gid": str(gid),
@@ -1945,6 +2030,11 @@ class Aria2Client:
         found = self._completed_payload_on_disk(save_path, str(meta.get("info_hash") or ""))
         if found is not None:
             return self._orphan_download_item(gid, meta, save_path=save_path, content=found[0], size=found[1])
+        info_hash = str(meta.get("info_hash") or "").strip().lower()
+        if len(info_hash) == 40 and _saved_torrent_layout(save_path / f"{info_hash}.torrent") is not None:
+            # The saved .torrent names its files, and they are not (all) there: a video left in
+            # the folder is another download's, however much its name looks like this one.
+            return None
         title = str(meta.get("title") or "").strip()
         candidates: list[Path] = []
         # The title is the release name from the feed: only a plain file name can be the
@@ -1975,6 +2065,19 @@ class Aria2Client:
                     candidates = matching
         if len(candidates) != 1:
             return None
+        guessed_release = meta.get("release_episode")
+        if guessed_release is None:
+            guessed_release = parsed_release_episode(title)
+        file_release = parsed_release_episode(candidates[0].name)
+        if (
+            guessed_release is not None
+            and file_release is not None
+            and int(file_release) != int(guessed_release)
+        ):
+            # The one video left in the folder is another release: the episode of a stale entry
+            # (its own file deleted after watching) took the next episode's file for its own
+            # ("Show 2nd Season - 02" took "Show - 179"), and the two then fought for its row.
+            return None
         content = candidates[0].resolve()
         if self._has_control_file(content, save_path.resolve()):
             # aria2 preallocates the payload; its .aria2 control file next to the
@@ -1988,6 +2091,10 @@ class Aria2Client:
             expected_size = max(0, int(meta.get("expected_size_bytes") or 0))
         except (TypeError, ValueError):
             expected_size = 0
+        if guessed_release is not None and file_release is None and not expected_size:
+            # Neither its name nor its size says that this file is that episode.
+            if content.name != title:
+                return None
         if expected_size > 0:
             size_ratio = size / max(1, expected_size)
             # Nyaa size strings are rounded, so this is deliberately broad.
@@ -1999,12 +2106,17 @@ class Aria2Client:
 
     @staticmethod
     def _folder_reachable(save_path: Path) -> bool:
-        """The download folder's parent is there: a missing folder below it was deleted, not on
-        an unmounted drive (whose files are only out of reach)."""
+        """What is above the folder is there: missing, it was deleted. Not known on an unmounted
+        drive or behind a link that leads nowhere (its files are only out of reach)."""
         try:
-            return save_path.parent.is_dir()
+            for folder in (save_path, *save_path.parents):
+                if folder.is_dir():
+                    return True
+                if folder.is_symlink() or folder.parent.name == "Volumes":
+                    return False
         except OSError:
-            return False
+            pass
+        return False
 
     @classmethod
     def _live_payload_gone(cls, item: dict[str, Any]) -> bool:
@@ -2266,7 +2378,11 @@ class Aria2Client:
             if (
                 orphan is None
                 and gid not in live
-                and 0 < int(meta.get("completed_on") or 0) < time.time() - _PRUNE_AFTER_SECONDS
+                and (
+                    0 < int(meta.get("completed_on") or 0) < time.time() - _PRUNE_AFTER_SECONDS
+                    # Finished before the time was recorded, or removed in aria2 itself.
+                    or 0 < int(meta.get("added_on") or 0) < time.time() - _PRUNE_UNFINISHED_AFTER_SECONDS
+                )
                 and self._recorded_payload_gone(meta)
             ):
                 stale.add(str(gid))

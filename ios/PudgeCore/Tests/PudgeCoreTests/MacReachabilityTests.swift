@@ -94,6 +94,12 @@ final class MacReachabilityTests: XCTestCase {
         XCTAssertEqual(MacLink.evaluate(paired: true, localNetwork: true, checked: true, available: true), .available)
         XCTAssertEqual(MacLink.evaluate(paired: true, localNetwork: true, checked: true, available: false), .offline)
         XCTAssertEqual(MacLink.evaluate(paired: true, localNetwork: false, checked: true, available: false), .noLocalNetwork)
+        // Pudge set up anew on the Mac: said so, not "Offline" for good.
+        let other = MacLink.evaluate(paired: true, localNetwork: true, checked: true, available: false, otherCertificate: true)
+        XCTAssertEqual(other, .otherCertificate)
+        XCTAssertTrue(other.explanation(device: "iPhone")?.contains("QR code") == true)
+        XCTAssertEqual(MacLink.evaluate(paired: true, localNetwork: false, checked: true, available: false, otherCertificate: true), .noLocalNetwork)
+        XCTAssertEqual(MacLink.evaluate(paired: true, localNetwork: true, checked: true, available: true, otherCertificate: true), .available)
         XCTAssertEqual(MacLink.offline.status, "Offline")
         XCTAssertNil(MacLink.offline.explanation(device: "iPhone"))
         XCTAssertEqual(MacLink.noLocalNetwork.status, "No Wi-Fi")

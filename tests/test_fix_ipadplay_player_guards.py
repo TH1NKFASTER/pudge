@@ -26,6 +26,7 @@ from source_policy import source
 
 WATCH = "ios/Pudge/UI/WatchScreen.swift"
 MEDIA = "ios/Pudge/Features/Media/MediaModel.swift"
+FILES = "ios/Pudge/Features/Transfers/FileTransfer.swift"
 CORE = "ios/PudgeCore/Sources/PudgeCore/PlaybackHealth.swift"
 CORE_TESTS = "ios/PudgeCore/Tests/PudgeCoreTests/PlaybackHealthTests.swift"
 RESUME = "ios/PudgeCore/Sources/PudgeCore/RangedResume.swift"
@@ -107,8 +108,8 @@ def test_a_downloaded_episode_that_does_not_play_stops_with_its_reason() -> None
     view = view[: view.index("/// `quiet`: the automatic reconnect")]
     assert 'Button("Re-download") {' in view and "media.redownload(id)" in view
     assert 'Button("Close") { closePlayer() }' in view
-    redownload = _flat(MEDIA, "    func redownload(_ id: Int) {", "/// Downloads episodes one after another")
-    assert "deleteEpisode(id) Task { await download(item) }" in redownload
+    redownload = _flat(MEDIA, "    func redownload(_ id: Int) {", "/// A tap on Download")
+    assert "deleteEpisode(id) downloadNext(item)" in redownload
     # Without the Mac's list the file stays (nothing to download it from).
     assert redownload.index(
         "guard let item = episodes.first(where: { $0.id == id }) else {"
@@ -135,7 +136,8 @@ def test_close_never_waits_and_releases_the_sound() -> None:
     assert "AVAudioSession" not in init and "PlayerAudioSession.activate()" in init
     session = _flat(WATCH, "enum PlayerAudioSession {", "/// While the player is open")
     assert 'DispatchQueue(label: "pudge.player-audio-session"' in session
-    assert session.count("queue.async {") == 2
+    # The video's activation and release, and the audiobook's activation (awaited) since dec09b.
+    assert session.count("queue.async {") == 3
     assert "setActive(false, options: .notifyOthersOnDeactivation)" in session
     close = controller[controller.index("func close(releaseAudio: Bool = true) {") :]
     close = close[: close.index("// MARK: Log and watchdog")]
@@ -171,7 +173,7 @@ def test_close_never_waits_and_releases_the_sound() -> None:
 def test_a_finished_download_is_checked_before_it_is_listed() -> None:
     download = _flat(
         MEDIA,
-        "    func download(_ episode: EpisodeItem, quality chosen: VideoQuality? = nil) async {",
+        "    private func download(_ episode: EpisodeItem, quality chosen: VideoQuality? = nil) async {",
         "/// Asks the Mac to prepare the episode",
     )
     verify = download.index("try FileIntegrity.verify(partial, sha256: sha, sizeBytes: size)")
@@ -196,7 +198,7 @@ def test_a_finished_download_is_checked_before_it_is_listed() -> None:
         'throw PudgeError.invalid("This episode can\'t be played on this \\(PudgeTheme.device): \\(reason).")'
         in bad
     )
-    probe_code = _flat(MEDIA, "enum VideoFileProbe {", "/// A resumed download answered")
+    probe_code = _flat(MEDIA, "enum VideoFileProbe {", "final class BackgroundTaskBox")
     for needle in (
         "asset.load(.isPlayable, .duration)",
         "asset.loadTracks(withMediaType: .video)",
@@ -215,10 +217,10 @@ def test_a_resumed_answer_for_other_bytes_starts_from_zero() -> None:
     core = _flat(RESUME)
     assert "case startOver" in core
     assert "range.end == total - 1 else { return .startOver }" in core
-    delegate = _flat(MEDIA, "private final class RangedFileDelegate", "struct VideoJob: Equatable {")
-    start_over = delegate[delegate.index("case .startOver:") :]
+    writer = _flat(FILES, "final class PartialFileWriter", "final class RangedFileDelegate")
+    start_over = writer[writer.index("case .startOver:") :]
     start_over = start_over[: start_over.index("}")]
-    assert "failure = RangeMismatch(" in start_over and "completionHandler(.cancel); return" in start_over
+    assert "failure = RangeMismatch(" in start_over and "return false" in start_over
     assert "handle" not in start_over  # nothing written
     transfer = _flat(MEDIA, "    private func transfer(", "    private func rangedAttempt(")
     caught = transfer[transfer.index("} catch let mismatch as RangeMismatch {") :]

@@ -172,6 +172,64 @@ def test_drop_does_not_block_but_cancels_running_downloads(tmp_path: Path, monke
     assert api.manager.db.redownload_blocked(9) == set()
 
 
+def _unfinished(torrent_hash: str, media_id: int, episode: int) -> DownloadItem:
+    return DownloadItem(
+        torrent_hash,
+        f"Airing - {episode:02d}",
+        "paused",
+        0.4,
+        "/dl",
+        "/dl/a.mkv",
+        media_id=media_id,
+        episode=episode,
+    )
+
+
+def test_a_title_dropped_while_torrents_are_off_stops_at_the_next_on(tmp_path: Path, monkeypatch) -> None:
+    api, _ = _api(tmp_path, monkeypatch, local=())
+    rows = [_unfinished("a" * 40, 9, 5), _unfinished("c" * 40, 10, 1)]
+    monkeypatch.setattr(api.manager.db, "downloads", lambda: list(rows))
+    monkeypatch.setattr(api, "_torrent_enabled_state", lambda: True)
+    events: list[tuple] = []
+
+    def action(torrent_hash, action, delete_files=False, backend=""):
+        events.append((action, torrent_hash, delete_files))
+        rows[:] = [row for row in rows if row.torrent_hash != torrent_hash]
+
+    monkeypatch.setattr(api, "_torrent_download_action_impl", action)
+    monkeypatch.setattr(
+        api,
+        "_resume_incomplete_torrent_jobs_impl",
+        lambda: events.extend(("resume", row.torrent_hash) for row in rows) or len(rows),
+    )
+    monkeypatch.setattr(api.manager, "downloads_enabled", lambda: False)
+    assert api.drop_anime(9)["cancelled_downloads"] == 0
+    assert events == [], "the torrent clients rest while torrents are off"
+    monkeypatch.setattr(api.manager, "downloads_enabled", lambda: True)
+    assert api._resume_incomplete_torrent_jobs() == 1
+    assert events == [("remove", "a" * 40, True), ("resume", "c" * 40)]
+    # Asked for once: the same title downloaded again later is not touched.
+    rows.append(_unfinished("d" * 40, 9, 6))
+    events.clear()
+    assert api._resume_incomplete_torrent_jobs() == 2
+    assert events == [("resume", "c" * 40), ("resume", "d" * 40)]
+
+
+def test_a_title_taken_back_before_the_next_on_goes_on_downloading(tmp_path: Path, monkeypatch) -> None:
+    api, _ = _api(tmp_path, monkeypatch, local=())
+    monkeypatch.setattr(api.manager.db, "downloads", lambda: [_unfinished("a" * 40, 9, 5)])
+    monkeypatch.setattr(api, "_torrent_enabled_state", lambda: True)
+    removed: list = []
+    monkeypatch.setattr(api, "_torrent_download_action_impl", lambda *a, **k: removed.append(a))
+    monkeypatch.setattr(api, "_resume_incomplete_torrent_jobs_impl", lambda: 1)
+    monkeypatch.setattr(api.manager, "downloads_enabled", lambda: False)
+    api.drop_anime(9)
+    api._set_local_anilist_status(9, "CURRENT")
+    monkeypatch.setattr(api.manager, "downloads_enabled", lambda: True)
+    assert api._resume_incomplete_torrent_jobs() == 1
+    assert removed == []
+
+
 def test_delete_keeping_the_title_leaves_running_downloads(tmp_path: Path, monkeypatch) -> None:
     api, _ = _api(tmp_path, monkeypatch)
     running = DownloadItem(

@@ -92,7 +92,8 @@ def test_no_inline_language_pairs_or_russian_text_left_in_code() -> None:
     allowed = {
         "index.html": 2,
         "manga_reader_v2.js": 2,
-        "manager.py": 24,
+        "manager.py": 22,
+        "subtitle_job.py": 2,
         "syncing.py": 1,
         "web_app.py": 2,
     }

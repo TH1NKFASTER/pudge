@@ -1377,7 +1377,7 @@ def test_process_subtitle_job_passes_cached_anilist_identity(tmp_path: Path, mon
                 "",
             )
 
-    monkeypatch.setattr("pudge.manager.subprocess.Popen", FakeProcess)
+    monkeypatch.setattr("pudge.prepare_worker.subprocess.Popen", FakeProcess)
 
     assert manager.process_subtitle_jobs(limit=1) == 1
     command = next(command for command in calls if "--media-id" in command)
@@ -1503,7 +1503,7 @@ def test_failed_subtitle_validation_clears_stale_prepared_path(tmp_path: Path, m
                 "",
             )
 
-    monkeypatch.setattr("pudge.manager.subprocess.Popen", FakeProcess)
+    monkeypatch.setattr("pudge.prepare_worker.subprocess.Popen", FakeProcess)
 
     assert manager.process_subtitle_jobs(limit=1) == 0
     stored = manager.db.episode_by_path(video.resolve())
@@ -1756,7 +1756,7 @@ def test_background_prepare_worker_identifies_itself_to_the_child(tmp_path: Path
         def communicate(self):
             return f"PREPARED_SUBTITLE={prepared}\nPREPARE_STATUS=ready\n", ""
 
-    monkeypatch.setattr("pudge.manager.subprocess.Popen", FakeProcess)
+    monkeypatch.setattr("pudge.prepare_worker.subprocess.Popen", FakeProcess)
 
     assert manager.process_subtitle_jobs(limit=1) == 1
     [env] = children

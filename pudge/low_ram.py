@@ -34,6 +34,8 @@ import threading
 import time
 from typing import Any, Callable, Iterator
 
+from .logging_utils import log_ignored
+
 UNLOAD_DELAY_SECONDS = 30.0  # Low RAM mode: a quick close/reopen keeps the page
 NORMAL_UNLOAD_DELAY_SECONDS = 300.0  # normal mode: a reopen within 5 minutes is instant
 UNLOAD_RETRY_SECONDS = 60.0  # vetoed (mpv, unsaved state): asked again while hidden
@@ -162,6 +164,7 @@ class WindowPageUnloader:
             try:
                 value = value()
             except Exception:  # noqa: BLE001
+                log_ignored()
                 value = UNLOAD_DELAY_SECONDS
         return float(value)
 
@@ -255,6 +258,7 @@ class WindowPageUnloader:
         try:
             return bool(self._enabled())
         except Exception:  # noqa: BLE001
+            log_ignored()
             return False
 
     def _schedule(self, delay: float) -> None:
@@ -267,7 +271,7 @@ class WindowPageUnloader:
             try:
                 timer.cancel()
             except Exception:  # noqa: BLE001
-                pass
+                log_ignored()
 
     def veto(self) -> str:
         """Why the page must stay now ('' when it may go)."""
@@ -328,7 +332,7 @@ class WindowPageUnloader:
             try:
                 timer.cancel()
             except Exception:  # noqa: BLE001
-                pass
+                log_ignored()
 
     def _still_unloaded(self) -> bool:
         return not self.closed and self.hidden and self.state == self.UNLOADED
@@ -354,6 +358,7 @@ class WindowPageUnloader:
             try:
                 visible = bool(self._parking.visible())
             except Exception:  # noqa: BLE001 - unknown: look again
+                log_ignored()
                 visible = False
             if not visible:
                 self._side(PARKED_CHECK_SECONDS, self._check_parked_visible)

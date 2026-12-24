@@ -176,7 +176,7 @@ def test_fresh_subtitle_selection_searches_and_syncs_from_scratch(tmp_path: Path
         def communicate(self):
             return f"PREPARED_SUBTITLE={cached}\nPREPARE_STATUS=ready\n", ""
 
-    monkeypatch.setattr("pudge.manager.subprocess.Popen", Process)
+    monkeypatch.setattr("pudge.prepare_worker.subprocess.Popen", Process)
     assert manager.force_fresh_subtitle_selection(video)["ok"] is True
     # The episode is queued again; its subtitles stay playable until new ones are ready ...
     assert cached.exists() and manager.db.episode_by_path(video).subtitle_path == cached

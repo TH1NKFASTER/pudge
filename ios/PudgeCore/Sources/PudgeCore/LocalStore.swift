@@ -322,8 +322,13 @@ public final class LocalStore: @unchecked Sendable {
             return reasons
         }
     }
+    /// The Mac has this edition (again: it is no older one and not removed there).
     public func markRemote(_ book: AudioManifest, serverId: String) throws {
-        try withLock { try bindMac(serverId: serverId); try execute("INSERT OR IGNORE INTO remote_editions(server,asset,edition) VALUES(?,?,?)", [serverId, book.assetId, book.editionId]) }
+        try withLock {
+            try bindMac(serverId: serverId)
+            try execute("INSERT OR IGNORE INTO remote_editions(server,asset,edition) VALUES(?,?,?)", [serverId, book.assetId, book.editionId])
+            try execute("DELETE FROM retired_manifests WHERE id=?", [book.id])
+        }
     }
     public func isRemote(_ book: AudioManifest, serverId: String) throws -> Bool {
         try withLock { !(try query("SELECT 1 FROM remote_editions WHERE server=? AND asset=? AND edition=?", [serverId, book.assetId, book.editionId])).isEmpty }
@@ -344,7 +349,9 @@ public final class LocalStore: @unchecked Sendable {
             try transaction {
                 let row = try query("SELECT asset FROM outbox WHERE id=?", [checkpointId]).first
                 if let row {
-                    try execute("UPDATE positions SET revision=MAX(revision,?) WHERE asset=?", [String(revision), row[0]])
+                    // CAST: every argument is bound as text, and in MAX() text is above any number (an
+                    // older receipt answered again set the revision back).
+                    try execute("UPDATE positions SET revision=MAX(revision,CAST(? AS INTEGER)) WHERE asset=?", [String(revision), row[0]])
                     try execute("DELETE FROM outbox WHERE id=?", [checkpointId])
                 }
             }
@@ -638,6 +645,13 @@ public struct TransferRecord: Codable, Identifiable, Equatable {
     public var message: String?
     public var receivedBytes: Int64?
     public var resumeIdentity: String?
+    /// The bytes the resume data stands for.
+    public var resumeBytes: Int64?
+    /// iOS brings the file from this byte on: the bytes before it came past the router and lie in
+    /// the partial file (AudioContinuation).
+    public var restFrom: Int64?
+    /// Pudge brings it itself, past the router: no task of iOS's has it.
+    public var direct: Bool?
     public func canResume(identity: String) -> Bool { resumeData != nil && resumeIdentity == identity }
     public init(assetId: String, part: AudioPart) {
         id = part.resourceId; self.assetId = assetId; self.part = part; status = "queued"

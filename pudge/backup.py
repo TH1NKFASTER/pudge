@@ -132,9 +132,11 @@ def _read_database_secrets(path: Path) -> dict[str, str]:
 
 
 def _sqlite_snapshot(source: Path, target: Path) -> None:
+    """The library for a backup file, without its free pages: rows deleted long ago stayed
+    readable in them, in an archive that is meant to be passed on."""
     target.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(source) as src, sqlite3.connect(target) as dst:
-        src.backup(dst)
+    with closing(sqlite3.connect(source, timeout=10)) as src:
+        vacuum_into(src, target)
 
 
 # Local copies of the library beside the database: one before every restore

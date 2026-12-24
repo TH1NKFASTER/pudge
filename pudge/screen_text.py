@@ -29,6 +29,7 @@ from typing import Any, Callable, Protocol
 from . import js_bridge
 from .i18n import err, t
 from .visual_novels import VisualNovelError
+from .logging_utils import log_ignored
 
 
 def _normalized(value: str) -> str:
@@ -152,6 +153,7 @@ class MacScreenTextSource:
             app = NSWorkspace.sharedWorkspace().frontmostApplication()
             return int(app.processIdentifier()) if app is not None else 0
         except Exception:
+            log_ignored()
             return 0
 
     def screens(self) -> list[dict[str, float]]:
@@ -172,6 +174,7 @@ class MacScreenTextSource:
                 )
             return result
         except Exception:
+            log_ignored()
             return []
 
     def visible_frames(self) -> list[dict[str, float]]:
@@ -196,6 +199,7 @@ class MacScreenTextSource:
                 )
             return result
         except Exception:
+            log_ignored()
             return []
 
     def activate(self, pid: int) -> None:
@@ -206,7 +210,7 @@ class MacScreenTextSource:
             if app is not None:
                 app.activateWithOptions_(0)
         except Exception:
-            pass
+            log_ignored()
 
     def close(self) -> None:
         return None
@@ -309,6 +313,7 @@ class ScreenTextPanel:
         try:
             return bool(native is not None and native.isKeyWindow())
         except Exception:
+            log_ignored()
             return False
 
     def _game_in_background(self) -> bool:
@@ -330,6 +335,7 @@ class ScreenTextPanel:
             try:
                 vn_state = dict(vn.state() or {})
             except Exception:
+                log_ignored()
                 vn_state = {}
             mirroring = bool(vn_state.get("running"))
             preferred = int(vn_state.get("window_id") or 0) if mirroring else 0
@@ -411,6 +417,7 @@ class ScreenTextPanel:
             try:
                 chosen = source.resolve_target(int(state.get("window_id") or 0))
             except Exception:
+                log_ignored()
                 chosen = None
         with self._lock:
             current = generation == self._generation
@@ -454,6 +461,7 @@ class ScreenTextPanel:
         try:
             running = dict(vn.state() or {})
         except Exception:
+            log_ignored()
             running = {}
         # Only the capture this panel started; one restarted on the VN page stays.
         if running.get("running") and int(running.get("generation") or 0) == capture:
@@ -572,6 +580,7 @@ class ScreenTextPanel:
                 try:
                     screens = list(visible() if callable(visible) else []) or list(source.screens())
                 except Exception:
+                    log_ignored()
                     screens = []
             base = saved or frame
             target = grown_frame(

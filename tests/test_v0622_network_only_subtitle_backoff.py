@@ -5,12 +5,9 @@ from pathlib import Path
 
 from pudge.config import AppConfig
 from pudge.database import Database
-from pudge.manager import (
-    AnimeManager,
-    _subtitle_retry_delay_seconds,
-    _subtitle_retry_is_network_error,
-)
+from pudge.manager import AnimeManager
 from pudge.manager_models import LibraryEpisode
+from pudge.subtitle_retry import is_network_error, retry_delay_seconds
 
 
 def _config(tmp_path: Path) -> AppConfig:
@@ -26,20 +23,20 @@ def _config(tmp_path: Path) -> AppConfig:
 def test_non_network_failures_always_use_configured_interval() -> None:
     for attempts in (1, 13, 37, 500):
         assert (
-            _subtitle_retry_delay_seconds(
+            retry_delay_seconds(
                 poll_minutes=10,
                 attempts=attempts,
                 detail="Jimaku: файл нужной серии не найден с достаточной уверенностью",
             )
             == 600
         )
-    assert not _subtitle_retry_is_network_error("ALASS превысил timeout 240s")
-    assert not _subtitle_retry_is_network_error("7-Zip не установлен")
+    assert not is_network_error("ALASS превысил timeout 240s")
+    assert not is_network_error("7-Zip не установлен")
 
 
 def test_network_failures_keep_progressive_backoff() -> None:
     assert (
-        _subtitle_retry_delay_seconds(
+        retry_delay_seconds(
             poll_minutes=10,
             attempts=1,
             detail="httpx.ConnectError: temporary failure in name resolution",
@@ -47,7 +44,7 @@ def test_network_failures_keep_progressive_backoff() -> None:
         == 600
     )
     assert (
-        _subtitle_retry_delay_seconds(
+        retry_delay_seconds(
             poll_minutes=10,
             attempts=13,
             detail="Ошибка Jimaku API: HTTP 503",
@@ -55,7 +52,7 @@ def test_network_failures_keep_progressive_backoff() -> None:
         == 3600
     )
     assert (
-        _subtitle_retry_delay_seconds(
+        retry_delay_seconds(
             poll_minutes=10,
             attempts=37,
             detail="httpx.ReadTimeout: server disconnected",
@@ -128,7 +125,7 @@ def test_high_attempt_non_network_prepare_failure_retries_in_ten_minutes(
                 "",
             )
 
-    monkeypatch.setattr("pudge.manager.subprocess.Popen", FakeProcess)
+    monkeypatch.setattr("pudge.prepare_worker.subprocess.Popen", FakeProcess)
     started = time.time()
     assert manager.process_subtitle_jobs(limit=1) == 0
     job = next(row for row in manager.db.subtitle_jobs() if row["video_path"] == str(video.resolve()))

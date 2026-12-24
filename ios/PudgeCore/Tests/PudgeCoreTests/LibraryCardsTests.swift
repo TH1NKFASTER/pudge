@@ -278,8 +278,20 @@ final class LibraryCardsTests: XCTestCase {
         XCTAssertTrue(AudiobookFinish.isFinished(local: true, mac: false, positionMs: 0, durationMs: 3_600_000))
         XCTAssertFalse(AudiobookFinish.isFinished(local: false, mac: true, positionMs: 3_600_000, durationMs: 3_600_000))
         // Mark unfinished at the end starts over; elsewhere the place stays.
+        // Play at the very end starts over (the Mac's last second), a little before it does not.
+        XCTAssertTrue(AudiobookFinish.startsOver(positionMs: 3_599_200, durationMs: 3_600_000))
+        XCTAssertFalse(AudiobookFinish.startsOver(positionMs: 3_590_000, durationMs: 3_600_000))
+        XCTAssertFalse(AudiobookFinish.startsOver(positionMs: 0, durationMs: 0))
         XCTAssertEqual(AudiobookFinish.unfinishedPosition(positionMs: 3_600_000, durationMs: 3_600_000), 0)
         XCTAssertEqual(AudiobookFinish.unfinishedPosition(positionMs: 600_000, durationMs: 3_600_000), 600_000)
+    }
+
+    func testFinishedKeepsTheNewestPlace() {
+        // Listened here without the Mac: its last answer is an older place.
+        XCTAssertEqual(AudiobookFinish.place(localMs: 900_000, macMs: 300_000, unsent: true), 900_000)
+        // Everything was sent: the Mac's place (listened on it, or on another device).
+        XCTAssertEqual(AudiobookFinish.place(localMs: 900_000, macMs: 1_200_000, unsent: false), 1_200_000)
+        XCTAssertEqual(AudiobookFinish.place(localMs: 900_000, macMs: nil, unsent: false), 900_000)
     }
 
     func testPlanningStatus() {

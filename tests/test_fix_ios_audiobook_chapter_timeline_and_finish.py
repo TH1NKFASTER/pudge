@@ -60,7 +60,8 @@ def test_the_player_marks_the_chapter_and_says_what_is_left_of_it() -> None:
 
 def test_mark_finished_is_in_view_and_in_the_library() -> None:
     player = _between(source(PLAYER), "struct PlayerScreen: View {", "struct BookTimeline: View {")
-    sleep = player.index('"Sleep timer", systemImage: "moon"')
+    # "End of chapter" is named on the button too (nothing showed that it was set).
+    sleep = player.index('"Sleep timer" : "Timer: end of chapter"), systemImage: "moon"')
     mark = player.index('label: { Label("Mark finished", systemImage: "checkmark.circle")')
     assert sleep < mark < player.index('Label("Read along"')
     # Far from the end it asks first (a stray tap marked a book finished at 2:19 of 7:21).

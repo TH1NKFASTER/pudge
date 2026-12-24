@@ -26,15 +26,56 @@ as the primary result in that case.
 from __future__ import annotations
 
 import re
+import threading
 import unicodedata
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
 
+from .logging_utils import log_ignored
+
 try:  # optional at import time: the app must start without it
     import anitopy as _anitopy
 except Exception:  # noqa: BLE001 - any import failure means "not available"
     _anitopy = None
+
+# anitopy keeps the name it is reading in class attributes: two threads (a library scan and a
+# Nyaa search) mixed the words of their names, and the wrong episode stayed in the cache below.
+_ANITOPY_LOCK = threading.Lock()
+
+
+def _end_dash_loop() -> None:
+    """Stop anitopy 2.1.1 at a name whose last word is a dash ("Show - S01E05 - .mkv").
+
+    Its search for the episode title skips a lone dash and goes on after the next word; with
+    no next word it began again at the first one, for ever. Only the dash is left: no title.
+    """
+    from anitopy.parser import Parser
+    from anitopy.parser_helper import is_dash_character
+    from anitopy.token import TokenFlags, Tokens
+
+    search = Parser.search_for_episode_title
+    unknown = TokenFlags.NOT_ENCLOSED | TokenFlags.UNKNOWN
+
+    def search_for_episode_title(self: Any) -> None:
+        word = Tokens.find(unknown)
+        while word is not None and is_dash_character(word.content):
+            after = Tokens.find_next(word, TokenFlags.BRACKET | TokenFlags.IDENTIFIER)
+            if Tokens.distance(word, after) > 2:
+                break
+            if after is None:
+                return
+            word = Tokens.find_next(after, unknown)
+        search(self)
+
+    Parser.search_for_episode_title = search_for_episode_title
+
+
+if _anitopy is not None:
+    try:
+        _end_dash_loop()
+    except (ImportError, AttributeError):  # another anitopy: its own search
+        log_ignored()
 
 PARSER_VERSION = "anitomy-adapter-1"
 
@@ -73,6 +114,11 @@ _DASH_TYPE_RE = re.compile(
 )
 _BRACKET_TYPE_RE = re.compile(
     rf"(?i)(?<=.)[\[(]\s*(?P<kind>{_TYPE_WORDS})(?P<number>{_TYPE_NUMBER})?\s*[\])]"
+)
+# "NCOPa", "NCEDb", "NCOPv2", "S02NCOP1a": Anitomy knows only the bare word and its number, and
+# the creditless openings of a BD batch went to the library as episodes waiting for subtitles.
+_CREDITLESS_RE = re.compile(
+    r"(?i)(?:(?<![a-z0-9])|(?<=S\d)|(?<=S\d\d))(?P<kind>NC(?:OP|ED))\d{0,2}[a-z]?(?:v\d+)?(?![a-z0-9])"
 )
 # A named SP/Special may be an AniList entry of its own; every other bonus clip
 # (CM, Menu, Omake, Recap, Picture Drama...) follows the NCOP/NCED rules.
@@ -170,6 +216,8 @@ def _type_from_name(text: str, title: str, has_episode: bool) -> str:
         bracket = _BRACKET_TYPE_RE.search(text)
         if bracket is not None and (bracket.group("number") or not has_episode):
             match = bracket
+    if match is None:
+        match = _CREDITLESS_RE.search(text)
     return re.sub(r"\s+", " ", match.group("kind")).strip() if match else ""
 
 
@@ -204,7 +252,8 @@ def parse_release_name(name: str) -> ParsedRelease:
         warnings.append("anitomy_unavailable")
         return _legacy_only(text, warnings)
     try:
-        data = _anitopy.parse(text) or {}
+        with _ANITOPY_LOCK:
+            data = _anitopy.parse(text) or {}
     except Exception as exc:  # noqa: BLE001 - a parser crash must not break search
         warnings.append(f"anitomy_error:{type(exc).__name__}")
         return _legacy_only(text, warnings)

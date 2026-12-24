@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import json
 import platform
-import re
 import time
 import zipfile
 from pathlib import Path
@@ -13,7 +12,7 @@ from .build_identity import build_identity
 from .database import Database
 from .energy_diagnostics import summarize_energy_log
 from .runtime import mac_app_instances
-from .url_credentials import redact_url_credentials
+from .url_credentials import redact_secrets
 
 
 class DiagnosticRecorder:
@@ -105,61 +104,8 @@ class DebugBundleBuilder:
 
     @staticmethod
     def _sanitize_text(text: str) -> str:
-        """Scrub credential *values* from old unstructured logs before export.
-
-        No regex is able to identify an arbitrary unlabeled secret. New process
-        snapshots avoid argv entirely; this defensive layer covers historical
-        labeled argv, HTTP headers and credentials embedded in common URLs.
-        """
-        # Authorization headers contain a scheme and a credential; scrub the
-        # entire value before generic key=value handling can leave the token.
-        scrubbed = re.sub(
-            r"(?im)\b(authorization|cookie|x-api-key)\s*:\s*[^\r\n]+",
-            r"\1: [REDACTED]",
-            text,
-        )
-        scrubbed = re.sub(
-            r"(?i)(?<![\w-])(--(?:rpc-secret|secret|password|api[-_]?key|access[-_]?token|token))"
-            r"(?:\s*=\s*|\s+)(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)",
-            r"\1=[REDACTED]",
-            scrubbed,
-        )
-        scrubbed = re.sub(
-            r"(?i)(?<![\w-])[\"']?(rpc[-_]?secret|api[-_]?key|access[-_]?token|password|authorization|cookie)"
-            r"[\"']?(?:\s*[=:]\s*|\s+)(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)",
-            r"\1=[REDACTED]",
-            scrubbed,
-        )
-        # Any key that ends in "token": X-Pudge-Token: headers, PUDGE_ASSISTANT_TOKEN=,
-        # "token": in JSON and aria2's "token:<secret>" RPC parameter.
-        scrubbed = re.sub(
-            r"(?i)(?<![\w-])([\"']?)([\w-]*token)([\"']?)(\s*[=:]\s*)"
-            r"(?!\[REDACTED\])(?:\"[^\"]*\"|'[^']*'|[^\s,;\"'\]\}]+)",
-            r"\1\2\3\4[REDACTED]",
-            scrubbed,
-        )
-        # The same for a key that ends in a credential word with a prefix: the environment
-        # names Pudge reads (JIMAKU_API_KEY=, PUDGE_QBITTORRENT_PASSWORD=, PUDGE_LLM_API_KEY=),
-        # config-style names (jimaku_api_key =, client_secret:) and tracker passkeys. The
-        # rule above only knew the bare words, so these values reached debug bundles.
-        scrubbed = re.sub(
-            r"(?i)(?<![\w-])([\"']?)([\w-]*(?:api[-_]?key|password|passwd|secret|passkey))([\"']?)(\s*[=:]\s*)"
-            r"(?!\[REDACTED\])(?:\"[^\"]*\"|'[^']*'|[^\s,;\"'\]\}]+)",
-            r"\1\2\3\4[REDACTED]",
-            scrubbed,
-        )
-        scrubbed = re.sub(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9_./+~=-]+", r"\1 [REDACTED]", scrubbed)
-        # Credentials in any scheme://user:pass@ URL (socks5://, not only http(s)://).
-        scrubbed = redact_url_credentials(scrubbed)
-        # The window's per-launch page key (http://127.0.0.1:<port>/k/<key>/...).
-        scrubbed = re.sub(r"(127\.0\.0\.1:\d+/k/)[A-Za-z0-9_-]+", r"\1[REDACTED]", scrubbed)
-        scrubbed = re.sub(
-            r"(?i)([?&](?:pair|token|access_token|api_key|apikey|key|passkey|password|auth)=)[^\s&#\"']+",
-            r"\1[REDACTED]",
-            scrubbed,
-        )
-        scrubbed = re.sub(r"(?i)(/api/v1/media/)[^/\s?\"']+", r"\1[REDACTED]", scrubbed)
-        return scrubbed
+        """Scrub credential *values* from old unstructured logs before export."""
+        return redact_secrets(text)
 
     @classmethod
     def _redact(cls, value: Any, *, key: str = "") -> Any:

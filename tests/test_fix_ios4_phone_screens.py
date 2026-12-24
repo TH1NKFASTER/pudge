@@ -59,7 +59,10 @@ def test_timing_and_text_size_have_their_own_buttons_and_panels() -> None:
     panel = _flat(
         WATCH, "private func wheelPanelView(_ panel: PlayerWheelPanel)", "// MARK: Skip opening / ending"
     )
-    assert "case .timing: SubtitleTimingSheet(delays: delays, episodeId: episode.id)" in panel
+    assert (
+        "case .timing: SubtitleTimingSheet(delays: delays, episodeId: episode.id, source: episode.subtitleSource)"
+        in panel
+    )
     assert "case .size: SubtitleSizeSheet(textPercent: $textPercent)" in panel
     timing = _flat(WATCH, "struct SubtitleTimingSheet: View {", "struct SubtitleSizeSheet: View {")
     size = _flat(WATCH, "struct SubtitleSizeSheet: View {", "struct CompactWheel")

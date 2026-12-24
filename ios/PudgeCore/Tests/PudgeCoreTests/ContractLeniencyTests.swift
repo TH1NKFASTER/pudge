@@ -17,6 +17,17 @@ final class ContractLeniencyTests: XCTestCase {
         XCTAssertTrue(list.skipped[2].hasPrefix("item 5: "))
     }
 
+    func testReviewCardsWithAndWithoutWordsWrittenAlike() throws {
+        let card = #"{"wordId":1,"readingIndex":0,"word":"節","reading":"せつ","meanings":["section"],"sentence":"","frequencyRank":900"#
+        let old = try JSONDecoder().decode(GateCard.self, from: Data((card + "}").utf8))
+        XCTAssertNil(old.dontConfuse); XCTAssertNil(old.confusableReadings)
+        let more = #","dontConfuse":[{"reading":"ふし","meaning":"joint; knot"}],"confusableReadings":["ふし"]}"#
+        let new = try JSONDecoder().decode(GateCard.self, from: Data((card + more).utf8))
+        XCTAssertEqual(new.dontConfuse, [GateConfusable(reading: "ふし", meaning: "joint; knot")])
+        XCTAssertEqual(new.confusableReadings, ["ふし"])
+        XCTAssertEqual(new.id, old.id)
+    }
+
     func testAListThatIsNoListStillFails() {
         XCTAssertThrowsError(try JSONDecoder().decode(Wrapper.self, from: Data(#"{"items":{"id":1}}"#.utf8)))
     }

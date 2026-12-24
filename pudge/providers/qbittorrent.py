@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import subprocess
@@ -134,6 +135,11 @@ class QBittorrentClient:
     DISCOVERY_RETRY_SECONDS = 180.0
     _discovery_failed_at: dict[str, float] = {}
     _discovery_lock = threading.Lock()
+    # qBittorrent bans an address for an hour after five refused logins (its default), and every
+    # status poll sent the same wrong password again. A refused one is tried again after these
+    # waits, or at once when it was changed in Settings (or by its Test button).
+    LOGIN_REFUSED_WAITS = (600.0, 1800.0, 3600.0)
+    _refused_logins: dict[str, tuple[float, int, str]] = {}
 
     def __init__(
         self,
@@ -170,6 +176,8 @@ class QBittorrentClient:
         # True once a call failed because the Web UI could not be reached.
         self.unreachable = False
         self._hook_prepared_at = 0.0
+        # The Test button asks although the same login was refused a moment ago.
+        self.tries_refused_login = False
 
     @property
     def backend_name(self) -> str:
@@ -425,12 +433,28 @@ class QBittorrentClient:
             err("qbt.webUiElsewhere", url=self.base_url, configured=self._configured_url, app=APP_NAME)
         )
 
+    def _login_key(self) -> str:
+        login = "\0".join((self.base_url, self.username, self.password))
+        return hashlib.sha256(login.encode("utf-8", errors="replace")).hexdigest()
+
+    def _refused(self, message: str) -> QBittorrentError:
+        key = self._login_key()
+        with self._discovery_lock:
+            times = self._refused_logins.get(key, (0.0, 0, ""))[1] + 1
+            wait = self.LOGIN_REFUSED_WAITS[min(times, len(self.LOGIN_REFUSED_WAITS)) - 1]
+            self._refused_logins[key] = (time.monotonic() + wait, times, message)
+        return QBittorrentError(message)
+
     def login(self) -> None:
         if self._authenticated:
             return
         if not self._credentials_allowed(self.base_url):
             self._login_elsewhere()
             return
+        with self._discovery_lock:
+            until, _times, refusal = self._refused_logins.get(self._login_key(), (0.0, 0, ""))
+        if refusal and time.monotonic() < until and not self.tries_refused_login:
+            raise QBittorrentError(refusal)
         try:
             response = self.client.post(
                 "/api/v2/auth/login",
@@ -455,9 +479,13 @@ class QBittorrentClient:
         try:
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
-            raise QBittorrentError(err("qbt.loginRejectedHttp", status=response.status_code)) from exc
+            message = err("qbt.loginRejectedHttp", status=response.status_code)
+            refused = response.status_code in {401, 403}  # 403: banned already
+            raise (self._refused(message) if refused else QBittorrentError(message)) from exc
         if response.text.strip() != "Ok.":
-            raise QBittorrentError(err("qbt.loginRejected", response=response.text.strip()))
+            raise self._refused(err("qbt.loginRejected", response=response.text.strip()))
+        with self._discovery_lock:
+            self._refused_logins.pop(self._login_key(), None)
         self._authenticated = True
 
     def version(self) -> str:

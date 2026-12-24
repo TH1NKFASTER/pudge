@@ -37,9 +37,50 @@ final class DirectStudyTests: XCTestCase {
     }
 
     func testJitenStatesAreNumbersOrNames() {
-        XCTAssertEqual(DirectStudy.jitenStates(json([2, 4])), ["mature", "due"])
-        XCTAssertEqual(DirectStudy.jitenStates(json(["Mature", "NeverForget", "0"])), ["mature", "never-forget", "new"])
-        XCTAssertNil(DirectStudy.jitenStates(json(["state": 1])))
+        XCTAssertEqual(DirectStudy.jitenStates([2, 4]), ["mature", "due"])
+        XCTAssertEqual(DirectStudy.jitenStates(["Mature", "NeverForget", "0"]), ["mature", "never-forget", "new"])
+        XCTAssertNil(DirectStudy.jitenStates(["state": 1]))
+    }
+
+    func testJitenSaysWhichDecksAWordIsIn() throws {
+        let inside = try XCTUnwrap(DirectStudy.jitenLookup(json(["result": [[0]], "decks": [[12]]])))
+        XCTAssertEqual(inside.states, ["new"])
+        XCTAssertEqual(inside.inDeck, true)
+        XCTAssertEqual(DirectStudy.jitenLookup(json(["result": [[0]], "decks": [[]]]))?.inDeck, false)
+        // Decks left out: not known, never "in no deck".
+        let silent = try XCTUnwrap(DirectStudy.jitenLookup(json(["result": [[1]]])))
+        XCTAssertEqual(silent.states, ["young"])
+        XCTAssertNil(silent.inDeck)
+        XCTAssertNil(DirectStudy.jitenLookup(json(["error_message": "no"])))
+    }
+
+    func testAnAddedWordGoesToTheDeckLikeFromTheMac() throws {
+        let jiten = try XCTUnwrap(DirectStudy.addRequest(.jiten, key: "k1", wordId: 7, readingIndex: 2, deckId: "12", sentence: "猫が好きだ。", surface: "猫"))
+        XCTAssertEqual(jiten.url?.absoluteString, "https://api.jiten.moe/api/srs/study-decks/12/words")
+        let body = try JSONSerialization.jsonObject(with: jiten.httpBody!) as! [String: Any]
+        XCTAssertEqual(body["wordId"] as? Int, 7)
+        XCTAssertEqual(body["readingIndex"] as? Int, 2)
+        XCTAssertEqual(body["occurrences"] as? Int, 1)
+        XCTAssertEqual(body["sentence"] as? String, "猫が好きだ。")
+        XCTAssertNil(DirectStudy.addRequest(.jiten, key: "k1", wordId: 7, readingIndex: 2, deckId: "", sentence: "", surface: ""))
+        let jpdb = try XCTUnwrap(DirectStudy.addRequest(.jpdb, key: "k2", wordId: 7, readingIndex: 2, deckId: "", sentence: "", surface: ""))
+        let jpdbBody = try JSONSerialization.jsonObject(with: jpdb.httpBody!) as! [String: Any]
+        XCTAssertEqual(jpdbBody["id"] as? String, "forq")
+        XCTAssertEqual(jpdbBody["vocabulary"] as? [[Int]], [[7, 2]])
+        let sentence = try XCTUnwrap(DirectStudy.sentenceRequest(.jiten, key: "k1", wordId: 7, readingIndex: 2, sentence: "猫が好きだ。", surface: "猫"))
+        XCTAssertEqual(sentence.url?.absoluteString, "https://api.jiten.moe/api/user/example-sentences/7/2")
+        XCTAssertEqual((try JSONSerialization.jsonObject(with: sentence.httpBody!) as! [String: Any])["text"] as? String, "**猫**が好きだ。")
+        XCTAssertNil(DirectStudy.sentenceRequest(.jiten, key: "k1", wordId: 7, readingIndex: 2, sentence: "犬だ。", surface: "猫"))
+    }
+
+    func testALongSentenceIsCutAroundTheWordAsOnTheMac() {
+        // The same case as tests/test_manga_extras_fixes.py.
+        let long = String(repeating: "い", count: 150) + "猫" + String(repeating: "い", count: 149)
+        let marked = String(repeating: "い", count: 72) + "**猫**" + String(repeating: "い", count: 73)
+        XCTAssertEqual(DirectStudy.markedSentence(long, surface: "猫"), marked)
+        XCTAssertEqual(DirectStudy.deckSentence(long, surface: "猫"), marked.replacingOccurrences(of: "**", with: ""))
+        XCTAssertEqual(DirectStudy.deckSentence(long, surface: "犬"), String(repeating: "い", count: 150))
+        XCTAssertNil(DirectStudy.deckSentence("", surface: "猫"))
     }
 
     func testAJpdbWordWithItsCardState() throws {
@@ -102,6 +143,12 @@ final class DirectStudyTests: XCTestCase {
         XCTAssertEqual(known.state, 3)
         XCTAssertEqual(known.flags & 4, 4)
         XCTAssertEqual(StudyToken(start: 0, end: 1, wordId: 7, readingIndex: 2, state: known.state, flags: known.flags).wordState, "mature")
+        XCTAssertEqual(StudyToken(start: 0, end: 1, wordId: 7, readingIndex: 2, state: known.state, flags: known.flags).inDeck, true)
+        // No word about its decks: what was known stays.
+        let outside = DirectStudy.row(wordId: 7, readingIndex: 2, states: ["new"], inDeck: false, provider: .jiten, keeping: 3)
+        let again = DirectStudy.row(wordId: 7, readingIndex: 2, states: ["new"], inDeck: nil, provider: .jiten, keeping: outside.flags)
+        XCTAssertEqual(again, outside)
+        XCTAssertEqual(StudyToken(start: 0, end: 1, wordId: 7, readingIndex: 2, state: again.state, flags: again.flags).wordState, "not_in_deck")
     }
 
     func testStudyOptionsSayWhichKeysTheMacHas() throws {
@@ -143,6 +190,26 @@ final class DirectStudyTests: XCTestCase {
         if case .failed = await client(.jiten).review(wordId: 7, readingIndex: 2, grade: "good", attemptId: "a6") {} else { XCTFail("an error answer is refused") }
     }
 
+    func testAnAddIsSentOnceAndTheCardsSentenceAfterIt() async {
+        StubProtocol.answers = ["/api/srs/study-decks/12/words": .status(200, Data()), "/api/user/example-sentences/7/2": .status(500, Data())]
+        let ok = await client(.jiten).add(wordId: 7, readingIndex: 2, deckId: "12", sentence: "猫だ。", surface: "猫", cardSentence: true)
+        XCTAssertEqual(ok, .confirmed)  // the sentence is extra: its failure does not undo the add
+        XCTAssertEqual(StubProtocol.seen, ["/api/srs/study-decks/12/words", "/api/user/example-sentences/7/2"])
+        StubProtocol.seen = []
+        StubProtocol.answers = ["/api/srs/study-decks/12/words": .status(400, Data("\"Deck is not static\"".utf8))]
+        let refused = await client(.jiten).add(wordId: 7, readingIndex: 2, deckId: "12", sentence: "猫だ。", surface: "猫", cardSentence: true)
+        XCTAssertEqual(refused, .failed("Jiten refused the word (HTTP 400: Deck is not static)."))
+        XCTAssertEqual(StubProtocol.seen, ["/api/srs/study-decks/12/words"])
+        StubProtocol.answers = ["/api/srs/study-decks/12/words": .failure(URLError(.networkConnectionLost))]
+        if case .unknown = await client(.jiten).add(wordId: 7, readingIndex: 2, deckId: "12", sentence: "", surface: "猫", cardSentence: false) {} else { XCTFail("a dropped connection is unknown") }
+        StubProtocol.answers = ["/api/reader/lookup-vocabulary": .status(200, json(["result": [[0]], "decks": [[12]]]))]
+        let inDeck = await client(.jiten).inDeck(7, 2)
+        XCTAssertEqual(inDeck, true)
+        StubProtocol.answers = [:]
+        let silent = await client(.jiten).inDeck(7, 2)
+        XCTAssertNil(silent)
+    }
+
     func testRubyReadsAsKanaAndAWordWithoutReadingsIsNoCard() {
         XCTAssertEqual(DirectStudy.rubyKana("粉[こな]"), "こな")
         XCTAssertEqual(DirectStudy.rubyKana("1[いっ]カ[か]月[げつ]"), "いっかげつ")
@@ -154,10 +221,12 @@ final class DirectStudyTests: XCTestCase {
     func testAJitenWordAsksItsStateToo() async throws {
         StubProtocol.answers = [
             "/api/vocabulary/1504770/0/info": .status(200, json(powder)),
-            "/api/vocabulary/1504770/0/known-state": .status(200, json([1])),
+            "/api/reader/lookup-vocabulary": .status(200, json(["result": [[1]], "decks": [[]]])),
         ]
         let word = try await client(.jiten).word(1504770, 0, surface: "粉")
         XCTAssertEqual(word.states, ["young"])
+        XCTAssertEqual(word.inDeck, false)
+        XCTAssertEqual(word.detail.inDeck, false)
         XCTAssertEqual(word.detail.state, 1)
         StubProtocol.answers = ["/api/vocabulary/9/0/info": .status(404, Data())]
         let missing = try await client(.jiten).word(9, 0, surface: "x")

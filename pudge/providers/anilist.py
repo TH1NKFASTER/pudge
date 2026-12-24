@@ -69,6 +69,7 @@ query ($mediaId: Int!) {
       status
       score(format: POINT_10)
       createdAt
+      updatedAt
     }
   }
 }
@@ -352,6 +353,56 @@ class AniListNotFoundHTTPError(AniListHTTPError, AniListNotFoundError):
 
 class AniListNetworkError(AniListError):
     """AniList could not be reached at all (no network, DNS, timeout)."""
+
+
+def progress_outcome(
+    status: str | None,
+    progress: int,
+    episode: int,
+    total: int | None,
+    *,
+    add_if_missing: bool = False,
+    update_when_rewatching: bool = True,
+    completed_to_rewatching_on_episode_one: bool = False,
+    complete_current_final: bool = True,
+    complete_rewatching_final: bool = True,
+) -> tuple[int | None, str | None, str]:
+    """What counting ``episode`` does to a list entry (``status`` None: not on the list): the
+    progress to save (None: not counted), the status to save with it (None: as it is) and why.
+    """
+    if total and episode > int(total):
+        # Release filenames can use absolute numbering across split cours
+        # (e.g. BLEACH 43 == cour-local 3). Never send that absolute number
+        # as AniList progress: it can incorrectly complete the whole entry.
+        return None, None, "progress_exceeds_total"
+    is_final = bool(total and episode == int(total))
+    watching = "COMPLETED" if is_final and complete_current_final else "CURRENT"
+    if status is None:
+        return (episode, watching, "added") if add_if_missing else (None, None, "not_on_list")
+    if status == "COMPLETED":
+        if episode == 1 and completed_to_rewatching_on_episode_one:
+            # A movie or a one-part special is over with it (it stayed under Rewatching for good).
+            over = is_final and complete_rewatching_final
+            return 1, "COMPLETED" if over else "REPEATING", "started_rewatching"
+        return None, None, "status_not_modifiable"
+    if status == "REPEATING":
+        if not update_when_rewatching:
+            return None, None, "rewatching_disabled"
+        if progress >= episode:
+            return None, None, "already_at_or_above"
+        return episode, "COMPLETED" if is_final and complete_rewatching_final else None, "updated_rewatching"
+    # A confirmed watch must always move a PLANNING entry out of Planned.
+    # Do this before the progress guard because AniList can contain an
+    # inconsistent PLANNING entry with non-zero progress (for example after
+    # an earlier client wrote progress without changing the list status).
+    if status == "PLANNING":
+        reason = "completed_from_planning" if watching == "COMPLETED" else "started_watching"
+        return max(progress, episode), watching, reason
+    if status not in {"CURRENT", "PAUSED"}:
+        return None, None, "status_not_modifiable"
+    if progress >= episode:
+        return None, None, "already_at_or_above"
+    return episode, watching, "updated"
 
 
 def entry_error_reason(exc: BaseException) -> str:
@@ -1810,7 +1861,10 @@ class AniListClient:
         completed_to_rewatching_on_episode_one: bool = False,
         complete_current_final: bool = True,
         complete_rewatching_final: bool = True,
+        watched_at: float | None = None,
     ) -> dict[str, Any]:
+        """Count an episode. ``watched_at``: when, for one that waited for AniList: a title
+        finished on AniList since then is not begun again by its first episode."""
         if progress < 1:
             raise AniListError(err("anilist.episodeNotPositive"))
 
@@ -1825,114 +1879,37 @@ class AniListClient:
         # AniList is authoritative when it publishes a total. A stale local
         # hint must not make an airing entry look shorter than it really is.
         total = (int(api_total) if api_total else None) or total_episodes
-        if total and progress > int(total):
-            # Release filenames can use absolute numbering across split cours
-            # (e.g. BLEACH 43 == cour-local 3). Never send that absolute number
-            # as AniList progress: it can incorrectly complete the whole entry.
-            return {
+        if watched_at and float((entry or {}).get("updatedAt") or 0) > watched_at:
+            completed_to_rewatching_on_episode_one = False
+        target, status, reason = progress_outcome(
+            current_status if entry else None,
+            current_progress,
+            progress,
+            total,
+            add_if_missing=add_if_missing,
+            update_when_rewatching=update_when_rewatching,
+            completed_to_rewatching_on_episode_one=completed_to_rewatching_on_episode_one,
+            complete_current_final=complete_current_final,
+            complete_rewatching_final=complete_rewatching_final,
+        )
+        if target is None:
+            result: dict[str, Any] = {
                 "updated": False,
                 "progress": current_progress,
                 "status": current_status or None,
-                "reason": "progress_exceeds_total",
-                "requested_progress": int(progress),
-                "total_episodes": int(total),
+                "reason": reason,
             }
-        is_final = bool(total and progress == int(total))
-
-        if not entry:
-            if not add_if_missing:
-                return {
-                    "updated": False,
-                    "progress": 0,
-                    "status": None,
-                    "reason": "not_on_list",
-                }
-            status = "COMPLETED" if is_final and complete_current_final else "CURRENT"
-            saved = self._save_progress(media_id, progress, status)
-            return {
-                "updated": True,
-                "progress": int(saved.get("progress") or progress),
-                "status": saved.get("status") or status,
-                "reason": "added",
-            }
-
-        if current_status == "COMPLETED":
-            if progress == 1 and completed_to_rewatching_on_episode_one:
-                self._save_progress(media_id, 0, "REPEATING")
-                saved = self._save_progress(media_id, 1, None)
-                return {
-                    "updated": True,
-                    "progress": int(saved.get("progress") or 1),
-                    "status": saved.get("status") or "REPEATING",
-                    "reason": "started_rewatching",
-                }
-            return {
-                "updated": False,
-                "progress": current_progress,
-                "status": current_status,
-                "reason": "status_not_modifiable",
-            }
-
-        if current_status == "REPEATING":
-            if not update_when_rewatching:
-                return {
-                    "updated": False,
-                    "progress": current_progress,
-                    "status": current_status,
-                    "reason": "rewatching_disabled",
-                }
-            if current_progress >= progress:
-                return {
-                    "updated": False,
-                    "progress": current_progress,
-                    "status": current_status,
-                    "reason": "already_at_or_above",
-                }
-            status = "COMPLETED" if is_final and complete_rewatching_final else None
-            saved = self._save_progress(media_id, progress, status)
-            return {
-                "updated": True,
-                "progress": int(saved.get("progress") or progress),
-                "status": saved.get("status") or status or "REPEATING",
-                "reason": "updated_rewatching",
-            }
-
-        # A confirmed watch must always move a PLANNING entry out of Planned.
-        # Do this before the progress guard because AniList can contain an
-        # inconsistent PLANNING entry with non-zero progress (for example after
-        # an earlier client wrote progress without changing the list status).
-        if current_status == "PLANNING":
-            status = "COMPLETED" if is_final and complete_current_final else "CURRENT"
-            target_progress = max(current_progress, progress)
-            saved = self._save_progress(media_id, target_progress, status)
-            return {
-                "updated": True,
-                "progress": int(saved.get("progress") or target_progress),
-                "status": saved.get("status") or status,
-                "reason": "completed_from_planning" if status == "COMPLETED" else "started_watching",
-            }
-
-        if current_status not in {"CURRENT", "PAUSED"}:
-            return {
-                "updated": False,
-                "progress": current_progress,
-                "status": current_status or None,
-                "reason": "status_not_modifiable",
-            }
-
-        if current_progress >= progress:
-            return {
-                "updated": False,
-                "progress": current_progress,
-                "status": current_status or None,
-                "reason": "already_at_or_above",
-            }
-
-        status = "COMPLETED" if is_final and complete_current_final else "CURRENT"
-        saved = self._save_progress(media_id, progress, status)
+            if reason == "progress_exceeds_total":
+                result.update(requested_progress=int(progress), total_episodes=int(total or 0))
+            return result
+        if reason == "started_rewatching":
+            self._save_progress(media_id, 0, "REPEATING")
+            saved = self._save_progress(media_id, target, status if status != "REPEATING" else None)
+        else:
+            saved = self._save_progress(media_id, target, status)
         return {
             "updated": True,
-            "progress": int(saved.get("progress") or progress),
-            "status": saved.get("status") or status,
-            "reason": "updated",
+            "progress": int(saved.get("progress") or target),
+            "status": saved.get("status") or status or current_status,
+            "reason": reason,
         }

@@ -72,7 +72,7 @@ def test_old_download_sources_are_pruned_without_touching_other_data(tmp_path):
     elsewhere.mkdir()
     symlink = tmp_path / "v0.7.1-link"
     symlink.symlink_to(elsewhere)
-    prune = getattr(updater, "_prune_update_sources", None)
+    prune = getattr(updater, "prune_sources", None)
     assert prune is not None, "updater never prunes obsolete extracted downloads"
     prune()
     assert not old.exists()

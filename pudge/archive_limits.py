@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import zipfile
+import zlib
 from pathlib import Path
 
 from .i18n import err
@@ -58,6 +59,22 @@ class ArchiveBudget:
         self.used += max(0, int(size))
 
 
+def open_archive(path: Path | str) -> zipfile.ZipFile:
+    """``zipfile.ZipFile(path)`` for reading; an archive zipfile cannot read is a BadZipFile.
+
+    Names that are not the UTF-8 they claim to be (UnicodeDecodeError) or a newer format version
+    (NotImplementedError) passed every ``except zipfile.BadZipFile``."""
+    try:
+        return zipfile.ZipFile(path)
+    except (NotImplementedError, ValueError) as exc:
+        raise zipfile.BadZipFile(err("archive.unreadable")) from exc
+
+
+def _damaged(info: zipfile.ZipInfo) -> zipfile.BadZipFile:
+    name = info.filename.rsplit("/", 1)[-1] or info.filename
+    return zipfile.BadZipFile(err("archive.memberDamaged", name=name))
+
+
 def _member_info(archive: zipfile.ZipFile, member: str | zipfile.ZipInfo) -> zipfile.ZipInfo:
     # KeyError for a missing member, exactly like ZipFile.read().
     return member if isinstance(member, zipfile.ZipInfo) else archive.getinfo(member)
@@ -95,9 +112,18 @@ def _chunks(
 ):
     info = _checked_info(archive, member, limit, budget)
     total = 0
-    with archive.open(info) as handle:
+    try:
+        opened = archive.open(info)
+    except ValueError as exc:
+        raise _damaged(info) from exc
+    with opened as handle:
         while True:
-            chunk = handle.read(min(_CHUNK, limit + 1 - total))
+            try:
+                chunk = handle.read(min(_CHUNK, limit + 1 - total))
+            except (zlib.error, EOFError, ValueError) as exc:
+                # Damaged data is a damaged archive, as a wrong checksum is: what every reader
+                # expects. The bare zlib.error of one broken zip ended a whole subtitle search.
+                raise _damaged(info) from exc
             if not chunk:
                 break
             total += len(chunk)

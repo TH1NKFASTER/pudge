@@ -13,6 +13,7 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
+from . import gone_episodes
 from .database_storage import vacuum_into
 from .language import IMAGE_SUBTITLE_EXTENSIONS
 from .manager_models import DownloadItem, LibraryAnime, LibraryEpisode
@@ -30,6 +31,7 @@ from .personal_schedule import (
 )
 from .i18n import err
 from .private_files import secure_database_files
+from .logging_utils import log_ignored
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -746,9 +748,15 @@ CREATE INDEX IF NOT EXISTS idx_personal_release_schedules_anime ON personal_rele
 # thousands of rows with manga OCR and per-episode markers) and LIKE also treats "_" as a wildcard.
 STATE_PREFIX_SQL = "key>=? AND key<?"
 
+# The episode a row without a number is on AniList (``a``: its title's row): a movie or a one-part
+# special is stored without one and is episode 1 (episode_state.single_unit_title); else NULL.
+SINGLE_UNIT_EPISODE_SQL = "CASE WHEN a.episodes=1 OR UPPER(a.format)='MOVIE' THEN 1 END"
+
 
 # prune_history entries that delete ``state`` rows rather than a table of their own.
-_STATE_PRUNE_ROWS = frozenset({"playback_markers", "double_episode_seen", "aria2_stall_markers"})
+_STATE_PRUNE_ROWS = frozenset(
+    {"playback_markers", "double_episode_seen", "gone_episodes", "aria2_stall_markers"}
+)
 
 
 def state_prefix_bounds(prefix: str) -> tuple[str, str]:
@@ -1023,7 +1031,7 @@ def _close_quietly(conn: sqlite3.Connection | None) -> None:
         try:
             conn.close()
         except Exception:  # noqa: BLE001 - closing an idle handle
-            pass
+            log_ignored()
 
 
 def _file_identity(path: Path) -> tuple[int, int] | None:
@@ -2360,6 +2368,13 @@ class Database:
                 f"DELETE FROM state WHERE {STATE_PREFIX_SQL} AND updated_at<?",
                 (*state_prefix_bounds("double_episode_seen:"), cutoff),
             ),
+            "gone_episodes": (
+                f"DELETE FROM state WHERE {STATE_PREFIX_SQL} AND updated_at<?",
+                (
+                    *state_prefix_bounds(gone_episodes.STATE_PREFIX),
+                    (time.time() if now is None else float(now)) - gone_episodes.KEEP_SECONDS,
+                ),
+            ),
             # aria2 stall markers that older versions emptied instead of deleting.
             "aria2_stall_markers": (
                 f"DELETE FROM state WHERE {STATE_PREFIX_SQL} AND value=''",
@@ -3036,9 +3051,41 @@ class Database:
             "active_seconds": float(row["playback_active_seconds"] or 0.0),
         }
 
-    def reset_anime_progress(self, media_id: int) -> int:
-        now = time.time()
+    _PROGRESS_RESET_KEY = "anime_progress_reset:{media_id}"
+
+    def anime_progress_reset_at(self, media_id: int) -> float:
+        """When the title's progress was last reset (0: never). A watch queued for AniList, or a
+        place a phone read, before then belongs to the progress the reset took back."""
+        try:
+            return float(self.get_state(self._PROGRESS_RESET_KEY.format(media_id=int(media_id)), "0") or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def anime_progress_resets(self) -> dict[int, float]:
+        """Every title's last progress reset: a phone forgets what it watched of it before then."""
+        prefix = self._PROGRESS_RESET_KEY.format(media_id="")
         with self.connect() as conn:
+            rows = conn.execute(
+                f"SELECT key,value FROM state WHERE {STATE_PREFIX_SQL}", state_prefix_bounds(prefix)
+            ).fetchall()
+        found: dict[int, float] = {}
+        for row in rows:
+            try:
+                found[int(str(row["key"])[len(prefix) :])] = float(row["value"])
+            except (TypeError, ValueError):
+                continue
+        return found
+
+    def reset_anime_progress(self, media_id: int) -> int:
+        from . import watch_coverage
+        from .anilist_tracking import drop_pending_progress
+
+        now = time.time()
+        with self.connection_scope() as conn:
+            if not conn.in_transaction:
+                # One transaction with the watches gathered toward the old progress below: a
+                # queue flush or a phone in between saw the progress reset but the watches kept.
+                conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 "UPDATE anime SET progress=0,status=CASE WHEN status IN ('COMPLETED','REPEATING') THEN 'CURRENT' ELSE status END,updated_at=? WHERE media_id=?",
                 (now, int(media_id)),
@@ -3066,7 +3113,19 @@ class Database:
                 """,
                 (now, int(media_id)),
             )
-        return max(0, int(cursor.rowcount or 0))
+            changed = max(0, int(cursor.rowcount or 0))
+            # The parts watched across devices (the first minute of a rewatch counted with
+            # them as the whole episode) and the episodes still waiting for AniList (sent later,
+            # they marked the episode watched again and scheduled its file for deletion).
+            paths = [
+                str(row[0])
+                for row in conn.execute("SELECT video_path FROM episodes WHERE media_id=?", (int(media_id),))
+            ]
+            self.delete_states(watch_coverage.STATE_PREFIX + path for path in paths)
+            self.delete_states(f"double_episode_part_one:{path}" for path in paths)
+            drop_pending_progress(self, int(media_id))
+            self.set_state(self._PROGRESS_RESET_KEY.format(media_id=int(media_id)), repr(now))
+        return changed
 
     def resumable_episodes(
         self,
@@ -3093,22 +3152,44 @@ class Database:
     def has_episode(self, media_id: int, episode: int) -> bool:
         """True when a file or a download already covers the episode.
 
-        A two-episode file ("01-02") covers both numbers (audit 17А).
+        A two-episode file ("01-02") covers both numbers (audit 17А); a movie's has none.
         """
+        covers = (
+            f"SELECT 1 FROM {{table}} f LEFT JOIN anime a ON a.media_id=f.media_id WHERE f.media_id=? AND ? "
+            f"BETWEEN COALESCE(f.media_episode,f.episode,{SINGLE_UNIT_EPISODE_SQL}) "
+            f"AND COALESCE(f.media_episode_end,f.media_episode,f.episode,{SINGLE_UNIT_EPISODE_SQL}) "
+        )
         with self.connect() as conn:
-            row = conn.execute(
-                "SELECT 1 FROM episodes WHERE media_id=? AND ? BETWEEN COALESCE(media_episode,episode) "
-                "AND COALESCE(media_episode_end,media_episode,episode) LIMIT 1",
-                (media_id, episode),
-            ).fetchone()
-            if row:
-                return True
-            row = conn.execute(
-                "SELECT 1 FROM downloads WHERE media_id=? AND ? BETWEEN COALESCE(media_episode,episode) "
-                "AND COALESCE(media_episode_end,media_episode,episode) AND state NOT IN ('error','missing') LIMIT 1",
-                (media_id, episode),
-            ).fetchone()
+            row = (
+                conn.execute(covers.format(table="episodes") + "LIMIT 1", (media_id, episode)).fetchone()
+                or conn.execute(
+                    covers.format(table="downloads") + "AND f.state NOT IN ('error','missing') LIMIT 1",
+                    (media_id, episode),
+                ).fetchone()
+            )
         return bool(row)
+
+    def unnumbered_one_part_files(self) -> dict[int, list[Path]]:
+        """media id -> the files without a number of a title that is one episode (not a movie)
+        and has no file of that episode."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT e.media_id,e.video_path FROM episodes e JOIN anime a ON a.media_id=e.media_id "
+                "WHERE a.episodes=1 AND UPPER(COALESCE(a.format,''))!='MOVIE' "
+                "AND COALESCE(e.media_episode,e.episode) IS NULL AND NOT EXISTS (SELECT 1 FROM episodes x "
+                "WHERE x.media_id=e.media_id AND COALESCE(x.media_episode,x.episode)=1) ORDER BY e.id"
+            ).fetchall()
+        files: dict[int, list[Path]] = {}
+        for row in rows:
+            files.setdefault(int(row["media_id"]), []).append(Path(str(row["video_path"])))
+        return files
+
+    def number_episode(self, video_path: Path, episode: int) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE episodes SET episode=?,media_episode=?,updated_at=? WHERE video_path=?",
+                (int(episode), int(episode), time.time(), str(video_path)),
+            )
 
     def set_part_boundary(self, video_path: Path, seconds: float | None) -> bool:
         """Where the second episode of a two-episode file starts (from subtitle preparation)."""
@@ -3128,9 +3209,9 @@ class Database:
         """
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT media_id,MAX(COALESCE(media_episode_end,media_episode,episode)) AS number "
-                "FROM episodes WHERE media_id IS NOT NULL AND watched_at IS NOT NULL AND watched_at>=? "
-                "GROUP BY media_id",
+                f"SELECT e.media_id,MAX(COALESCE(e.media_episode_end,e.media_episode,e.episode,{SINGLE_UNIT_EPISODE_SQL})) "
+                "AS number FROM episodes e LEFT JOIN anime a ON a.media_id=e.media_id "
+                "WHERE e.media_id IS NOT NULL AND e.watched_at IS NOT NULL AND e.watched_at>=? GROUP BY e.media_id",
                 (float(since),),
             ).fetchall()
         return {int(row["media_id"]): int(row["number"]) for row in rows if row["number"]}
@@ -4245,8 +4326,10 @@ class Database:
         media_episode: int,
         release_episode: int,
         migrate_history: bool = False,
+        known_digest: tuple[tuple[int, int, int], str] | None = None,
     ) -> dict:
-        """Read-only diff for one user-confirmed file, never a franchise rule."""
+        """Read-only diff for one user-confirmed file, never a franchise rule. ``known_digest``:
+        the hash of the file as it was with this inode, size and time (minutes for a film)."""
         video = Path(video_path).expanduser().resolve()
         if (
             media_id < 1
@@ -4405,7 +4488,9 @@ class Database:
                         "History relabel is ambiguous: several history entries own these episodes"
                     )
         fingerprint = None
-        if video.is_file():
+        if known_digest is not None and self._file_state(video) == known_digest[0]:
+            fingerprint = known_digest[1]
+        elif video.is_file():
             digest = hashlib.sha256()
             with video.open("rb") as stream:
                 for block in iter(lambda: stream.read(1024 * 1024), b""):
@@ -4439,6 +4524,14 @@ class Database:
             "conflicts": conflicts,
         }
 
+    @staticmethod
+    def _file_state(path: Path) -> tuple[int, int, int] | None:
+        try:
+            stat = Path(path).stat()
+        except OSError:
+            return None
+        return stat.st_ino, stat.st_size, stat.st_mtime_ns
+
     def apply_episode_identity_repair(self, plan: dict) -> dict:
         """Apply a reviewed dry-run atomically, preserving bytes and playback truth."""
         if plan.get("conflicts"):
@@ -4448,9 +4541,13 @@ class Database:
             for key in ("media_id", "expected_media_episode", "media_episode", "release_episode")
         }
         parameters["migrate_history"] = bool(plan.get("migrate_history", False))
+        hashed = self._file_state(Path(plan["video_path"]))
         current = self.plan_episode_identity_repair(
             plan["torrent_hash"], Path(plan["video_path"]), **parameters
         )
+        if hashed is not None and current.get("fingerprint"):
+            # Not hashed again under the write lock: nobody else could write the library meanwhile.
+            parameters["known_digest"] = (hashed, current["fingerprint"])
         anchor = current.get("identity_before") or {}
         if (
             plan.get("database_path") == str(self.path.resolve())
@@ -4732,13 +4829,33 @@ class Database:
             ).fetchall()
         return {str(row["torrent_hash"] or "").strip().casefold() for row in rows if row["torrent_hash"]}
 
-    def delete_torrent_records(self, torrent_hash: str) -> None:
+    def delete_torrent_records(self, torrent_hash: str, *, files_too: bool = False) -> None:
+        """The torrent is gone: its download row goes, and the rows of the episodes whose files went.
+
+        A file it left on disk (one that is unplugged too) keeps its row with its place, subtitles
+        and watched mark: an upgrade of one episode dropped every row of a pack the client had let
+        go already. ``files_too``: the client was told to delete all of them (qBittorrent does it
+        a moment later).
+        """
+        from .config import _on_absent_volume
+
         with self.connect() as conn:
-            conn.execute(
-                "DELETE FROM subtitle_jobs WHERE video_path IN (SELECT video_path FROM episodes WHERE torrent_hash=?)",
-                (torrent_hash,),
-            )
-            conn.execute("DELETE FROM episodes WHERE torrent_hash=?", (torrent_hash,))
+            videos = [
+                str(row["video_path"])
+                for row in conn.execute(
+                    "SELECT video_path FROM episodes WHERE torrent_hash=?", (torrent_hash,)
+                )
+            ]
+        gone = [
+            video
+            for video in videos
+            if files_too or not (os.path.lexists(video) or _on_absent_volume(Path(video)))
+        ]
+        with self.connect() as conn:
+            for video in gone:
+                gone_episodes.remember(conn, "video_path=?", (video,))
+                conn.execute("DELETE FROM subtitle_jobs WHERE video_path=?", (video,))
+                conn.execute("DELETE FROM episodes WHERE video_path=?", (video,))
             conn.execute("DELETE FROM downloads WHERE torrent_hash=?", (torrent_hash,))
 
     def delete_download_record(self, torrent_hash: str) -> None:
@@ -5003,6 +5120,13 @@ class Database:
         with self.connect() as conn:
             conn.execute(
                 "UPDATE upgrade_jobs SET state='completed',updated_at=? WHERE new_info_hash=?",
+                (time.time(), new_info_hash.lower()),
+            )
+
+    def cancel_upgrade(self, new_info_hash: str) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE upgrade_jobs SET state='cancelled',updated_at=? WHERE new_info_hash=?",
                 (time.time(), new_info_hash.lower()),
             )
 
@@ -6094,15 +6218,17 @@ class Database:
         now = time.time()
         with self.connect() as conn:
             cursor = conn.execute(
-                """
+                f"""
                 UPDATE episodes
                 SET state='ready',
                     watched_at=NULL,
                     delete_after=NULL,
                     updated_at=?
                 WHERE media_id=?
-                  AND episode IS NOT NULL
-                  AND COALESCE(media_episode_end,episode)>?
+                  AND COALESCE(
+                      media_episode_end,episode,
+                      (SELECT {SINGLE_UNIT_EPISODE_SQL} FROM anime a WHERE a.media_id=episodes.media_id)
+                  )>?
                   AND (
                       state='watched'
                       OR watched_at IS NOT NULL
@@ -6312,6 +6438,7 @@ class Database:
                         new_value,
                     ),
                 )
+                gone_episodes.remember(conn, "video_path=?", (old_value,))
                 conn.execute("DELETE FROM episodes WHERE video_path=?", (old_value,))
 
             old_job = conn.execute("SELECT * FROM subtitle_jobs WHERE video_path=?", (old_value,)).fetchone()
@@ -6329,21 +6456,27 @@ class Database:
                 "UPDATE subtitle_history SET video_path=? WHERE video_path=?", (new_value, old_value)
             )
 
-            # Playlist rows have a UNIQUE(playlist_id, video_path) constraint.
-            # Remove an obsolete duplicate before rewriting any remaining rows.
-            conn.execute(
-                """
-                DELETE FROM playlist_items
-                WHERE video_path=? AND EXISTS (
-                    SELECT 1 FROM playlist_items AS canonical
-                    WHERE canonical.playlist_id=playlist_items.playlist_id
-                      AND canonical.video_path=?
-                )
-                """,
-                (old_value, new_value),
-            )
-            conn.execute("UPDATE playlist_items SET video_path=? WHERE video_path=?", (new_value, old_value))
+            self.move_playlist_items(conn, old_value, new_value)
         return True
+
+    @staticmethod
+    def move_playlist_items(conn: sqlite3.Connection, old: Path | str, new: Path | str) -> None:
+        """Playlists play ``new`` where they had ``old``."""
+        old_value, new_value = str(old), str(new)
+        # Playlist rows have a UNIQUE(playlist_id, video_path) constraint.
+        # Remove an obsolete duplicate before rewriting any remaining rows.
+        conn.execute(
+            """
+            DELETE FROM playlist_items
+            WHERE video_path=? AND EXISTS (
+                SELECT 1 FROM playlist_items AS canonical
+                WHERE canonical.playlist_id=playlist_items.playlist_id
+                  AND canonical.video_path=?
+            )
+            """,
+            (old_value, new_value),
+        )
+        conn.execute("UPDATE playlist_items SET video_path=? WHERE video_path=?", (new_value, old_value))
 
     def set_episode_identity(
         self, video_path: Path, media_id: int | None, episode: int | None, title: str
@@ -6368,7 +6501,11 @@ class Database:
                 conn.execute("DELETE FROM state WHERE key=?", (season_zero_set_aside_key(video_path),))
             return bool(cursor.rowcount)
 
-    def delete_episode_record(self, video_path: Path) -> None:
+    def delete_episode_record(self, video_path: Path, *, mistaken: bool = False) -> None:
+        """``mistaken``: the file never was that episode, so a watch brought later (a phone's
+        download) does not count for it either."""
         with self.connect() as conn:
+            if not mistaken:
+                gone_episodes.remember(conn, "video_path=?", (str(video_path),))
             conn.execute("DELETE FROM subtitle_jobs WHERE video_path=?", (str(video_path),))
             conn.execute("DELETE FROM episodes WHERE video_path=?", (str(video_path),))

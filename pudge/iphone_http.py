@@ -4,8 +4,11 @@ import hashlib
 import http.server
 import json
 import math
+import os
 import re
+import select
 import socket
+import socketserver
 import ssl
 import subprocess
 import sys
@@ -17,14 +20,21 @@ from urllib.parse import parse_qs, urlparse
 from . import iphone_network
 from .iphone_grammar import BODY_LIMIT as _GRAMMAR_BODY_LIMIT
 from .iphone_service import IPhoneService, PairingRefused, encoded
+from .iphone_turns import Turns
 from .i18n import err
 from .memory_diagnostics import memory_step
+from .logging_utils import log_ignored
 
 # A connection waiting for a request (or the TLS handshake) is closed after this.
 _IDLE_TIMEOUT = 5.0
+# The phone hears less: it opens a new connection after that long, instead of sending a request on
+# one that is closed in that moment (iOS repeats only GETs then; a sync failed so a few times a day).
+_KEEP_ALIVE = "timeout=3"
 # While a file goes to the phone: Wi-Fi stalls and a busy phone pause reading for longer
 # than the idle timeout without the transfer being dead (the phone itself waits 120 s).
 _TRANSFER_TIMEOUT = 120.0
+# iOS asks for the episodes of a queue one shortly after another, in an order of its own.
+_QUEUE_GATHERS_SECONDS = 3.0
 # A pairing request is four short fields (well under 2 KB); it is read before any
 # authentication, so a stranger on the Wi-Fi must not make the Mac buffer megabytes.
 _PAIR_BODY_LIMIT = 16 * 1024
@@ -74,7 +84,14 @@ def access_refused(exc: BaseException) -> bool:
     return isinstance(exc, PermissionError) and exc.errno is None
 
 
-def _logger(service: Any) -> Any:
+def _in_use(service: Any, *, awake: bool = False) -> None:
+    """A phone waits for this Mac: macOS neither naps Pudge nor (``awake``) puts the Mac to sleep."""
+    activity = getattr(service, "activity", None)
+    if activity is not None:
+        activity.touch(awake=awake)
+
+
+def phone_logger(service: Any) -> Any:
     return getattr(getattr(service, "api", None), "logger", None)
 
 
@@ -111,6 +128,16 @@ def parse_range(value: str | None, size: int) -> tuple[int, int]:
     return start, end
 
 
+def query_number(query: dict[str, list[str]], name: str) -> int:
+    """A whole number of the query string, such as the byte of ``?from=`` (0 without one)."""
+    value = query.get(name, [""])[0]
+    if not value:
+        return 0
+    if not re.fullmatch(r"[0-9]{1,18}", value):
+        raise ValueError(f"Invalid {name}")
+    return int(value)
+
+
 class IPhoneHandler(http.server.BaseHTTPRequestHandler):
     server: "IPhoneHTTPServer"
     protocol_version = "HTTP/1.1"
@@ -118,6 +145,11 @@ class IPhoneHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_args) -> None:
         # Request paths, bearer credentials and pairing payloads are never logged.
         pass
+
+    def send_response(self, code: int, message: str | None = None) -> None:
+        super().send_response(code, message)
+        if not self.close_connection:
+            self.send_header("Keep-Alive", _KEEP_ALIVE)
 
     def json(self, code: int, value: dict, etag: str | None = None, *, body: bytes | None = None) -> None:
         """``body``: ``value`` already encoded (the caller hashed it for its ETag)."""
@@ -198,6 +230,7 @@ class IPhoneHandler(http.server.BaseHTTPRequestHandler):
         request = urlparse(self.path)
         route = request.path
         if self.command == "GET" and route == "/api/v2/capabilities":
+            _in_use(service)
             self.json(
                 200,
                 {
@@ -235,9 +268,17 @@ class IPhoneHandler(http.server.BaseHTTPRequestHandler):
                         "video-quality",
                         # GET /api/v2/catalog answers with an ETag and 304 to If-None-Match.
                         "catalog-etag",
+                        # GET resources/<id>/content?from=<byte>: the file from there on, as a
+                        # file of its own (iOS carries a download on while Pudge is not in front).
+                        "resource-rest",
+                        # GET media/episodes/<id>/content: the episode's copy, once it is prepared
+                        # (iOS carries the episodes waiting behind that download on too).
+                        "episode-content",
                         # POST media/ln/<id>/position {finished: true, finishOnly: true}: the
                         # volume is marked read without touching its place or read marker.
                         "ln-finish",
+                        # POST /api/v2/direct: files past the router, from Wi-Fi to Wi-Fi.
+                        *(["direct-link"] if self.server.direct is not None else []),
                     ],
                 },
             )
@@ -260,6 +301,7 @@ class IPhoneHandler(http.server.BaseHTTPRequestHandler):
             raise PermissionError("Authentication required")
         device = service.authenticate(auth[7:])
         self._authenticated = True
+        _in_use(service, awake=self.command == "PUT")  # PUT: a book or a file comes from the phone
         self.server.attach_device(self.request, device)
         if (
             self.headers.get("X-Pudge-Discovery") == "any-name"
@@ -268,6 +310,10 @@ class IPhoneHandler(http.server.BaseHTTPRequestHandler):
         ) and callable(getattr(service, "note_new_discovery", None)):
             # Only newer phone builds send these: the legacy Bonjour name can go once all do.
             service.note_new_discovery(device)
+        episode_match = re.fullmatch("/api/v2/media/episodes/([0-9]{1,18})/content", route)
+        if self.command == "GET" and episode_match:
+            self.send_episode(service, device, int(episode_match[1]), parse_qs(request.query))
+            return
         if route.startswith("/api/v2/media/"):
             self.media_request(service, route, parse_qs(request.query), device)
             return
@@ -284,39 +330,7 @@ class IPhoneHandler(http.server.BaseHTTPRequestHandler):
         resource_match = re.fullmatch("/api/v2/resources/([^/]+)/content", route)
         if self.command == "GET" and resource_match:
             query = parse_qs(request.query)
-            sha = query.get("sha256", [""])[0]
-            # Played from the Mac (AVPlayer's byte ranges), not downloaded: names the stream.
-            stream = query.get("stream", [""])[0][:64]
-            path = service.resource(resource_match[1], sha)
-            size = path.stat().st_size
-            etag = '"' + sha + '"'
-            requested = self.headers.get("Range")
-            if_range = self.headers.get("If-Range")
-            if requested and if_range is not None and if_range.strip() != etag:
-                # A resumed download whose bytes are another edition (RFC 9110 If-Range; there is
-                # no Last-Modified, so a date never matches): the whole file, not the rest.
-                requested = None
-            try:
-                start, end = parse_range(requested, size)
-            except ValueError:
-                self.send_response(416)
-                self.send_header("Content-Range", f"bytes */{size}")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-            self.send_response(206 if requested else 200)
-            self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Length", str(end - start + 1))
-            self.send_header("Accept-Ranges", "bytes")
-            # The content's SHA-256: the same after a Mac restart, so a cut download resumes.
-            self.send_header("ETag", etag)
-            self.send_header("Cache-Control", "private, no-store")
-            if requested:
-                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-            self.end_headers()
-            # From here on a failure must not append JSON to a half-sent body.
-            self._streaming = True
-            self.stream_resource(service, device, resource_match[1], path, start, end, size, stream=stream)
+            self.send_content(service, device, resource_match[1], query.get("sha256", [""])[0], query)
             return
         asset_match = re.fullmatch("/api/v2/assets/([^/]+)/(manifest|progress|bookmarks)", route)
         if self.command == "GET" and asset_match:
@@ -386,6 +400,8 @@ class IPhoneHandler(http.server.BaseHTTPRequestHandler):
                 result = service.sync_state(payload.get("assets"), payload.get("since"))
             elif route == "/api/v2/assets/prepare":
                 result = service.prepare_asset(payload.get("assetId"))
+            elif route == "/api/v2/direct" and self.server.direct is not None:
+                result = self.server.direct.open()
             elif route == "/api/v2/activity":
                 result = service.media.record_activity(
                     device, service.device_name(device), payload.get("items"), sent_at=payload.get("sentAt")
@@ -397,59 +413,173 @@ class IPhoneHandler(http.server.BaseHTTPRequestHandler):
             return
         self.json(404, {"error": "Unknown operation"})
 
+    def send_content(
+        self, service: IPhoneService, device: str, resource: str, sha: str, query: dict[str, list[str]]
+    ) -> None:
+        """The bytes of a resource (``Range`` and ``If-Range`` served), whole or ``from`` a byte on."""
+        # Played from the Mac (AVPlayer's byte ranges), not downloaded: names the stream.
+        stream = query.get("stream", [""])[0][:64]
+        path = service.resource(resource, sha)
+        # Opened before the answer begins: a file that cannot be read is an error the phone is
+        # told, not a 200 whose connection breaks off.
+        with path.open("rb") as handle:
+            self._send_opened(service, device, resource, sha, query, stream, path, handle)
+
+    def _send_opened(
+        self,
+        service: IPhoneService,
+        device: str,
+        resource: str,
+        sha: str,
+        query: dict[str, list[str]],
+        stream: str,
+        path: Any,
+        handle: Any,
+    ) -> None:
+        size = os.fstat(handle.fileno()).st_size
+        etag = '"' + sha + '"'
+        # "from": the rest of the file from this byte on, answered as a file of its own. A
+        # background download of iOS resumes by itself with ranges counted from the start of
+        # what it asked for: a Range of the app's own would be replaced by one from byte 0.
+        first = query_number(query, "from")
+        if first:
+            etag = f'"{sha}-{first}"'
+        length = max(0, size - first)
+        requested = self.headers.get("Range")
+        if_range = self.headers.get("If-Range")
+        if requested and if_range is not None and if_range.strip() != etag:
+            # A resumed download whose bytes are another edition (RFC 9110 If-Range; there is
+            # no Last-Modified, so a date never matches): the whole file, not the rest.
+            requested = None
+        try:
+            if first and not length:
+                raise ValueError("Range not satisfiable")
+            start, end = parse_range(requested, length)
+        except ValueError:
+            self.send_response(416)
+            self.send_header("Content-Range", f"bytes */{length}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(206 if requested else 200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(end - start + 1))
+        self.send_header("Accept-Ranges", "bytes")
+        # The content's SHA-256: the same after a Mac restart, so a cut download resumes.
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", "private, no-store")
+        if requested:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{length}")
+        self.end_headers()
+        # From here on a failure must not append JSON to a half-sent body.
+        self._streaming = True
+        self.stream_resource(
+            service, device, resource, path, handle, first + start, first + end, size, stream=stream
+        )
+
+    def send_episode(
+        self, service: IPhoneService, device: str, episode: int, query: dict[str, list[str]]
+    ) -> None:
+        """An episode's copy, asked for before the Mac has prepared it: the answer waits for it.
+
+        iOS downloads the whole queue while Pudge is not in front this way, without waking it
+        between two episodes (what Pudge asks for while it is in the background starts when iOS
+        likes, on battery much later). ``sha256``: the edition the phone has a part of;
+        ``place``: where in the queue it is (one is sent at a time, the next one prepared).
+        """
+
+        # The phone says nothing while it waits: something to read is its end of the connection.
+        phone = select.poll()
+        phone.register(self.connection, select.POLLIN)
+
+        def wanted() -> bool:
+            _in_use(service, awake=True)
+            return not phone.poll(0) and not self.server.closing and service.still_authorized(device)
+
+        def answer(status: int, error: str) -> None:
+            self.close_connection = True
+            self.json(status, {"error": error})
+
+        turns, place = self.server.turns, query_number(query, "place")
+        try:
+            quality = query.get("quality", ["original"])[0]
+            with turns.turn("prepare:" + device, place, wanted, gather=_QUEUE_GATHERS_SECONDS) as mine:
+                video = (
+                    service.media.wait_for_video(episode, quality=quality, wanted=wanted) if mine else None
+                )
+        except Exception as exc:  # noqa: BLE001 - as media_request: a readable reason
+            if access_refused(exc):
+                raise
+            answer(422 if media_refusal(exc) else 503, str(exc).strip() or type(exc).__name__)
+            return
+        if video is None:
+            self.close_connection = True
+            return
+        if query.get("sha256", [""])[0] not in ("", video["sha256"]):
+            answer(409, "The episode changed on the Mac")
+            return
+        with turns.turn("send:" + device, place, wanted) as mine:
+            if mine:
+                self.send_content(service, device, video["resourceId"], video["sha256"], query)
+            else:
+                self.close_connection = True
+
     def stream_resource(
         self,
         service: IPhoneService,
         device: str,
         resource: str,
         path: Any,
+        handle: Any,
         start: int,
         end: int,
         size: int,
         stream: str = "",
     ) -> None:
-        """Send bytes start..end of a resource; every transfer and cut is logged (EVENT iphone.transfer).
+        """Send bytes start..end of a resource (``handle``: its file, open); every transfer and cut
+        is logged (EVENT iphone.transfer).
 
         ``stream``: a byte range of an episode played from the Mac (many short ranges, cancelled
         by every seek): it renews the stream, only real failures are logged, and reaching the
         last byte is no download."""
-        logger = _logger(service)
+        logger = phone_logger(service)
         media = getattr(service, "media", None)
         pin = getattr(media, "video_streaming", None)
         length, sent, began = end - start + 1, 0, time.monotonic()
         reason = "done"
         if logger is not None and not stream:
             logger.info(
-                "EVENT iphone.transfer start resource=%s bytes=%s offset=%s size=%s",
+                "EVENT iphone.transfer start resource=%s bytes=%s offset=%s size=%s%s",
                 resource[:8],
                 length,
                 start,
                 size,
+                self.server.way,
             )
         if callable(pin):
             pin(path, True)
         self.connection.settimeout(_TRANSFER_TIMEOUT)
         try:
-            with path.open("rb") as handle:
-                handle.seek(start)
-                while sent < length:
-                    if not service.still_authorized(device) or self.server.closing:
-                        # Revoked or access turned off mid-download: the phone sees a cut transfer.
-                        reason = "revoked" if not service.still_authorized(device) else "server_closing"
-                        self.close_connection = True
-                        return
-                    chunk = handle.read(min(256 * 1024, length - sent))
-                    if not chunk:
-                        reason = "truncated"
-                        raise OSError("Resource truncated")
-                    self.wfile.write(chunk)
-                    sent += len(chunk)
+            handle.seek(start)
+            while sent < length:
+                if not service.still_authorized(device) or self.server.closing:
+                    # Revoked or access turned off mid-download: the phone sees a cut transfer.
+                    reason = "revoked" if not service.still_authorized(device) else "server_closing"
+                    self.close_connection = True
+                    return
+                chunk = handle.read(min(256 * 1024, length - sent))
+                if not chunk:
+                    reason = "truncated"
+                    raise OSError("Resource truncated")
+                _in_use(service, awake=True)
+                self.wfile.write(chunk)
+                sent += len(chunk)
             if not stream and end == size - 1 and callable(getattr(service, "record_download", None)):
                 # The phone has the file up to its last byte (a resumed download sends the rest).
                 try:
                     service.record_download(device, resource)
                 except Exception:  # noqa: BLE001 - bookkeeping never breaks a finished transfer
-                    pass
+                    log_ignored()
         except (TimeoutError, socket.timeout):
             reason = "phone_stopped_reading"
             raise
@@ -479,7 +609,9 @@ class IPhoneHandler(http.server.BaseHTTPRequestHandler):
                     sent,
                     length,
                     time.monotonic() - began,
-                    ("" if reason == "done" else f" reason={reason}") + (" stream=1" if stream else ""),
+                    ("" if reason == "done" else f" reason={reason}")
+                    + (" stream=1" if stream else "")
+                    + self.server.way,
                 )
 
     def media_request(self, service: IPhoneService, route: str, query: dict, device: str = "") -> None:
@@ -558,7 +690,7 @@ class IPhoneHandler(http.server.BaseHTTPRequestHandler):
         try:
             try:
                 with memory_step(
-                    _logger(self.server.service),
+                    phone_logger(self.server.service),
                     "iphone.request",
                     route=f"{self.command}:{urlparse(self.path).path}"[:120],
                 ):
@@ -599,6 +731,7 @@ class IPhoneHandler(http.server.BaseHTTPRequestHandler):
                 if not self._streaming:
                     self.json(503, {"error": "Storage or network unavailable"})
             except Exception:  # noqa: BLE001 - never drop a request without an answer
+                log_ignored()
                 self.close_connection = True
                 if not self._streaming:
                     self.json(500, {"error": "Internal error"})
@@ -629,6 +762,11 @@ class IPhoneHTTPServer(http.server.ThreadingHTTPServer):
     # Total time for TLS handshake + request line + headers, and for reading a body.
     header_deadline = 15.0
     body_deadline = _TRANSFER_TIMEOUT
+    handler: type[IPhoneHandler] = IPhoneHandler
+    # Which way its transfers go, for their log lines ("" over the network).
+    way = ""
+    # Files past the router (iphone_direct.DirectLink), on a Mac with that radio.
+    direct: Any = None
 
     def __init__(self, address, service):
         self.service = service
@@ -647,7 +785,14 @@ class IPhoneHTTPServer(http.server.ThreadingHTTPServer):
         self.closing = False
         # Which connections are served (iphone_network.accepts): private LAN addresses only.
         self.accepts = iphone_network.accepts
-        super().__init__(address, IPhoneHandler)
+        self.turns = Turns()
+        super().__init__(address, self.handler)
+
+    def server_bind(self) -> None:
+        # Not HTTPServer's: it asks DNS for the name of this computer, which nobody reads. Where DNS
+        # does not answer the server started half a minute later.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
     def verify_request(self, request: Any, client_address: Any) -> bool:
         """Connections that reached this Mac through a VPN tunnel or a public address are closed."""
@@ -689,28 +834,38 @@ class IPhoneHTTPServer(http.server.ThreadingHTTPServer):
                 socket.socket.shutdown(request, socket.SHUT_RDWR)
             except OSError:
                 pass
-        return len(targets)
+        return len(targets) + (self.direct.close_requests(device) if self.direct is not None else 0)
 
     def process_request(self, request: Any, client_address: Any) -> None:
         # Register before starting the daemon thread: shutdown must also see
         # accepted requests whose handler has not begun running yet.
         client = str(client_address[0]) if client_address else ""
+        victim = None
         with self._request_condition:
             known = self._known(client)
             admitted = (
                 len(self._active_requests) < self.max_connections
                 and self._client_connections.get(client, 0) < self.max_client_connections
-                and (
-                    known
-                    or len(self._unknown_requests) < min(self.max_unknown_connections, self.max_connections)
-                )
             )
+            if (
+                admitted
+                and not known
+                and len(self._unknown_requests) >= min(self.max_unknown_connections, self.max_connections)
+            ):
+                victim = self._busiest_unknown(client)
+                admitted = victim is not None
+                self._unknown_requests.discard(victim)
             if admitted:
                 self._active_requests.add(request)
                 self._request_clients[request] = client
                 self._client_connections[client] = self._client_connections.get(client, 0) + 1
                 if not known:
                     self._unknown_requests.add(request)
+        if victim is not None:
+            try:
+                socket.socket.shutdown(victim, socket.SHUT_RDWR)
+            except OSError:
+                pass
         if not admitted:
             self.shutdown_request(request)
             return
@@ -721,6 +876,17 @@ class IPhoneHTTPServer(http.server.ThreadingHTTPServer):
         except BaseException:
             self._request_finished(request)
             raise
+
+    def _busiest_unknown(self, newcomer: str) -> Any:
+        """The oldest connection of the unknown address that holds the most places, for a newcomer
+        with fewer: a phone back after an hour (unknown by then) was kept out by two devices that
+        never paired and held every place."""
+        held: dict[str, list[Any]] = {}
+        for request in self._request_clients:  # in the order they came
+            if request in self._unknown_requests:
+                held.setdefault(self._request_clients[request], []).append(request)
+        busiest = max(held.values(), key=len, default=[])
+        return busiest[0] if len(busiest) > len(held.get(newcomer, [])) + 1 else None
 
     def process_request_thread(self, request: Any, client_address: Any) -> None:
         try:
@@ -781,7 +947,14 @@ class IPhoneHTTPServer(http.server.ThreadingHTTPServer):
                 upcoming = min(self._deadlines.values(), default=None)
                 self._request_condition.wait(None if upcoming is None else max(0.01, upcoming - now))
 
+    def shutdown(self) -> None:
+        if self.direct is not None:
+            self.direct.close()
+        super().shutdown()
+
     def server_close(self) -> None:
+        if self.direct is not None:
+            self.direct.close()
         with self._request_condition:
             self._deadlines_stopped = True
             self._request_condition.notify_all()
@@ -796,7 +969,7 @@ class IPhoneHTTPServer(http.server.ThreadingHTTPServer):
                 if remaining <= 0:
                     return False
                 self._request_condition.wait(remaining)
-            return True
+        return self.direct is None or self.direct.wait_for_requests(timeout=deadline - time.monotonic())
 
 
 def start_iphone_server(service: IPhoneService, *, host: str = "0.0.0.0", port: int = 8766):
@@ -842,6 +1015,10 @@ def start_iphone_server(service: IPhoneService, *, host: str = "0.0.0.0", port: 
     except BaseException:
         server.server_close()
         raise
+    from . import iphone_direct
+
+    if iphone_direct.available():
+        server.direct = iphone_direct.DirectLink(server, context)
     thread = threading.Thread(target=server.serve_forever, name="pudge-iphone-https", daemon=True)
     thread.start()
     service.http_server = server

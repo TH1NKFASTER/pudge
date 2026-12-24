@@ -59,6 +59,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .logging_utils import log_ignored
+
 # A stream starting less than this after the file start starts with it.  Also
 # the delay from which already prepared subtitles are prepared again.
 MIN_OFFSET_SECONDS = 0.02
@@ -275,6 +277,7 @@ def timeline(video: Path, ffprobe: str | None) -> AudioTimeline | None:
         if completed.returncode == 0:
             payload = json.loads(completed.stdout or "{}")
     except Exception:  # noqa: BLE001 - a best-effort probe: unknown means "no delay"
+        log_ignored()
         payload = None
     if not isinstance(payload, dict) or not isinstance(payload.get("streams"), list):
         return None
@@ -386,6 +389,7 @@ def inner_gaps(
             check=False,
         )
     except Exception:  # noqa: BLE001 - a best-effort probe: unknown is tried again later
+        log_ignored()
         return None
     if completed.returncode != 0:
         return None

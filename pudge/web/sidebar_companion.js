@@ -6,7 +6,6 @@
   // undefined in the main window (it exists only in the floating player, which assigns it).
   // eslint-disable-next-line no-undef
   const uiRef = () => (typeof ui !== 'undefined' ? ui : g.ui);
-  const ru = () => String(uiRef()?.lang || document.documentElement.lang || 'en').startsWith('ru');
   const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
   const AUDIO_KEY = 'pudge.sidebarAudio.last.v1';
   const REVIEW_AT = 'pudge.sidebarReview.lastAt.v1';
@@ -47,7 +46,6 @@
   const chapterCache = new Map();
 
   let dueStatus = 'loading';
-  let dueError = '';
   let retryAt = 0;
   // Refills in a row that brought no new card: the next background look waits 2, 4, 8,
   // then 15 minutes (cards become due slowly; each look costs Jiten requests).
@@ -60,7 +58,6 @@
   let dueTimer = null;
   let duePrefetchTimer = null;
   let dueBusy = false;
-  let prefetchBusy = false;
   let prefetchPromise = null;
   let prefetchGeneration = -1;
   let queueGeneration = 0;
@@ -642,28 +639,6 @@
       .filter(value => value && value !== primary && value !== surface))].join(' ・ ');
   }
 
-  function rubyHtml(value) {
-    const text = String(value || '');
-    if (!text.includes('[')) return esc(text);
-    let out = '';
-    let pending = '';
-    for (let i = 0; i < text.length; i += 1) {
-      if (text[i] !== '[') { pending += text[i]; continue; }
-      const close = text.indexOf(']', i + 1);
-      if (close < 0) { pending += text.slice(i); break; }
-      const reading = text.slice(i + 1, close);
-      // One kana read by its bracket (1[いっ]カ[か]月[げつ]): plain when read as itself.
-      const match = pending.match(/([0-9０-９]+[\u3400-\u9fff々〆ヵヶ]+|[0-9０-９]+|[\u3400-\u9fff々〆ヵヶ]+|[ぁ-ゖァ-ヺ])$/u);
-      if (!match || !reading) { pending += text.slice(i, close + 1); i = close; continue; }
-      const base = match[0];
-      const plain = /^[ぁ-ゖァ-ヺ]$/u.test(base) && base.replace(/[ァ-ヶ]/g, c => String.fromCharCode(c.charCodeAt(0) - 0x60)) === reading;
-      out += esc(pending.slice(0, pending.length - base.length)) + (plain ? esc(base) : `<ruby>${esc(base)}<rt>${esc(reading)}</rt></ruby>`);
-      pending = '';
-      i = close;
-    }
-    return out + esc(pending);
-  }
-
   function readingFromRuby(value) {
     const text = String(value || '');
     if (!text.includes('[')) return '';
@@ -769,8 +744,6 @@
   }
 
   function answerDetails(card, {compact = false} = {}) {
-    const primary = selectedReading(card);
-    const word = String(card?.wordTextPlain || card?.wordText || primary?.text || '').trim();
     const defs = meanings(card);
     const example = String(card?.exampleSentence?.text || card?.pudgeContextSentence || '').replaceAll('**', '').trim();
     const contextImage = String(card?.pudgeContextImage || '').trim();
@@ -885,7 +858,6 @@
     }
     const generation = queueGeneration;
     prefetchGeneration = generation;
-    prefetchBusy = true;
     if (!dueCard && !dueQueue.length) { dueStatus = 'loading'; renderDue(); }
     prefetchPromise = (async () => {
       try {
@@ -901,7 +873,7 @@
         if (result?.ok === false) throw new Error(result.error || result.message || 'Jiten unavailable');
         if (!result || !Array.isArray(result.cards)) throw new Error('Jiten response unavailable');
         dueStatus = result.configured === false ? 'unconfigured' : (result.cards.length ? 'ready' : 'empty');
-        dueError = ''; retryAt = 0;
+        retryAt = 0;
         const incoming = (result?.cards || []).filter(card => card && typeof card === 'object');
         const existing = excludedReviewKeys();
         let added = 0;
@@ -916,10 +888,9 @@
         nextPollAt = Date.now() + emptyBackoffMs();
       } catch (error) {
         if (generation !== queueGeneration) return;
-        dueStatus = 'error'; dueError = String(error?.message || error); retryAt = Date.now() + 60_000; renderDue();
+        dueStatus = 'error'; retryAt = Date.now() + 60_000; renderDue();
         console.debug('sidebar due prefetch', error);
       } finally {
-        prefetchBusy = false;
         prefetchPromise = null;
         clearTimeout(duePrefetchTimer);
         // Unfocused: every 5 minutes at most (a focus asks again at once).

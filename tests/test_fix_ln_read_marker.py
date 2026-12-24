@@ -302,7 +302,7 @@ def test_the_marker_route_gets_the_device_from_its_token(tmp_path) -> None:
 @contextmanager
 def _no_reader(mobile):
     api = mobile.api
-    mobile.api = type("Bare", (), {"light_novel_position": lambda self, *a: None})()
+    mobile.api = type("Bare", (), {"light_novel_position": lambda self, *a, **k: None})()
     try:
         yield
     finally:

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Sequence
 
 from .branding import APP_BUNDLE_NAME, APP_EXECUTABLE_NAME, APP_NAME, APP_SLUG
+from .logging_utils import log_ignored
 
 
 _NOTIFICATION_DELEGATE = None
@@ -84,6 +85,7 @@ def _install_foreground_notification_delegate(center):
         center.setDelegate_(_NOTIFICATION_DELEGATE)
         return _NOTIFICATION_DELEGATE
     except Exception:
+        log_ignored()
         _NOTIFICATION_DELEGATE = None
         return None
 
@@ -96,6 +98,7 @@ def _run_notification_delivery_window(seconds: float = 1.0) -> None:
 
         NSRunLoop.currentRunLoop().runUntilDate_(NSDate.dateWithTimeIntervalSinceNow_(duration))
     except Exception:
+        log_ignored()
         time.sleep(duration)
 
 
@@ -173,6 +176,7 @@ def send_native_notification_direct(subtitle: str, message: str, timeout: float 
         _run_notification_delivery_window(1.0)
         return True
     except Exception:
+        log_ignored()
         return False
 
 

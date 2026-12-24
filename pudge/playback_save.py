@@ -26,6 +26,7 @@ def save_playback(
     subtitle: str | None = None,
     subtitle_sid: int | None = None,
     cache_dir: Path | None = None,
+    sub_delay_changed: bool = False,
 ) -> int:
     import math
 
@@ -60,6 +61,8 @@ def save_playback(
         if sub_delay is not None:
             # mpv's z/x delay, kept for the next launch of this same subtitle
             # (after the sequence check: a late, older save must not undo it).
+            # ``sub_delay_changed``: the viewer changed it since the last save; a heartbeat
+            # repeating mpv's delay keeps a delay set on the phone meanwhile.
             from .subtitle_delay import remember_subtitle_delay
 
             if not subtitle and subtitle_sid is None:
@@ -71,6 +74,7 @@ def save_playback(
                 subtitle=subtitle or None,
                 embedded_sid=None if subtitle else subtitle_sid,
                 source=_library_subtitle_source(episode, subtitle, subtitle_sid, cache_dir),
+                changed=sub_delay_changed,
             )
         if marker:
             db.set_state(
@@ -100,7 +104,7 @@ def _library_subtitle_source(
         and subtitle_sid is not None
         and int(subtitle_sid) == int(embedded)
     ):
-        return subtitle_identity(None, embedded)
+        return subtitle_identity(None, embedded, video=getattr(episode, "video_path", None))
     return ""
 
 
@@ -118,6 +122,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--playback-sub-delay", type=float, default=None)
     p.add_argument("--playback-subtitle", default="")
     p.add_argument("--playback-subtitle-sid", type=int, default=None)
+    p.add_argument("--playback-sub-delay-changed", action="store_true")
     a = p.parse_args(argv)
     try:
         from .restore_guard import database_use
@@ -140,6 +145,7 @@ def main(argv: list[str] | None = None) -> int:
                 subtitle=a.playback_subtitle,
                 subtitle_sid=a.playback_subtitle_sid,
                 cache_dir=cfg.paths.cache_dir,
+                sub_delay_changed=a.playback_sub_delay_changed,
             )
     except Exception as exc:
         print(f"Playback save warning: {exc}", file=sys.stderr)

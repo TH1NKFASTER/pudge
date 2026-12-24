@@ -198,15 +198,15 @@ def test_successful_interactive_refresh_marks_recent_completion(tmp_path: Path, 
 def test_process_rss_helper_reads_ps_kilobytes(monkeypatch) -> None:
     from types import SimpleNamespace
 
-    import pudge.manager as manager_module
+    from pudge import prepare_worker
 
     monkeypatch.setattr(
-        manager_module.subprocess,
+        prepare_worker.subprocess,
         "run",
         lambda *_args, **_kwargs: SimpleNamespace(returncode=0, stdout="4194304\n"),
     )
 
-    assert manager_module._process_rss_mb(123) == 4096.0
+    assert prepare_worker.process_rss_mb(123) == 4096.0
 
 
 def test_library_scan_fingerprint_cache_is_shared_between_manager_processes(
@@ -240,7 +240,7 @@ def test_library_scan_fingerprint_cache_is_shared_between_manager_processes(
 def test_bitmap_ocr_memory_guard_preserves_prepared_bitmap_for_retry(tmp_path: Path, monkeypatch) -> None:
     import itertools
 
-    import pudge.manager as manager_module
+    from pudge import prepare_worker
 
     manager = _manager(tmp_path)
     video = manager.config.library.root_dir / "Movie.mkv"
@@ -268,9 +268,9 @@ def test_bitmap_ocr_memory_guard_preserves_prepared_bitmap_for_retry(tmp_path: P
 
     monkeypatch.setattr(manager.work_scheduler, "acquire_heavy", lambda *_a, **_kw: Lease())
     ticks = itertools.count(0, 10)
-    monkeypatch.setattr(manager_module.time, "monotonic", lambda: float(next(ticks)))
-    monkeypatch.setattr(manager_module.time, "sleep", lambda _seconds: None)
-    monkeypatch.setattr(manager_module, "_process_rss_mb", lambda _pid: 5000.0)
+    monkeypatch.setattr(prepare_worker.time, "monotonic", lambda: float(next(ticks)))
+    monkeypatch.setattr(prepare_worker.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(prepare_worker, "process_rss_mb", lambda _pid: 5000.0)
 
     class FakeProcess:
         def __init__(self) -> None:
@@ -292,7 +292,7 @@ def test_bitmap_ocr_memory_guard_preserves_prepared_bitmap_for_retry(tmp_path: P
         def communicate(self):
             return "", ""
 
-    monkeypatch.setattr(manager_module.subprocess, "Popen", lambda *_a, **_kw: FakeProcess())
+    monkeypatch.setattr(prepare_worker.subprocess, "Popen", lambda *_a, **_kw: FakeProcess())
 
     assert manager.process_subtitle_jobs(limit=1) == 0
     episode = manager.db.episode_by_path(video.resolve())

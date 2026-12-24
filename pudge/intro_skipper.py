@@ -62,6 +62,7 @@ from .audio_fingerprints import (
 )
 from .intro_library import TitleLibrary, VariantRef, episodes_expected, match_variant, prune_libraries
 from .process_priority import BACKGROUND_NICE
+from .logging_utils import log_ignored
 
 # intro-2: a stretch broken by a few seconds is one stretch; intro-3: a stretch is extended by
 # short clearly-matching pieces a few seconds before/after it (an ED found ~5-9 s late).
@@ -1214,6 +1215,7 @@ def _title_of(db: Any, video: Path) -> int | None:
         try:
             row = finder(video)
         except Exception:  # noqa: BLE001 - ordering is a nicety
+            log_ignored()
             row = None
     if row is None:
         wanted = {video, video.resolve()}
@@ -1228,6 +1230,7 @@ def _title_of(db: Any, video: Path) -> int | None:
                 None,
             )
         except Exception:  # noqa: BLE001 - ordering is a nicety
+            log_ignored()
             row = None
     media_id = getattr(row, "media_id", None) if row is not None else None
     return int(media_id) if media_id is not None else None

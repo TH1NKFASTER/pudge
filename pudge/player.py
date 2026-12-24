@@ -12,6 +12,7 @@ from pathlib import Path
 from .i18n import err
 from .fsutil import atomic_write_json
 from .runtime import worker_environment
+from .logging_utils import log_ignored
 
 
 # mpv is optional (install.sh no longer installs it). The fast-play launcher exits with
@@ -50,6 +51,7 @@ def mpv_supports_option(mpv: str, option: str) -> bool:
                 check=False,
             )
         except Exception:  # noqa: BLE001 - optional capability probe
+            log_ignored()
             return False
         if getattr(result, "returncode", 1) != 0:
             return False

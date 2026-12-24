@@ -1,6 +1,5 @@
-"""One Jimaku candidate aligned alone (cli._sync_one -> optimize_subtitle) gets the same
-onset-lead correction as a candidate that wins among several (optimize_candidates), and
-the correction runs once, never twice.  Invented data only."""
+"""One Jimaku candidate aligned alone gets the same onset-lead correction as a candidate that
+wins among several, and the correction runs once, never twice.  Invented data only."""
 
 from __future__ import annotations
 
@@ -77,24 +76,26 @@ def _candidate(tmp_path: Path, name: str) -> SubtitleCandidate:
 
 
 def test_single_candidate_gets_the_same_output_as_a_winner_among_several(tmp_path: Path, monkeypatch):
-    from pudge.cli import optimize_candidates, optimize_subtitle
+    from pudge.cli import optimize_candidates
 
     video, aligned, calls = _setup(tmp_path, monkeypatch)
     only = _candidate(tmp_path, "ep.ja.srt")
     others = [only, _candidate(tmp_path, "ep2.ja.srt"), _candidate(tmp_path, "ep3.ja.srt")]
 
-    def unguarded_candidates(video_, candidates, cache_dir, config, **kwargs):
-        # The real chooser aligns the winner through syncing.optimize_subtitle.
-        path, result = syncing.optimize_subtitle(video_, only.path, cache_dir, config, **kwargs)
-        return only, path, result
-
-    monkeypatch.setattr(syncing, "_optimize_candidates_unguarded", unguarded_candidates)
-
-    single_path, single_result = optimize_subtitle(video, only.path, tmp_path / "cache-a", SyncConfig())
+    monkeypatch.setattr(syncing, "extract_embedded_timing_reference", lambda *a, **k: (None, {}))
+    monkeypatch.setattr(
+        syncing,
+        "synchronize_subtitle",
+        lambda _video, subtitle, *a, **k: (subtitle, {"sync_was_successful": True, "alignment_score": 1.0}),
+    )
+    chosen, single_path, single_result = optimize_candidates(
+        video, [only], tmp_path / "cache-a", SyncConfig()
+    )
+    assert chosen is only
     assert len(calls) == 1
     chosen, many_path, many_result = optimize_candidates(video, others, tmp_path / "cache-b", SyncConfig())
     assert chosen is only
-    assert len(calls) == 2  # once per prepared file, not again inside optimize_candidates
+    assert len(calls) == 2  # once per prepared file
 
     assert single_result["onset_lead_correction"]["applied"] is True
     assert single_path != aligned and single_result["output"] == str(single_path)
@@ -107,11 +108,15 @@ def test_single_candidate_gets_the_same_output_as_a_winner_among_several(tmp_pat
 
 
 def test_rejected_single_alignment_is_not_shifted(tmp_path: Path, monkeypatch):
-    from pudge.cli import optimize_subtitle
+    from pudge.cli import optimize_candidates
 
-    video, aligned, calls = _setup(tmp_path, monkeypatch)
+    video, _aligned, calls = _setup(tmp_path, monkeypatch)
     monkeypatch.setattr(syncing, "subtitle_quality_accepted", lambda result: (False, "bad"))
-    path, result = optimize_subtitle(
-        video, _candidate(tmp_path, "ep.ja.srt").path, tmp_path / "c", SyncConfig()
+    monkeypatch.setattr(syncing, "extract_embedded_timing_reference", lambda *a, **k: (None, {}))
+    chosen, path, result = optimize_candidates(
+        video,
+        [_candidate(tmp_path, "ep.ja.srt")],
+        tmp_path / "c",
+        SyncConfig(japanese_stt_fallback=False),
     )
-    assert path == aligned and not calls and "onset_lead_correction" not in result
+    assert chosen is None and path is None and not calls and "onset_lead_correction" not in result

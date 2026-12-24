@@ -28,12 +28,22 @@ _RAW_SOURCE_HASH_LIMIT = 4 * 1024 * 1024
 def pipeline_steps_version() -> str:
     """The versions of the steps after the alignment, as one string: a manifest written by
     other versions of them describes another result."""
-    from .subtitles import candidate_choice, clock_blocks, cold_open, onset_lead, scale_check
+    from .subtitles import (
+        candidate_choice,
+        clock_blocks,
+        cold_open,
+        onset_lead,
+        scale_check,
+        small_cuts,
+        track_cuts,
+    )
 
     return "|".join(
         (
             clock_blocks.VERSION,
             scale_check.VERSION,
+            track_cuts.VERSION,
+            small_cuts.VERSION,
             cold_open.VERSION,
             onset_lead.VERSION,
             candidate_choice.VERSION,
@@ -181,6 +191,41 @@ def pipeline_cache_key(video: Path, config: AppConfig) -> str:
         },
     }
     raw = json.dumps(_jsonable(payload), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+# How ``syncing.optimize_candidates`` times the files and chooses one of them
+# (choice-2: a single file goes the way of several).
+_CHOICE_VERSION = "choice-2"
+
+
+def subtitle_engine_version() -> str:
+    """The versions of everything between the subtitle files and the choice made of them."""
+    from . import __version__
+    from .subtitles import agreement
+    from .subtitles.timeline_alignment import _ALGORITHM_VERSION
+
+    return "|".join(
+        (
+            str(__version__),
+            _ALGORITHM_VERSION,
+            pipeline_steps_version(),
+            agreement.VERSION,
+            _CHOICE_VERSION,
+        )
+    )
+
+
+def evaluation_key(video: Path, config: AppConfig) -> str:
+    """What the choice among the same subtitle files depends on: the video, the matching and
+    sync settings, the tools and the versions of the steps. A new release looks again too."""
+    raw = "|".join(
+        (
+            pipeline_cache_key(video, config),
+            subtitle_engine_version(),
+            tool_identity_key(config.tools.alass),
+        )
+    )
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 

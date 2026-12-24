@@ -70,8 +70,6 @@ PLANNED = [
             "current": _node(1, "Season 1", 2019),
             "prequel_levels": [],
             "sequel_levels": [[_node(3, "Season 2", 2021)]],
-            "full_prequel_levels": [],
-            "full_sequel_levels": [[_node(3, "Season 2", 2021)]],
             "order_mode": "anilist",
         },
     }

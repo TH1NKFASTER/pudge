@@ -12,6 +12,7 @@ from rapidfuzz import fuzz
 
 from .models import VideoIdentity
 from .release_parser import parse_release_name
+from .logging_utils import log_ignored
 
 
 BRACKET_RE = re.compile(r"\[[^\]]*\]")
@@ -510,6 +511,7 @@ def release_name_display_title(value: str, media_id: int | None = None) -> str:
     try:
         title = parse_anime_filename(text).title
     except Exception:  # noqa: BLE001 - a display title never fails a write
+        log_ignored()
         title = ""
     title = _EPISODE_RANGE_PAREN_RE.sub(" ", str(title or ""))
     title = re.sub(r"\s+", " ", title).strip(" -–—._")

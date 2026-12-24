@@ -265,21 +265,17 @@ def _merge_release_history(
         if key and key not in merged:
             merged[key] = item
     rows = list(merged.values())[: max(100, int(limit))]
-    if path is not None:
+    # Most polls bring nothing new: the file (MBs) stays as it is.
+    if path is not None and rows != previous:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             payload = {
                 "schema": "pudge-release-feed-history-v1",
                 "source": source,
                 "updated_at": time.time(),
-                "releases": [
-                    {
-                        **asdict(item),
-                        "source": source,
-                        "episode": release_episode(item.title),
-                    }
-                    for item in rows
-                ],
+                # Not their episodes: nothing reads them here, and parsing 6000 titles again on
+                # every poll was a second of CPU each few minutes.
+                "releases": [{**asdict(item), "source": source} for item in rows],
             }
             atomic_write_json(path, payload, ensure_ascii=False, separators=(",", ":"))
         except OSError:
@@ -920,6 +916,34 @@ def release_episode_range(title: str) -> tuple[int, int] | None:
     ):
         return parsed.episode_range
     return None
+
+
+_SPACED_RANGE_RE = re.compile(
+    r"(?i)(?<![\d.])(?P<start>[1-9]\d{1,2})\s+[-–~]\s+(?P<end>\d{2,3})(?=\s*(?:$|[\[(]|end\b|fin(?:al)?\b|complete\b))"
+)
+
+
+def entry_episode_range(
+    release: NyaaRelease, anime: LibraryAnime, alternative_titles: tuple[str, ...] = ()
+) -> tuple[int, int] | None:
+    """The episodes a release holds, for this entry: ``release_episode_range``, or "Show 13 - 24".
+
+    By the name alone two numbers with spaces between are the name's number and an episode
+    ("Eyeshield 21 - 83", "Strike Witches 2 - 11"). For an entry whose titles hold no 13 it is a
+    pack: a 15 GB file was taken for episode 24, and no search for a pack found it."""
+    span = release_episode_range(release.title)
+    if span is not None:
+        return span
+    match = _SPACED_RANGE_RE.search(re.sub(r"\[[^\]]*\]", " ", _INVISIBLE_RE.sub("", release.title)))
+    if match is None:
+        return None
+    start, end = int(match["start"]), int(match["end"])
+    count = end - start + 1
+    if not 3 <= count <= 200 or (release.size_bytes and release.size_bytes < count * 60 * 1024**2):
+        return None
+    own = re.compile(rf"(?<!\d){start}(?!\d)")
+    names = (anime.title, *(anime.titles or ()), *alternative_titles)
+    return None if any(own.search(str(name or "")) for name in names) else (start, end)
 
 
 def release_title_is_pack(title: str) -> bool:
@@ -1669,6 +1693,115 @@ def _same_season_titles(anime: LibraryAnime, release_title: str) -> list[str]:
     return [base for season, base in _season_marked_titles(anime) if season == marker]
 
 
+# A split cour's part: "Part 2", "Pt. 2", "Cour 2", "2nd Cour", "2nd Part", "第2クール".
+_PART_MARKER_RE = re.compile(
+    r"(?i)(?:\b(?:part|pt|cour)[ ._-]*(?P<number>\d{1,2}|iv|iii|ii)\b"
+    r"|\b(?P<ordinal>\d{1,2})(?:st|nd|rd|th)[ ._-]+(?:part|cour)\b"
+    r"|第(?P<native>\d{1,2})(?:クール|部))"
+)
+_PART_ROMAN = {"ii": 2, "iii": 3, "iv": 4}
+
+
+def _part_markers(title: str) -> list[tuple[int, re.Match[str]]]:
+    """(part number, match) for every split-cour part a title states, in NFKC text."""
+    text = unicodedata.normalize("NFKC", str(title or "")).replace("_", " ")
+    result: list[tuple[int, re.Match[str]]] = []
+    for match in _PART_MARKER_RE.finditer(text):
+        raw = (match.group("number") or match.group("ordinal") or match.group("native") or "").casefold()
+        number = _PART_ROMAN.get(raw) or (int(raw) if raw.isdecimal() else 0)
+        if number:
+            result.append((number, match))
+    return result
+
+
+def _later_part(title: str) -> tuple[str, int] | None:
+    """(title without it, part) for a title that ends in a later part: "... 3rd Season Part 2"."""
+    markers = _part_markers(title)
+    if not markers:
+        return None
+    number, match = markers[-1]
+    text = match.string
+    if number < 2 or text[match.end() :].strip(" .)]"):
+        return None
+    base = text[: match.start()].strip(" -:–—.,([")
+    if len(normalize_title(base).replace(" ", "")) < 3:
+        return None
+    return base, number
+
+
+def _earlier_part_names(anime: LibraryAnime, alternative_titles: Iterable[str] = ()) -> tuple[int, list[str]]:
+    """This entry's part and the names of its season's earlier part, a separate AniList entry.
+
+    "Kusuriya no Hitorigoto 3rd Season Part 2" ("... Season 3 Cour 2", "... 第3期 第2クール")
+    follows the entry "Kusuriya no Hitorigoto 3rd Season": (2, those titles without the part).
+    (0, []) for no later part, or when no earlier entry carries the title without it.
+    """
+    splits = [
+        split
+        for split in (_later_part(str(name or "")) for name in [anime.title, *anime.titles, *anime.synonyms])
+        if split is not None
+    ]
+    if not splits:
+        return 0, []
+    earlier_entries = {
+        normalize_title(str(value))
+        for value in [
+            *(getattr(anime, "chain_titles", ()) or ()),
+            *alternative_titles,
+            *(
+                item.get("title")
+                for item in anime.relations
+                if isinstance(item, dict) and str(item.get("relation_type") or "").upper() == "PREQUEL"
+            ),
+        ]
+        if str(value or "").strip()
+    }
+    if not any(normalize_title(base) in earlier_entries for base, _number in splits):
+        return 0, []
+    return max(number for _base, number in splits), list(dict.fromkeys(base for base, _number in splits))
+
+
+def _names_earlier_part(
+    anime: LibraryAnime, release_title: str, alternative_titles: Iterable[str] = ()
+) -> bool:
+    """The release names the earlier part of this entry's season, not this part.
+
+    "[Erai-raws] Kusuriya no Hitorigoto 3rd Season - 01" (or "... S3 - 01", "The Apothecary
+    Diaries S03E01") is the first part's episode 1 for "... 3rd Season Part 2". A release
+    with this entry's title or part ("Part 2", "2nd Cour") names this part.
+    """
+    part, names = _earlier_part_names(anime, alternative_titles)
+    if not part:
+        return False
+    if part in {number for number, _match in _part_markers(release_title)}:
+        return False
+    for value in [anime.title, *anime.titles, *anime.synonyms]:
+        if any(
+            _token_phrase_present(variant, release_title)
+            for variant in _release_search_title_variants(str(value or ""))
+        ):
+            return False
+    markers = _release_season_markers(release_title)
+    for name in names:
+        if _token_phrase_present(name, release_title):
+            return True
+        seasons = _explicit_season_numbers(name)
+        if len(seasons) != 1 or markers != seasons:
+            continue
+        base = name
+        for pattern in _SEASON_MARKER_RES:
+            base = pattern.sub(" ", base)
+        base = re.sub(r"\s+", " ", base).strip(" -:–—_")
+        # The same season written another way: "3rd Season" as "S3" or "S03E01".
+        if (
+            base != name
+            and len(normalize_title(base).replace(" ", "")) >= 3
+            and _token_phrase_present(base, release_title)
+        ):
+            return True
+    return False
+
+
 def _own_title_number_missing(anime: LibraryAnime, title: str) -> bool:
     """A release with this entry's title but without the number it ends in (an earlier series).
 
@@ -1920,6 +2053,8 @@ def release_is_safe_batch_candidate(
     if release_identity_mismatch_reason(anime, title) is not None:
         return False
     if release_related_title_conflict_reason(anime, title, negative_titles) is not None:
+        return False
+    if "earlier-part" in reasons:
         return False
 
     explicit = _explicit_season_numbers(title)
@@ -2531,7 +2666,7 @@ def score_release(
         else None
     )
     if batch:
-        episode_range = release_episode_range(release.title)
+        episode_range = entry_episode_range(release, anime, alternative_titles)
         # "Kaiju No. 8 - 12" / "KonoSuba 3 - 11": the title's number and one episode, no pack.
         pair_range = bool(
             episode_range is not None and _season_episode_pair_range(release.title, anime, episode_range[1])
@@ -2540,6 +2675,12 @@ def score_release(
             episode_range = None
         is_pack = bool(release.is_batch and not pair_range)
         range_count = episode_range[1] - episode_range[0] + 1 if episode_range else 0
+        if (episode_range is None or episode_range[0] <= 1) and _names_earlier_part(
+            anime, release.title, alternative_titles
+        ):
+            # "Kusuriya no Hitorigoto 3rd Season [Batch]" is the season's first part, not its Part 2.
+            score -= 500
+            reasons.append("earlier-part")
         # One episode number and no range is a single episode, also when the release counts
         # episodes across seasons (S03E49 for the first episode of season 3): only a
         # pack-sized file with such a number is left to the size rules below.
@@ -2632,14 +2773,24 @@ def score_release(
                 score -= 55
                 reasons.append("far-too-small-for-series")
     elif episode is not None:
-        episode_range = release_episode_range(release.title)
+        episode_range = entry_episode_range(release, anime, alternative_titles)
         pair_range = episode_range is not None and _season_episode_pair_range(
             release.title, anime, episode, alternative_episodes
         )
         if pair_range:
             episode_range = None
         double = release_double_episode(release.title, episode, anime, alternative_episodes)
-        if double is not None:
+        local_number = found_episode == episode or (double is not None and double[0] == episode)
+        if local_number and _names_earlier_part(anime, release.title, alternative_titles):
+            # "Kusuriya no Hitorigoto 3rd Season - 01" is episode 1 of that season's first part,
+            # a separate AniList entry, not of "... 3rd Season Part 2". A continuing number
+            # ("- 13", "- 61") is this part's, decided below.
+            score -= 500
+            reasons.append("wrong-episode")
+            if found_episode is not None:
+                reasons.append(f"found-episode={found_episode}")
+            reasons.append("earlier-part")
+        elif double is not None:
             # Two episodes in one file: usable, but a single-episode release
             # of the same quality ranks above it (audit 17А).
             score += 34 - 30
@@ -3509,7 +3660,7 @@ def search_subsplease_ranked(
         if title_score < 25.0:
             continue
         if batch:
-            if not (release.is_batch or release_episode_range(release.title) is not None):
+            if not (release.is_batch or entry_episode_range(release, anime, alternative_titles)):
                 continue
         elif episode is not None and not _release_is_eligible_for_episode(
             release.title, episode, anime, alternative_episodes, numbering_context

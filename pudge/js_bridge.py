@@ -18,6 +18,7 @@ from collections import Counter
 from typing import Any, Callable, Iterable
 
 from .bridge_methods import PAGE_METHODS
+from .logging_utils import log_failed_call, log_refused_call
 
 
 def bridge_functions(api: Any, names: Iterable[str] = PAGE_METHODS) -> list[Callable[..., Any]]:
@@ -78,10 +79,22 @@ class BridgeStats:
 BRIDGE_STATS = BridgeStats()
 
 
+def page_call(api: Any, name: str, args: Iterable[Any]) -> Any:
+    """One call from a page. Its error goes back to the page, which shows it or not: it also
+    gets a line in the log, which had no word of it."""
+    try:
+        result = getattr(api, name)(*args)
+    except Exception:
+        log_failed_call(f"page.{name}")
+        raise
+    log_refused_call(f"page.{name}", result)
+    return result
+
+
 def _bridge_call(api: Any, name: str) -> Callable[..., Any]:
     def call(*args: Any) -> Any:
         BRIDGE_STATS.record(name)
-        return getattr(api, name)(*args)
+        return page_call(api, name, args)
 
     call.__name__ = call.__qualname__ = name
     return call

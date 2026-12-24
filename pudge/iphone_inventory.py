@@ -123,6 +123,26 @@ def _unique_names(rows: list[Any]) -> dict[str, str]:
     return names
 
 
+def episodes_on_devices(db: Any, *, now: int | None = None) -> set[int]:
+    """The episodes on the paired devices by their current reports (STALE_MS)."""
+    moment = _now_ms() if now is None else int(now)
+    with db.connect() as conn:
+        if not _table_exists(conn, "iphone_inventory") or not _table_exists(conn, "iphone_devices"):
+            return set()
+        rows = conn.execute(
+            "SELECT i.body FROM iphone_inventory i JOIN iphone_devices d ON d.id=i.device "
+            "WHERE d.revoked=0 AND i.reported_at>?",
+            (moment - STALE_MS,),
+        ).fetchall()
+    found: set[int] = set()
+    for row in rows:
+        try:
+            found.update(int(value) for value in json.loads(row["body"]).get("episodes") or [])
+        except (TypeError, ValueError, AttributeError):
+            continue
+    return found
+
+
 def summary(db: Any, *, now: int | None = None) -> dict[str, Any]:
     """What the window shows: the paired devices with a report, and per library item the
     devices that have it.

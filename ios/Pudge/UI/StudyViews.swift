@@ -2,7 +2,7 @@ import SwiftUI
 import PudgeCore
 
 enum StudyStyle {
-    /// Underline colour for a knowledge state (nil: no mark).
+    /// Colour of a knowledge state's badge (nil: none of its own).
     static func mark(_ state: Int) -> Color? {
         switch state {
         case 0: return Color.orange.opacity(0.85)
@@ -39,19 +39,14 @@ enum StudyStyle {
 }
 
 /// Japanese text whose words are links (`pudge-word://w/<group>/<token>`).
-func studyText(_ text: String, tokens: [StudyToken], group: Int, highlight: Int? = nil,
-               base: Color = .primary, marks: Bool = true, look: ReaderLook? = nil) -> AttributedString {
+func studyText(_ text: String, tokens: [StudyToken], group: Int, highlight: Int? = nil, base: Color = .primary) -> AttributedString {
     var result = AttributedString()
     for segment in StudyText.segments(text, tokens: tokens) {
         var piece = AttributedString(segment.text)
         piece[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = base
         if let index = segment.token {
-            let token = tokens[index]
-            if token.hasEntry {
+            if tokens[index].hasEntry {
                 piece[AttributeScopes.FoundationAttributes.LinkAttribute.self] = StudyStyle.linkURL(group: group, token: index)
-                if marks, token.wantsMark, let color = look.map({ readerLook in readerLook.color(for: token).flatMap { UIColor(hex: $0) }.map(Color.init(uiColor:)) ?? base }) ?? StudyStyle.mark(token.state) {
-                    piece[AttributeScopes.SwiftUIAttributes.UnderlineStyleAttribute.self] = Text.LineStyle(pattern: .solid, color: color)
-                }
             }
             if index == highlight {
                 piece[AttributeScopes.SwiftUIAttributes.BackgroundColorAttribute.self] = PudgeTheme.accent.opacity(0.45)
@@ -88,6 +83,16 @@ struct WordDetailView: View {
             : (detail?.state ?? lookup.token.state)
     }
 
+    /// In one of the user's decks (the card read now, else the state the text came with); nil: not known.
+    private var inDeck: Bool? {
+        let saved = media.savedState(lookup.token).map { lookup.token.with(state: $0.state, flags: $0.flags).inDeck } ?? nil
+        return (outdated ? saved ?? detail?.inDeck : detail?.inDeck ?? saved) ?? lookup.token.inDeck
+    }
+    /// The Mac's grades and decks; without it the last ones (a word is added without it too).
+    private var options: StudyOptions? { media.options ?? media.savedOptions }
+    /// The word is on its way to a deck (no connection when it was added).
+    private var waiting: PendingDeckAdd? { media.deckAdds.waiting(lookup.token.key) }
+
     var body: some View {
         List {
             Section {
@@ -99,14 +104,14 @@ struct WordDetailView: View {
                     }
                 }
                 HStack {
-                    Text(WordStateLabel.text(state: state, macLabel: outdated ? "" : detail?.stateLabel ?? "", fallback: StudyStyle.label))
+                    Text(WordStateLabel.text(state: state, macLabel: outdated ? "" : detail?.stateLabel ?? "", inDeck: inDeck, fallback: StudyStyle.label))
                         .font(.caption.bold()).padding(.horizontal, 8).padding(.vertical, 3)
-                        .background(Capsule().fill((StudyStyle.mark(state) ?? PudgeTheme.good).opacity(0.25)))
+                        .background(Capsule().fill(badge.opacity(0.25)))
                     // Jiten's frequency rank next to the state, as on the Mac (none when unknown).
                     if let frequency = WordFrequency.label(detail?.frequencyRank) {
-                        Text(frequency).font(.caption).foregroundStyle(.secondary).accessibilityIdentifier("word-frequency")
+                        Text(frequency).font(.caption).foregroundStyle(.secondary).lineLimit(1).accessibilityIdentifier("word-frequency")
                     }
-                    Spacer()
+                    Spacer(minLength: 4)
                     if outdated {
                         Image(systemName: "clock.badge.exclamationmark").foregroundStyle(.orange)
                             .accessibilityLabel("Saved earlier, may be outdated")
@@ -117,10 +122,15 @@ struct WordDetailView: View {
                             .buttonStyle(.borderless)
                             .accessibilityLabel("Explain grammar of the sentence")
                     }
+                    // A word in none of the decks yet is added right here: no scrolling, and the
+                    // meanings and grades stay where they are.
+                    if inDeck == false, waiting == nil { quickAdd }
                 }
                 if outdated {
                     Text("Saved at the last update with the Mac · may be outdated").font(.caption).foregroundStyle(.secondary)
                 }
+                if let waiting { waitingRow(waiting) }
+                if addsOnTop { result }
                 if let other = detail?.readings.filter({ $0 != detail?.reading && $0 != detail?.spelling }), !other.isEmpty {
                     Text(other.joined(separator: " ・ ")).font(JapaneseType.font(.subheadline)).foregroundStyle(.secondary)
                 }
@@ -139,12 +149,14 @@ struct WordDetailView: View {
                                 .buttonStyle(.bordered).tint(StudyStyle.tone(grade.tone)).frame(maxWidth: .infinity)
                         }
                     }.disabled(working)
-                    Label("Without the Mac: sent from this \(PudgeTheme.device) to \(media.studyProvider.title). Adding to a deck waits for the Mac.",
-                          systemImage: "bolt.horizontal.circle")
+                    if waiting == nil { addRow }
+                    Label("Without the Mac: sent from this \(PudgeTheme.device) to \(media.studyProvider.title).", systemImage: "bolt.horizontal.circle")
                         .font(.caption).foregroundStyle(.secondary).accessibilityIdentifier("study-direct")
                 } else if !online || outdated {
-                    // Grades and decks change Jiten through the Mac: not without it (or a key in Settings).
-                    Label("Grades and decks need the Mac. They come back when the \(PudgeTheme.device) reaches it, or add your \(media.studyProvider.title) key in Settings to grade without it.", systemImage: "wifi.slash")
+                    if waiting == nil { addRow }
+                    // Grades change Jiten through the Mac: not without it (or a key in Settings).
+                    // A word added now waits for it.
+                    Label("Grades need the Mac. They come back when the \(PudgeTheme.device) reaches it, or add your \(media.studyProvider.title) key in Settings to grade without it.", systemImage: "wifi.slash")
                         .font(.caption).foregroundStyle(.secondary).accessibilityIdentifier("study-offline")
                 } else if let options = media.options {
                     // The grades come first, right under the word: reachable without scrolling
@@ -155,28 +167,12 @@ struct WordDetailView: View {
                                 .buttonStyle(.bordered).tint(StudyStyle.tone(grade.tone)).frame(maxWidth: .infinity)
                         }
                     }.disabled(working)
-                    // The deck and Add on one row: both fit the compact panel.
-                    HStack {
-                        Picker("Deck", selection: $deck) {
-                            Text("No deck").tag("")
-                            ForEach(options.decks) { item in Text(item.name).tag(item.id) }
-                        }
-                        .labelsHidden().pickerStyle(.menu)
-                        Spacer(minLength: 8)
-                        Button { Task { await act("add") } } label: { Label("Add to deck", systemImage: "plus.circle") }
-                            .buttonStyle(.bordered)
-                            .disabled(working || deck.isEmpty)
-                    }
+                    if waiting == nil { addRow }
                     if !options.message.isEmpty { Text(options.message).font(.caption).foregroundStyle(.secondary) }
                 } else {
                     ProgressView("Study options…")
                 }
-                if working { ProgressView(online ? "Sending through the Mac…" : "Sending to \(media.studyProvider.title)…") }
-                if let outcome {
-                    Label(outcome.ok ? "Saved" : outcome.message,
-                          systemImage: outcome.ok ? "checkmark.circle.fill" : outcome.outcome == "unknown" ? "questionmark.circle" : "exclamationmark.triangle")
-                        .foregroundStyle(outcome.ok ? PudgeTheme.good : .orange)
-                }
+                if !addsOnTop { result }
             } header: { Text("Study") } footer: {
                 Text(!online && direct
                      ? "Sent once with your key; if the answer is unknown, Pudge does not repeat it. The Mac hears of it when it answers again."
@@ -220,7 +216,7 @@ struct WordDetailView: View {
             online = !media.app.macOffline
             direct = media.directClient() != nil
             await media.loadOptions()
-            deck = media.deckOverride ?? media.options?.deckId ?? ""
+            deck = media.deckOverride ?? options?.deckId ?? ""
             await load()
             if detail?.complete == false && !outdated {
                 try? await Task.sleep(nanoseconds: 1_200_000_000)
@@ -236,13 +232,79 @@ struct WordDetailView: View {
             if next && (outdated || failure != nil) {
                 Task {
                     await media.loadOptions()
-                    deck = media.deckOverride ?? media.options?.deckId ?? ""
+                    deck = media.deckOverride ?? options?.deckId ?? ""
                     await load(refresh: true)
                 }
             }
         }
         .onChange(of: deck) { _, value in
-            if value != (media.deckOverride ?? media.options?.deckId ?? "") { Task { await media.saveDeck(value) } }
+            if value != (media.deckOverride ?? options?.deckId ?? "") { Task { await media.saveDeck(value) } }
+        }
+    }
+
+    /// The badge behind the state: the colour the word has in the text.
+    private var badge: Color {
+        if state == 0, let hex = media.wordMarks.newColor(inDeck: inDeck, rank: detail?.frequencyRank ?? lookup.token.rank),
+           let color = UIColor(hex: hex) { return Color(uiColor: color) }
+        return StudyStyle.mark(state) ?? PudgeTheme.good
+    }
+
+    /// The word is in no deck yet, or on its way there: the card's top says what became of it.
+    private var addsOnTop: Bool { waiting != nil || inDeck == false }
+
+    /// Adds to the chosen deck at a tap; held (or with no deck chosen) it asks for the deck.
+    @ViewBuilder private var quickAdd: some View {
+        if let options, !options.decks.isEmpty {
+            let decks = ForEach(options.decks) { item in
+                Button(item.name) { deck = item.id; Task { await act("add") } }
+            }
+            // No Label: a list row tints its icon in the button's own colour and pads it.
+            let label = HStack(spacing: 4) { Image(systemName: "plus"); Text("Add") }.foregroundStyle(.white)
+            Group {
+                if deck.isEmpty { Menu { decks } label: { label } }
+                else { Menu { decks } label: { label } primaryAction: { Task { await act("add") } } }
+            }
+            .font(.subheadline.bold()).buttonStyle(.borderedProminent).controlSize(.small)
+            .disabled(working)
+            .accessibilityLabel("Add to deck").accessibilityIdentifier("word-quick-add")
+        }
+    }
+
+    /// The word waits for a connection.
+    private func waitingRow(_ add: PendingDeckAdd) -> some View {
+        HStack {
+            Label(media.waitsText, systemImage: "clock.arrow.circlepath").font(.caption).foregroundStyle(.secondary)
+            Spacer(minLength: 8)
+            Button("Cancel") { media.cancelDeckAdd(add) }.buttonStyle(.bordered)
+        }
+        .accessibilityIdentifier("word-add-waiting")
+    }
+
+    /// What became of the last tap (a waiting word says so in its row).
+    @ViewBuilder private var result: some View {
+        if working { ProgressView(online ? "Sending through the Mac…" : "Sending to \(media.studyProvider.title)…") }
+        if let outcome, outcome.outcome != "queued" {
+            Label(outcome.ok ? "Saved" : outcome.message,
+                  systemImage: outcome.ok ? "checkmark.circle.fill" : outcome.outcome == "unknown" ? "questionmark.circle" : "exclamationmark.triangle")
+                .foregroundStyle(outcome.ok ? PudgeTheme.good : .orange)
+        }
+    }
+
+    /// The deck and Add on one row under the grades.
+    @ViewBuilder private var addRow: some View {
+        if let options {
+            HStack {
+                Picker("Deck", selection: $deck) {
+                    Text("No deck").tag("")
+                    ForEach(options.decks) { item in Text(item.name).tag(item.id) }
+                }
+                .labelsHidden().pickerStyle(.menu)
+                Spacer(minLength: 8)
+                Button { Task { await act("add") } } label: { Label("Add to deck", systemImage: "plus.circle") }
+                    .buttonStyle(.bordered)
+                    .disabled(working || deck.isEmpty)
+            }
+            .accessibilityIdentifier("word-add-row")
         }
     }
 
@@ -275,9 +337,11 @@ struct WordDetailView: View {
     }
 
     private func act(_ action: String, grade: String? = nil) async {
-        guard !working, (online && !outdated) || (!online && direct && action == "review") else { return }
+        // A word is added whether or not the Mac answers (MediaModel.addToDeck); a grade needs
+        // the Mac or a key.
+        guard !working, action == "add" || (online && !outdated) || (!online && direct) else { return }
         working = true; outcome = nil
-        outcome = await media.study(action, grade: grade, token: lookup.token, sentence: lookup.sentence, deck: deck)
+        outcome = await media.study(action, grade: grade, lookup: lookup, deck: deck)
         working = false
         if outcome?.ok == true { await load(refresh: true) }
     }
@@ -311,7 +375,7 @@ struct TextLookupSheet: View {
     @AppStorage("pudge.readerMarkStyle") private var marks = "mac"
     @AppStorage("pudge.readerFurigana") private var furigana = "mac"
     var body: some View {
-        let style = ReaderStyle.make(media.readerLook, fontSize: fontSize, marks: marks, furigana: furigana)
+        let style = ReaderStyle.make(media.readerLook, fontSize: fontSize, marks: marks, furigana: furigana, wordMarks: media.wordMarks)
         // A VStack, not a Group: the task below runs once, not again for each page of the panel.
         VStack(alignment: .leading, spacing: 0) {
             if let selected {

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import date
 from enum import StrEnum
 
 
@@ -167,3 +168,14 @@ def single_unit_title(media_format: str | None, episodes: int | None) -> bool:
     except (TypeError, ValueError):
         single_entry = False
     return single_entry or str(media_format or "").upper() == "MOVIE"
+
+
+def not_yet_released(media_status: str | None, start_date: str | None, *, today: date | None = None) -> bool:
+    """AniList has not released the title: a local file under it is a wrong match (or a
+    preview), so no list offers it to be watched."""
+    if str(media_status or "").strip().upper() == "NOT_YET_RELEASED":
+        return True
+    try:
+        return date.fromisoformat(str(start_date or "")) > (today or date.today())
+    except ValueError:
+        return False

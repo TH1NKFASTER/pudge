@@ -171,6 +171,23 @@ def remember(conn: Any, vocabulary: Iterable[Any], *, digest: str = "") -> int:
     return len(rows)
 
 
+def ranks(conn: Any, pairs: Iterable[Pair]) -> dict[Pair, int]:
+    """Frequency ranks (1: the most frequent) of the kept words among ``pairs``."""
+    ensure_schema(conn)
+    wanted = list(dict.fromkeys((int(word), int(reading)) for word, reading in pairs or []))
+    found: dict[Pair, int] = {}
+    for start in range(0, len(wanted), 400):
+        chunk = wanted[start : start + 400]
+        marks = ",".join("(?,?)" for _ in chunk)
+        for word, reading, rank in conn.execute(
+            "SELECT word_id,reading_index,frequency_rank FROM word_lexicon WHERE frequency_rank>0 "
+            f"AND (word_id,reading_index) IN (VALUES {marks})",
+            [value for pair in chunk for value in pair],
+        ):
+            found[(int(word), int(reading))] = int(rank)
+    return found
+
+
 def lookup(conn: Any, pairs: Iterable[Pair]) -> dict[Pair, dict[str, Any]]:
     """Kept words among ``pairs`` (a few queries however many words)."""
     ensure_schema(conn)

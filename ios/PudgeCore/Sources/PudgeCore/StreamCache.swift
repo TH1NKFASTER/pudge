@@ -293,7 +293,9 @@ public final class StreamBlockSource: @unchecked Sendable {
         self.aheadSeconds = aheadSeconds
         // Never more ahead than half the cache: what was fetched ahead must not push itself out.
         self.maxAhead = min(maxAheadBytes, (cache?.limitBytes ?? 0) / 2)
+        local?.opened(key)
     }
+    deinit { if !stopped { local?.closed(key) } }
 
     /// Where the player reads now: the read-ahead goes on from here, fetches of blocks a seek
     /// left behind stop (their bandwidth goes to the new place).
@@ -352,10 +354,11 @@ public final class StreamBlockSource: @unchecked Sendable {
 
     /// The player closed: every fetch stops.
     public func stop() {
-        let (tasks, reader): ([Task<Data, Error>], Task<Void, Never>?) = locked {
+        let (tasks, reader, first): ([Task<Data, Error>], Task<Void, Never>?, Bool) = locked {
             defer { stopped = true; inflight = [:]; prefetcher = nil }
-            return (inflight.values.map { $0.task }, prefetcher)
+            return (inflight.values.map { $0.task }, prefetcher, !stopped)
         }
+        if first { local?.closed(key) }
         tasks.forEach { $0.cancel() }
         reader?.cancel()
     }

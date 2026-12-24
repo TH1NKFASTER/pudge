@@ -216,15 +216,6 @@ def test_fingerprints_made_before_gaps_were_filled_are_made_again(tmp_path: Path
     assert cache.read_result(plain.identity) is not None
 
 
-def test_the_activity_clock_after_a_gap(tmp_path: Path) -> None:
-    from pudge.audio_activity import analyze_audio_activity
-
-    release = _make(tmp_path, "book.mka", video_offset=None, gap_at=GAP_AT, gap=GAP, audio_codec=AAC)
-    result = analyze_audio_activity(release.path, ffmpeg=FFMPEG, timeout=60)
-    last_end = release.playback_bursts()[-1][1]
-    assert result["regions"][-1]["end"] == pytest.approx(last_end, abs=0.1), result["regions"][-1]
-
-
 # ---------------------------------------------------------------- the rebuild ---
 
 

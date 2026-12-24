@@ -13,9 +13,10 @@
 <key>PudgeGitCommit</key><string>unknown</string>
 <key>NSCameraUsageDescription</key><string>The camera scans the pairing QR code shown on your Mac.</string>
 <key>NSLocalNetworkUsageDescription</key><string>Pudge downloads audiobooks and syncs positions with your Mac on the local network.</string>
-<key>NSBonjourServices</key><array><string>_pudge-audio._tcp</string></array>
+<key>NSBonjourServices</key><array><string>_pudge-audio._tcp</string><string>_pudge-direct._tcp</string></array>
 <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
-<key>UIBackgroundModes</key><array><string>audio</string></array>
+<key>UIBackgroundModes</key><array><string>audio</string><string>processing</string></array>
+<key>BGTaskSchedulerPermittedIdentifiers</key><array><string>$(PRODUCT_BUNDLE_IDENTIFIER).downloads.*</string></array>
 <key>UILaunchScreen</key><dict/>
 <key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>
 <key>CFBundleURLTypes</key><array><dict><key>CFBundleURLName</key><string>Audio pairing</string><key>CFBundleURLSchemes</key><array><string>pudge-audio</string></array></dict></array>

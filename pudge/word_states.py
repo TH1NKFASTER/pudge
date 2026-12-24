@@ -50,6 +50,10 @@ DEFAULT_WORD_COLORS = {
     "suspended": "#9ca3af",
     "redundant": "#0ea5e9",
 }
+# A new word in no deck that is this frequent (Jiten's rank, 1: the most frequent) is one to add:
+# it has a colour of its own, apart from the states' colours.
+POPULAR_WORD_RANK = 30_000
+POPULAR_WORD_COLOR = "#fde047"
 # Jiten profile colour key -> Pudge states it sets.
 JITEN_PROFILE_COLOR_KEYS = {
     "new": ("new", "not_in_deck"),

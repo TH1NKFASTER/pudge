@@ -578,11 +578,11 @@ struct ReaderAudioBar: View {
     let onFollow: () -> Void
     var body: some View {
         HStack(spacing: 30) {
-            Button { player.jump(-15) } label: { Image(systemName: "gobackward.15").font(.title2) }.accessibilityLabel("Back 15 seconds")
+            Button { player.skip(-15) } label: { Image(systemName: "gobackward.15").font(.title2) }.accessibilityLabel("Back 15 seconds")
             Button { if player.playing { player.pause() } else { player.resume() } } label: {
                 Image(systemName: player.playing ? "pause.circle.fill" : "play.circle.fill").font(.system(size: 42))
             }.accessibilityLabel(player.playing ? "Pause" : "Play")
-            Button { player.jump(15) } label: { Image(systemName: "goforward.15").font(.title2) }.accessibilityLabel("Forward 15 seconds")
+            Button { player.skip(15) } label: { Image(systemName: "goforward.15").font(.title2) }.accessibilityLabel("Forward 15 seconds")
             Menu {
                 ForEach([0.75, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3], id: \.self) { speed in
                     Button(String(format: "%g×", speed)) { player.setRate(Float(speed)) }
@@ -605,6 +605,8 @@ struct NovelReaderScreen: View {
     let title: String
     @StateObject private var follower = ReaderAudioFollower()
     @State private var follow = true
+    /// Opened at the place read while the audiobook was paused further back: Play follows it again.
+    @State private var followOnPlay = false
     /// Bars hide only while the reader scrolls along with the audio and nobody touched it for 3 s.
     @State private var idleHidden = false
     @State private var interactions = 0
@@ -617,6 +619,9 @@ struct NovelReaderScreen: View {
     @State private var illustration: IllustrationRoute?
     @State private var detail: LightNovelDetail?
     @State private var chapterIndex: Int?
+    /// The chapter being loaded: the next one, or leaving the reader, ends it (one left while the
+    /// Mac still parsed it was asked for every 2 s for three more minutes).
+    @State private var opening: Task<Void, Never>?
     @State private var chapter: ChapterText?
     @State private var failure: String?
     /// Visible paragraphs; a reference so scrolling never re-renders the chapter.
@@ -628,6 +633,7 @@ struct NovelReaderScreen: View {
     /// The grammar chat of this volume (hidden and shown again with its button).
     @StateObject private var grammar = GrammarChatModel()
     @State private var finishedPrompt = false
+    @State private var finishedHere = false
     @State private var listenProblem: String?
     @State private var pendingListen: (paragraph: Int, utf16: Int)?
     /// The volume's "read up to here" marker (pudge/ln_read_marker.py), its line once drawn,
@@ -664,6 +670,7 @@ struct NovelReaderScreen: View {
     /// The arrow in the audio bar: back to the spoken word, following on, bars hide again after 3 s.
     private func returnToAudio() {
         JapaneseTextView.clearActiveSelection()
+        followOnPlay = false
         if follow { followRequest &+= 1 } else { follow = true }  // exactly one scroll back to the audio
         interacted()
     }
@@ -690,12 +697,14 @@ struct NovelReaderScreen: View {
         // While following the audio a tap on the text hides the bars at once; otherwise they stay.
         if autoScrolling && !idleHidden { withAnimation { idleHidden = true } } else { interacted() }
     }
-    private var style: ReaderStyle { ReaderStyle.make(media.readerLook, fontSize: fontSize, marks: marks, furigana: furigana) }
+    private var style: ReaderStyle { ReaderStyle.make(media.readerLook, fontSize: fontSize, marks: marks, furigana: furigana, wordMarks: media.wordMarks) }
     private var background: Color { Color(uiColor: UIColor(hex: media.readerLook?.backgroundColor ?? "") ?? UIColor(PudgeTheme.background)) }
     private var audioBook: AudioManifest? {
         guard let id = detail?.audioAssetId else { return nil }
         return media.app.books.first { $0.assetId == id }
     }
+    /// The linked audiobook while it is only on the Mac.
+    private var audioBookOnMac: PendingBook? { media.app.pendingBooks.first { $0.assetId == detail?.audioAssetId } }
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -813,6 +822,9 @@ struct NovelReaderScreen: View {
                 if value { scrollToAudio(proxy) }
             }
             .onChange(of: followRequest) { _, _ in scrollToAudio(proxy) }
+            .onChange(of: follower.playing) { _, playing in
+                if playing, followOnPlay { followOnPlay = false; follow = true }
+            }
             .onChange(of: follower.spoken) { _, value in followMarker(value) }
             // Back to the marker when it is off screen (like the audio bar's arrow back to the audio).
             .overlay(alignment: .bottomTrailing) {
@@ -880,6 +892,8 @@ struct NovelReaderScreen: View {
         .alert("Listen", isPresented: Binding(get: { listenProblem != nil }, set: { if !$0 { DispatchQueue.main.async { listenProblem = nil } } })) {
             if let book = audioBook, (try? media.app.store.ready(book)) != true {
                 Button("Download the audiobook") { media.app.download(book) }
+            } else if audioBook == nil, let item = audioBookOnMac {
+                Button("Download the audiobook") { media.app.download(item) }
             }
             Button("OK", role: .cancel) {}
         } message: { Text(listenProblem ?? "") }
@@ -921,8 +935,10 @@ struct NovelReaderScreen: View {
             }
         }
         .confirmationDialog("Mark this volume finished?", isPresented: $finishedPrompt, titleVisibility: .visible) {
-            Button("Mark finished") { Task { await media.saveNovelPosition(bookId, chapter: chapterIndex ?? 0, offset: 1, finished: true) } }
-        } message: { Text("The Mac updates the volume and AniList progress.") }
+            Button("Mark finished") { finishVolume() }
+        } message: {
+            Text(media.app.macOffline ? "The Mac updates the volume and AniList progress when it answers." : "The Mac updates the volume and AniList progress.")
+        }
         .task {
             let look = Task { await media.loadReaderLook() }
             if media.readerLook == nil { await look.value }
@@ -932,10 +948,13 @@ struct NovelReaderScreen: View {
                 detail = value
                 marker = value.marker
                 attachAudio()
-                // With the audiobook playing, open the chapter being read aloud.
-                if follower.active, let spoken = follower.audioChapter, value.chapters.contains(where: { $0.index == spoken }) {
+                // With the audiobook playing (or heard since the volume was last read), open the
+                // chapter being read aloud.
+                if follower.active, media.opensAtAudio(bookId, value.marker), let spoken = follower.audioChapter,
+                   value.chapters.contains(where: { $0.index == spoken }) {
                     await open(spoken, fraction: 0)
                 } else {
+                    if follower.active { follow = false; followOnPlay = true }
                     let start = media.startPosition(bookId, value)
                     await open(start.chapter, fraction: start.offset, initial: true)
                 }
@@ -955,6 +974,7 @@ struct NovelReaderScreen: View {
             if phase == .background { save(force: true) }
         }
         .onDisappear {
+            opening?.cancel()
             save(force: true); player.embeddedControls = max(0, player.embeddedControls - 1)
             observeReading(); media.app.activity.stop(kind: "light_novel", item: bookId)
             textSelection.forgetActions()  // its closures hold this screen's state
@@ -1004,10 +1024,25 @@ struct NovelReaderScreen: View {
                 let next = detail.chapters[position + 1]
                 Button { follow = false; Task { await open(next.index, fraction: 0) } } label: { Label("Next chapter", systemImage: "chevron.right") }
                     .buttonStyle(.borderedProminent)
+            } else if finished {
+                Label("Finished", systemImage: "checkmark.circle").foregroundStyle(.secondary)
             } else {
                 Button("Finish volume") { finishedPrompt = true }.buttonStyle(.borderedProminent)
             }
         }.padding(.top, 24).padding(.bottom, 40)
+    }
+
+    /// Finished in this reader, or known so from the list.
+    private var finished: Bool { finishedHere || media.novels.first { $0.id == bookId }?.finished ?? detail?.finished ?? false }
+
+    /// The place at the volume's end, and Finished (kept here until the Mac has them).
+    private func finishVolume() {
+        finishedHere = true
+        let chapter = chapterIndex ?? 0
+        Task {
+            await media.saveNovelPosition(bookId, chapter: chapter, offset: 1)
+            await media.finishNovel(bookId, chapter: chapter, offset: 1)
+        }
     }
 
     private func attachAudio() {
@@ -1033,7 +1068,9 @@ struct NovelReaderScreen: View {
     /// Plays the linked audiobook from a reader position; the reader then follows the audio.
     private func listen(paragraph number: Int, utf16: Int) {
         guard let book = audioBook else {
-            listenProblem = "The linked audiobook is not in the \(PudgeTheme.device) library yet. Open Audiobooks and refresh."; return
+            listenProblem = audioBookOnMac.map { "Download “\($0.title)” to the \(PudgeTheme.device) first." }
+                ?? "The linked audiobook is not in the \(PudgeTheme.device) library yet. Open Audiobooks and refresh."
+            return
         }
         guard (try? media.app.store.ready(book)) == true else {
             listenProblem = "Download “\(book.title)” to the \(PudgeTheme.device) first."; return
@@ -1058,15 +1095,22 @@ struct NovelReaderScreen: View {
     /// `initial`: the place the volume opens at (saving it again is not news); `target`: the
     /// paragraph to show instead of the fraction's.
     private func open(_ index: Int, fraction: Double, initial: Bool = false, paragraph target: Int? = nil) async {
+        opening?.cancel()
         save(force: true)
         textSelection.clear()  // its places are this chapter's paragraphs
         chapterIndex = index; chapter = nil; failure = nil; tracker.visible = []; tracker.lastSaved = Date(); revealed = []; spokenLine = nil
         markerShown = false; markerLine = nil
         follower.chapter = nil
+        let load = Task { await self.load(index, fraction: fraction, initial: initial, paragraph: target) }
+        opening = load
+        await load.value
+    }
+
+    private func load(_ index: Int, fraction: Double, initial: Bool, paragraph target: Int?) async {
         do {
             var restored = false
             try await media.chapter(bookId, index: index) { value in
-                guard chapterIndex == index else { return }  // the reader moved to another chapter
+                guard !Task.isCancelled, chapterIndex == index else { return }  // the reader moved to another chapter
                 chapter = value
                 follower.chapter = value
                 if !restored && !(follow && follower.active) {
@@ -1076,11 +1120,11 @@ struct NovelReaderScreen: View {
                     if initial { tracker.opened = OpenedPlace(chapter: index, position: Double(paragraph), tolerance: 2) }
                 }
             }
-        } catch { if chapterIndex == index && chapter == nil { failure = error.localizedDescription } }
+        } catch { if !Task.isCancelled && chapterIndex == index && chapter == nil { failure = error.localizedDescription } }
         // Fresh Jiten states (the chapter's parse cache keeps the states of its parse time).
-        guard chapterIndex == index, let tokens = chapter?.paragraphs.flatMap(\.tokens), !tokens.isEmpty else { return }
+        guard !Task.isCancelled, chapterIndex == index, let tokens = chapter?.paragraphs.flatMap(\.tokens), !tokens.isEmpty else { return }
         let states = await media.liveStates(tokens)
-        guard chapterIndex == index, !states.isEmpty, var value = chapter else { return }
+        guard !Task.isCancelled, chapterIndex == index, !states.isEmpty, var value = chapter else { return }
         for row in value.paragraphs.indices { value.paragraphs[row].tokens = value.paragraphs[row].tokens.updating(states) }
         chapter = value
         follower.chapter = value
@@ -1109,6 +1153,7 @@ struct NovelReaderScreen: View {
             if !moved { return }
         }
         tracker.lastSaved = Date()
+        if !follower.playing { media.readByEye[bookId] = Date().timeIntervalSince1970 }
         let fraction = chapter.fraction(atParagraph: top)
         // The Mac moves the read marker by the paragraph at the top (forward only, far enough).
         Task { updateMarker(await media.saveNovelPosition(bookId, chapter: index, offset: fraction, paragraph: top)) }

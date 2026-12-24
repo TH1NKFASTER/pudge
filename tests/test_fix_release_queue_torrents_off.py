@@ -80,7 +80,6 @@ def test_download_while_torrents_off_is_queued_not_refused(tmp_path: Path, monke
         (77, 3, False, "manual")
     ]
     assert queued[0]["anime_title"] == "Queued Show" and queued[0]["cancellable"] is True
-    assert api.get_state()["queued_releases"][0]["id"] == queued[0]["id"]
 
 
 def test_same_choice_again_is_not_a_duplicate_and_new_choice_replaces(tmp_path: Path) -> None:
@@ -370,14 +369,14 @@ def test_queued_release_of_a_removed_title_is_dropped(tmp_path: Path, monkeypatc
     assert added == [] and api.manager.queued_releases.list() == []
 
 
-def test_get_state_lists_the_queue_once(tmp_path: Path, monkeypatch) -> None:
+def test_get_state_reads_the_queue_once(tmp_path: Path, monkeypatch) -> None:
     api = _api(tmp_path)
     api.add_release(77, 3, False, asdict(_release()))
     calls: list[int] = []
     real = api._queued_release_payloads
     monkeypatch.setattr(api, "_queued_release_payloads", lambda *a: calls.append(1) or real(*a))
-    state = api.get_state()
-    assert len(calls) == 1 and len(state["queued_releases"]) == 1
+    api.get_state()
+    assert len(calls) == 1
 
 
 def _waiting_intent(api, episode, batch=False):

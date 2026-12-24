@@ -270,16 +270,20 @@ def _prepare(tmp_path: Path, monkeypatch, *, text_accepted: bool):
     synced: list[str] = []
     monkeypatch.setattr(
         cli,
-        "_sync_one",
+        "_align_image",
         lambda _video, subtitle, *a, **k: (
             synced.append(subtitle.name) or (subtitle, {"sync_was_successful": True})
         ),
     )
-    monkeypatch.setattr(
-        cli,
-        "subtitle_quality_accepted",
-        lambda *a, **k: (True, "") if text_accepted else (False, "low_confidence"),
-    )
+
+    def align(_video, candidates, *_a, **_k):
+        synced.extend(candidate.name for candidate in candidates)
+        if text_accepted:
+            return candidates[0], candidates[0].path, {"sync_was_successful": True}
+        rejected = {"candidate_quality_accepted": False, "candidate_quality_reason": "low_confidence"}
+        return None, None, rejected
+
+    monkeypatch.setattr(cli, "optimize_candidates", align)
     converted: list[Path] = []
     monkeypatch.setattr(
         cli,

@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .fsutil import atomic_write_text
+from .logging_utils import log_ignored
 
 TTL_SECONDS = 6 * 3600.0
 PARTIAL_TTL_SECONDS = 600.0
@@ -115,6 +116,7 @@ class FinalSequelCache:
             try:
                 status = self._status_of(int(sequel["media_id"]))
             except Exception:  # noqa: BLE001 - unknown: keep the answer
+                log_ignored()
                 status = None
             if (
                 status is not None
@@ -252,5 +254,6 @@ def ends_title(db: Any, media_id: Any, episode: Any) -> bool:
     try:
         value = finale(db, int(media_id or 0), int(episode or 0))
     except Exception:  # noqa: BLE001 - only a warm-up
+        log_ignored()
         return False
     return value is not None and not value.get("prompted")

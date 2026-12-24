@@ -127,7 +127,11 @@ def test_storage_poll_recomputes_real_usage_after_cache_expires(tmp_path, monkey
     now[0] += 60
     # An expired status is answered at once and checked again in the background (the walk
     # used to run inside a Home build); the next answer has the real usage.
+    answered = threading.Event()
+    walk = manager.storage_status
+    monkeypatch.setattr(manager, "storage_status", lambda: (answered.wait(5), walk())[1])
     assert api._storage_payload(refresh=False)["used_bytes"] == 0
+    answered.set()
     api._storage_check_thread.join(5)
     assert api._storage_payload(refresh=False)["used_bytes"] == 1234
 

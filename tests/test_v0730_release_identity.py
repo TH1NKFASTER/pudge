@@ -1,5 +1,7 @@
 from dataclasses import replace
 
+from pathlib import Path
+
 import pytest
 
 from pudge import episode_numbering as en
@@ -337,7 +339,7 @@ def test_other_feeds_reject_previous_stage_release(tmp_path, provider):
     assert ranked == []
 
 
-def test_identity_repair_is_dry_run_conflict_checked_and_persistent(tmp_path):
+def test_identity_repair_is_dry_run_conflict_checked_and_persistent(tmp_path, monkeypatch):
     manager = manager_for(tmp_path)
     anime, _graph = stage_fixture(manager)
     anime = replace(anime, progress=1)
@@ -387,7 +389,12 @@ def test_identity_repair_is_dry_run_conflict_checked_and_persistent(tmp_path):
     )
     assert plan["conflicts"] == []
     assert manager.db.episode_by_path(video).media_episode == 2
-    manager.db.apply_episode_identity_repair(plan)
+    hashed = []
+    with monkeypatch.context() as patch:
+        real = Path.open
+        patch.setattr(Path, "open", lambda self, *a, **k: hashed.append(self.name) or real(self, *a, **k))
+        manager.db.apply_episode_identity_repair(plan)
+    assert hashed.count(video.name) == 1  # before the write lock, not under it again
     corrected = manager.db.episode_by_path(video)
     assert (
         corrected.media_episode,

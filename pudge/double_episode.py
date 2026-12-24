@@ -32,6 +32,7 @@ from typing import Any, Callable, Sequence
 
 from . import audio_timeline
 from .subtitle_formats import parse_srt, write_srt
+from .logging_utils import log_ignored
 
 PART_A_TAIL = 240.0
 TAIL_MAX = 150.0
@@ -86,6 +87,7 @@ def cut_audio_part(
         _index, details = _select_japanese_audio_stream(video, probe)
         position = max(0, int((details or {}).get("audio_position") or 0))
     except Exception:  # noqa: BLE001 - no stream list: the first track, as before
+        log_ignored()
         position = 0
     delay = audio_timeline.audio_delay(video, probe, position=position)
     base = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]

@@ -3,6 +3,8 @@ from __future__ import annotations
 import os
 import sys
 
+from .logging_utils import log_ignored
+
 
 def python_executable() -> str:
     """Return the external Python used for CLI worker subprocesses.
@@ -58,4 +60,5 @@ def mac_app_instances() -> list[dict[str, object]]:
             )
         return result
     except Exception:  # noqa: BLE001 - diagnostics must not prevent an archive export
+        log_ignored()
         return []

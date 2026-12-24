@@ -29,6 +29,7 @@ from .archive_limits import (
     IMAGE_MEMBER_LIMIT,
     ArchiveBudget,
     ArchiveTooLargeError,
+    open_archive,
     read_member,
 )
 from .branding import DATA_DIR
@@ -65,6 +66,7 @@ from .manga_ocr_artifact import (
 from .process_priority import background_environment
 from .runtime import worker_environment
 from .work_scheduler import WorkPriority
+from .logging_utils import log_ignored
 
 # A page over Pillow's pixel limit raises DecompressionBombError (not an OSError);
 # one such page used to break the whole manga library. The warning is listed for
@@ -83,17 +85,16 @@ _READABLE_ZIP_METHODS = {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}
 
 
 def read_page_member(archive: Any, name: str, *, budget: ArchiveBudget | None = None) -> bytes:
-    """One page's bytes; a password-protected or unreadably compressed page is a ValueError.
+    """One page's bytes; a password-protected page is a ValueError, as one compressed in a way
+    ``read_member`` refuses is.
 
-    zipfile raises RuntimeError ("password required") or NotImplementedError for
-    them, which no reader path caught: one such CBZ broke the whole Manga tab.
+    zipfile raises RuntimeError ("password required"; NotImplementedError, one of its kinds, for
+    strong encryption), which no reader path caught: one such CBZ broke the whole Manga tab.
     """
     try:
         return read_member(archive, name, budget=budget, limit=IMAGE_MEMBER_LIMIT)
     except RuntimeError as exc:
         raise ValueError(err("manga.archiveEncrypted")) from exc
-    except NotImplementedError as exc:
-        raise ValueError(err("manga.archiveUnsupportedCompression")) from exc
 
 
 _IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"}
@@ -606,7 +607,7 @@ class MangaService:
     @staticmethod
     def _open_book(path: Path) -> Any:
         """A volume's pages: its CBZ/ZIP archive, or its image folder read in place."""
-        return _FolderPages(path) if Path(path).is_dir() else zipfile.ZipFile(path)
+        return _FolderPages(path) if Path(path).is_dir() else open_archive(path)
 
     @staticmethod
     def _source_fingerprint(path: Path, pages: list[str], *, as_path: Path | None = None) -> str:
@@ -666,7 +667,7 @@ class MangaService:
             if cached is not None and cached[0] == signature:
                 _PAGE_LIST_CACHE.move_to_end(key)
                 return list(cached[1])
-        with zipfile.ZipFile(path) as archive:
+        with open_archive(path) as archive:
             pages = [
                 name
                 for name in archive.namelist()
@@ -845,7 +846,7 @@ class MangaService:
     def _check_pages_readable(path: Path, pages: list[str]) -> None:
         """Refuse a CBZ whose pages are password-protected or use a compression zipfile cannot read."""
         try:
-            with zipfile.ZipFile(path) as archive:
+            with open_archive(path) as archive:
                 infos = [archive.getinfo(name) for name in pages]
         except (KeyError, zipfile.BadZipFile) as exc:
             raise ValueError(err("manga.archiveNoPages")) from exc
@@ -930,22 +931,26 @@ class MangaService:
             legacy, junk_only = [], False
         if junk_only:
             return self._drop_junk_pages(row, pages, fingerprint, legacy)
+        return self._take_changed_pages(row, len(pages), fingerprint)
+
+    def _take_changed_pages(self, row: Any, count: int, fingerprint: str) -> Any:
+        """Other pages than those imported: their number, and OCR of the new ones only."""
         book_id = int(row["id"])
         with self._ocr_publish_lock(book_id):
             with self.db.connect() as conn:
-                count = len(pages)
                 conn.execute(
                     "UPDATE manga_books SET page_count=?,source_fingerprint=?,position=MIN(position,?),"
                     "read_pages=MIN(read_pages,?) WHERE id=?",
                     (count, fingerprint, count - 1, count, book_id),
                 )
                 self._forget_ocr_in_conn(conn, book_id)
-            self._delete_ocr_artifacts(previous)
-        _LOGGER.info("EVENT manga.folder_changed book_id=%s pages=%s path=%s", book_id, len(pages), path)
+            self._delete_ocr_artifacts(str(row["source_fingerprint"] or ""))
+        _LOGGER.info("EVENT manga.pages_changed book_id=%s pages=%s path=%s", book_id, count, row["path"])
         return self._book(book_id)
 
     def _refresh_archive_pages(self, row: Any) -> Any:
-        """A CBZ imported while its ``__MACOSX/`` entries counted as pages (checked once per launch)."""
+        """A CBZ imported while its ``__MACOSX/`` entries counted as pages, or one that another file
+        with a different number of pages has replaced since (checked once per launch and file)."""
         path = Path(str(row["path"] or ""))
         checked = self.__dict__.setdefault("_archive_checked", {})
         try:
@@ -958,12 +963,17 @@ class MangaService:
             checked[int(row["id"])] = marker
             legacy = self._pages(path, include_junk=True)
             pages = [name for name in legacy if not junk_member(name)]
-            if not pages or not self._junk_layout(row, path, pages, legacy):
+            junk_only = bool(pages) and self._junk_layout(row, path, pages, legacy)
+            if not pages or (not junk_only and len(pages) == int(row["page_count"] or 0)):
                 return row
             fingerprint = self._source_fingerprint(path, pages)
         except (OSError, ValueError, zipfile.BadZipFile):
             return row
-        updated = self._drop_junk_pages(row, pages, fingerprint, legacy)
+        updated = (
+            self._drop_junk_pages(row, pages, fingerprint, legacy)
+            if junk_only
+            else self._take_changed_pages(row, len(pages), fingerprint)
+        )
         stat = path.stat()
         checked[int(row["id"])] = (str(path), stat.st_size, stat.st_mtime_ns, fingerprint)
         return updated
@@ -1277,7 +1287,7 @@ class MangaService:
             if not copy.is_file():
                 # The copy itself is gone: its name digest already proves the files.
                 return bool(names) and int(page_count) == len(names)
-            with zipfile.ZipFile(copy) as archive:
+            with open_archive(copy) as archive:
                 members = self._pages(copy)
                 packed = [archive.getinfo(name).file_size for name in members]
         except (OSError, ValueError, KeyError, zipfile.BadZipFile):
@@ -2220,15 +2230,30 @@ class MangaService:
             data = read_page_member(archive, page_name)
         return data, mimetypes.guess_type(page_name)[0] or "image/jpeg"
 
-    def set_position(self, book_id: int, page_index: int) -> None:
+    def set_position(self, book_id: int, page_index: int, *, read_at: float | None = None) -> bool:
+        """``read_at``: when a phone read there (it may send it later). A page behind one stored
+        after that is not saved (False); the time is kept as for a light novel (set_position)."""
+        page = max(0, int(page_index))
         with self.db.connect() as conn:
             now = time.time()
+            at = now
+            if read_at is not None:
+                # The check and the write are one step: a page saved between them was replaced.
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT position,position_updated_at FROM manga_books WHERE id=?", (int(book_id),)
+                ).fetchone()
+                stored = float(row["position_updated_at"] or 0.0) if row is not None else 0.0
+                if row is not None and stored > float(read_at) and page < int(row["position"] or 0):
+                    return False
+                at = max(stored + 0.001, min(float(read_at), now))
             # Never past the last page (a phone's older package may count more pages).
             conn.execute(
                 "UPDATE manga_books SET position=CASE WHEN page_count>0 THEN MIN(?,page_count-1) ELSE ? END,"
                 "position_updated_at=?,updated_at=? WHERE id=?",
-                (max(0, int(page_index)), max(0, int(page_index)), now, now, int(book_id)),
+                (page, page, at, now, int(book_id)),
             )
+        return True
 
     def page_from_junk_listing(self, book_id: int, page_index: int) -> int:
         """A page number an older listing counted, with junk pages, in today's pages.
@@ -2888,6 +2913,7 @@ class MangaService:
         try:
             fixes = self._series_ocr_fixes(int(book_id))
         except Exception:  # noqa: BLE001 - fixes are an optional improvement
+            log_ignored()
             fixes = {}
         if fixes:
             regions = [fix_lexicon_region(region, fixes) for region in regions]
@@ -2913,6 +2939,7 @@ class MangaService:
             try:
                 alias(text, raw)
             except Exception:  # noqa: BLE001 - the text is then parsed when it is looked up
+                log_ignored()
                 continue
 
     def _cached_ocr_payload(

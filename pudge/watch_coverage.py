@@ -18,6 +18,8 @@ import time
 from pathlib import Path
 from typing import Any, Iterable
 
+from .logging_utils import log_ignored
+
 STATE_PREFIX = "watch_intervals:v1:"
 # More parts than this keeps the longest ones (never credits a gap that was not watched).
 MAX_INTERVALS = 200
@@ -194,7 +196,7 @@ def _prune(db: Any, now: float) -> None:
                 (*state_prefix_bounds(STATE_PREFIX), now - EXPIRE_SECONDS),
             )
     except Exception:  # noqa: BLE001 - housekeeping only
-        pass
+        log_ignored()
 
 
 def coverage(db: Any, video_path: str | Path) -> float:
@@ -206,7 +208,7 @@ def clear(db: Any, video_path: str | Path) -> None:
     try:
         db.delete_state(_key(video_path))
     except Exception:  # noqa: BLE001 - never blocks counting
-        pass
+        log_ignored()
 
 
 def reaches_end(position: float, intervals: Iterable[Interval], duration: float) -> bool:

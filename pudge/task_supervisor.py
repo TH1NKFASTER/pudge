@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
@@ -33,7 +32,7 @@ class TaskStartResult:
 
 
 class TaskSupervisor:
-    """Own background thread/process lifetime for one application instance."""
+    """Own the background threads of one application instance."""
 
     def __init__(self, *, logger: Any = None) -> None:
         self.logger = logger
@@ -43,7 +42,6 @@ class TaskSupervisor:
         # be finishing one bounded unit after the new task becomes active. Keep
         # those instances owned until their thread actually exits.
         self._retiring_tasks: dict[int, ManagedTask] = {}
-        self._processes: dict[str, subprocess.Popen[Any]] = {}
         self._closed = False
         self._suspended = False
 
@@ -144,14 +142,9 @@ class TaskSupervisor:
                 )
                 if task is not None
             ]
-            process = self._processes.get(task_name)
-            if not tasks and process is None:
-                return False
             for task in tasks:
                 task.cancel_event.set()
-            if process is not None and process.poll() is None:
-                process.terminate()
-            return True
+            return bool(tasks)
 
     def status(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -189,16 +182,8 @@ class TaskSupervisor:
                 for task in list(self._tasks.values()) + list(self._retiring_tasks.values())
                 if task.running
             ]
-            processes = [
-                (name, process) for name, process in self._processes.items() if process.poll() is None
-            ]
             for task in tasks:
                 task.cancel_event.set()
-            for _name, process in processes:
-                try:
-                    process.terminate()
-                except OSError:
-                    pass
 
         deadline = time.monotonic() + max(0.0, float(timeout))
         for task in tasks:
@@ -206,29 +191,8 @@ class TaskSupervisor:
                 continue
             task.thread.join(max(0.0, deadline - time.monotonic()))
 
-        for _name, process in processes:
-            if process.poll() is not None:
-                continue
-            remaining = max(0.0, deadline - time.monotonic())
-            try:
-                process.wait(timeout=remaining)
-            except subprocess.TimeoutExpired:
-                try:
-                    process.kill()
-                    process.wait(timeout=1.0)
-                except (OSError, subprocess.TimeoutExpired):
-                    pass
-
-        lingering: list[str] = []
         with self._lock:
-            for task in tasks:
-                if task.running and task.name not in lingering:
-                    lingering.append(task.name)
-            for name, process in processes:
-                process_name = f"process:{name}"
-                if process.poll() is None and process_name not in lingering:
-                    lingering.append(process_name)
-        return lingering
+            return list(dict.fromkeys(task.name for task in tasks if task.running))
 
     def quiesce(self, *, timeout: float = 5.0) -> list[str]:
         self.suspend()

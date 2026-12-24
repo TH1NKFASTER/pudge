@@ -139,6 +139,23 @@ final class PlaybackBufferTests: XCTestCase {
         source.stop()
     }
 
+    func testACopyIsWatchedWhileAPlayerOfItIsOpen() {
+        let share = PartialFileShare()
+        func player() -> StreamBlockSource {
+            StreamBlockSource(key: "sha", fileSize: 50, durationMs: nil, cache: nil, blockSize: 10, local: share) { StreamCacheTests.bytes($0) }
+        }
+        XCTAssertFalse(share.watched("sha"))
+        let first = player(), second = player()
+        XCTAssertTrue(share.watched("sha")); XCTAssertFalse(share.watched("other"))
+        first.stop(); first.stop()
+        XCTAssertTrue(share.watched("sha"), "the other one is still open")
+        second.stop()
+        XCTAssertFalse(share.watched("sha"))
+        // One that went without being closed does not count for good.
+        do { _ = player() }
+        XCTAssertFalse(share.watched("sha"))
+    }
+
     func testTheBarCountsTheDownloadedPartAndTheCachedBlocks() throws {
         let share = PartialFileShare()
         let url = try file(0...49)

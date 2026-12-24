@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TESTS = ROOT / "tests"
 
 POLICY_TESTS = {
+    "test_fix_ignored_errors_log.py": "no handler of any exception anywhere is silent",
     "test_fix_ios_finished_anime_no_card.py": "iPhone app (Swift) runs only in Xcode on the Mac",
     "test_fix_finale2_ios_guards.py": "iPhone/iPad finale sheet (Swift) runs only in Xcode on the Mac",
     "test_fix_seqpre_ios_guards.py": "iPhone/iPad finale sheet (Swift) runs only in Xcode on the Mac",
@@ -30,8 +31,14 @@ POLICY_TESTS = {
     "test_fix_ios_player_orientation_guards.py": "iPhone app (Swift) runs only in Xcode on the Mac",
     "test_fix_ios_gate_cards_and_upright_player.py": "iPhone review cards and video player (Swift) run only in Xcode on the Mac",
     "test_fix_ios_audiobook_chapter_fill.py": "iPhone audiobook screen (Swift) runs only in Xcode on the Mac",
+    "test_fix_ios_audiobook_volume.py": "iPhone audiobook player volume (Swift) runs only in Xcode on the Mac",
+    "test_fix_ios_audiobook_skip_and_session.py": "iPhone audiobook skips and audio session (Swift) run only in Xcode on the Mac",
     "test_fix_iphone_library_import.py": "iPhone EPUB/CBZ picker (Swift) runs only in Xcode on the Mac",
     "test_fix_iphone_direct_study.py": "iPhone/iPad study without the Mac (Swift) runs only in Xcode / swift test on the Mac",
+    "test_fix_ios_audiobook_past_the_router.py": "iPhone audiobook downloads (Swift) run only in Xcode on the Mac",
+    "test_fix_ios_audiobook_one_download_button.py": "iPhone audiobook library (Swift) runs only in Xcode on the Mac",
+    "test_fix_ios_volumes_go_on_while_pudge_is_away.py": "iPhone downloads (Swift) run only in Xcode on the Mac",
+    "test_fix_iphone_deck_adds.py": "iPhone/iPad deck adds without the Mac and word colours (Swift) run only in Xcode / swift test on the Mac",
     "test_fix_iphone_mac_study_key.py": "iPhone/iPad copy of the Mac's study key (Swift) runs only in Xcode on the Mac",
     "test_fix_ios_gate_grades_in_background.py": "iPhone/iPad review cards before an episode (Swift) run only in Xcode on the Mac",
     "test_fix_ios_word_panel_fits_landscape.py": "iPhone/iPad word card panel (Swift) runs only in Xcode on the Mac",
@@ -50,6 +57,7 @@ POLICY_TESTS = {
     "test_fix_ci_runner_images.py": "the workflow files are GitHub configuration; their runner labels are checked here",
     "test_fix_ios_watched_elsewhere_cleanup.py": "iPhone/iPad watched cleanup (Swift) runs only in Xcode / swift test on the Mac",
     "test_fix_ios_follow_keeps_the_line_off_the_edges.py": "iPhone/iPad read-along scrolling (Swift) runs only in Xcode / swift test on the Mac",
+    "test_fix_ios_audiobook_as_on_the_mac.py": "iPhone audiobook player and reader (Swift) run only in Xcode / swift test on the Mac",
     "test_fix_card_states_fit.py": "iPhone/iPad card states and job phases (Swift) run only in Xcode / swift test on the Mac",
     "test_fix_ios_headphones_follow_what_is_open.py": "iPhone/iPad Now Playing and remote commands (Swift) run only in Xcode / swift test on the Mac",
     "test_fix_ios_no_xcode_warnings.py": "the iPhone app (Swift) builds without warnings of its own; it builds only in Xcode on the Mac",

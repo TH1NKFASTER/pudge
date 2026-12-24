@@ -9,11 +9,17 @@ import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
-from ..alignment_guard import music_only
 from ..subtitle_formats import parse_srt, write_srt
+from .line_clocks import HIT_SECONDS, binomial_tail, clock_of_its_lines, cuts_by_lines, line_fits
+from .line_clocks import hit_counts as _onset_hit_counts
+from .line_clocks import is_song_text as _is_song_text
+from .line_clocks import music_mark_only as _music_mark_only
+from .line_clocks import nearest_distance as _nearest_distance
+from .line_clocks import nearest_residuals as _nearest_residuals
 
-_ALGORITHM_VERSION = "timeline-v6.29-short-clocks-edge-hints"
+_ALGORITHM_VERSION = "timeline-v6.30-cuts-by-lines"
 _GRID_SECONDS = 0.5
 _COARSE_OFFSET_STEP = 1.0
 _FINE_OFFSET_STEP = 0.25
@@ -1296,21 +1302,6 @@ def _segments(path: list[_WindowMatch]) -> list[dict[str, object]]:
     return result
 
 
-def _nearest_distance(values: list[float], target: float) -> float:
-    count = len(values)
-    if not count:
-        return 999.0
-    index = bisect.bisect_left(values, target)
-    if index >= count:
-        return abs(values[index - 1] - target)
-    after = abs(values[index] - target)
-    if index:
-        before = abs(values[index - 1] - target)
-        if before < after:
-            return before
-    return after
-
-
 def _refine_boundary(
     source_onsets: list[float],
     reference_onsets: list[float],
@@ -1805,32 +1796,6 @@ def _bridged_singleton_tail_contradicted(
 
 
 _TAIL_CUE_TOLERANCE = 0.6
-_SONG_MARKS = ("\u266a", "\u266b", "\u266c")  # ♪ ♫ ♬
-
-
-def _is_song_text(text: str) -> bool:
-    return any(mark in str(text or "") for mark in _SONG_MARKS)
-
-
-def _music_mark_only(text: str) -> bool:
-    """A music mark with no words (``♪～``, ``♬～``): no line to time against."""
-    return music_only(text) and _is_song_text(text)
-
-
-def _cue_fit_values(
-    onsets: list[float],
-    reference_onsets: list[float],
-    offset: float,
-    tolerance: float = _TAIL_CUE_TOLERANCE,
-) -> list[float]:
-    """How precisely each line starts on a reference line at ``offset``: 1 exact, 0 at ``tolerance``.
-
-    A wrong clock in a dense scene still lands near some line, but rarely as close as the
-    right clock does.
-    """
-    return [
-        max(0.0, 1.0 - _nearest_distance(reference_onsets, onset + offset) / tolerance) for onset in onsets
-    ]
 
 
 def _tail_cue_evidence(
@@ -1882,7 +1847,9 @@ def _tail_cue_evidence(
     def fits(offset: float) -> list[float]:
         return [
             weight * value
-            for value, weight in zip(_cue_fit_values(region, reference_onsets, offset), weights)
+            for value, weight in zip(
+                line_fits(region, reference_onsets, offset, _TAIL_CUE_TOLERANCE), weights
+            )
         ]
 
     kept_sums = prefix(fits(kept_offset))
@@ -4072,7 +4039,7 @@ def _cold_start_from_hint(
 # of lines whose clock puts few of them on reference starts moves to a clock one of the
 # nearby windows proposed when that clock puts clearly more of them there than the current
 # one and than clocks 2-10 s beside it (the local chance level), and the lines stay in order.
-_SHORT_CLOCK_TOLERANCE = 0.3
+_SHORT_CLOCK_TOLERANCE = HIT_SECONDS
 _SHORT_CLOCK_CURRENT_STEPS = 6
 _SHORT_CLOCK_EXTEND_IDLE_LINES = 2
 _SHORT_CLOCK_MIN_LINES = 6
@@ -4098,23 +4065,6 @@ def _onset_hits(reference_onsets: list[float], target: float, tolerance: float) 
     if position < len(reference_onsets) and abs(reference_onsets[position] - target) <= tolerance:
         return True
     return position > 0 and abs(reference_onsets[position - 1] - target) <= tolerance
-
-
-def _onset_hit_counts(onsets: list[float], clocks: list[float], reference_onsets: list[float]) -> list[int]:
-    """For each of ``clocks``: how many ``onsets`` it puts on a reference start (``_onset_hits``
-    with ``_SHORT_CLOCK_TOLERANCE`` for every pair at once: the same sums and comparisons, so
-    the same counts). The short-clock search tried the 41 clocks of every proposal one line
-    at a time (~1.5 s of a timeline alignment)."""
-    import numpy as np
-
-    reference = np.asarray(reference_onsets, dtype=np.float64)
-    targets = np.asarray(onsets, dtype=np.float64)[:, None] + np.asarray(clocks, dtype=np.float64)[None, :]
-    position = np.searchsorted(reference, targets, side="left")
-    size = int(reference.size)
-    after = np.abs(reference[np.minimum(position, size - 1)] - targets) <= _SHORT_CLOCK_TOLERANCE
-    before = np.abs(reference[np.maximum(position - 1, 0)] - targets) <= _SHORT_CLOCK_TOLERANCE
-    hits = ((position < size) & after) | ((position > 0) & before)
-    return [int(value) for value in hits.sum(axis=0)]
 
 
 def _short_clock_runs(
@@ -4212,10 +4162,7 @@ def _short_clock_runs(
             margin = hits - max(hits_now, control)
             # So many hits by chance, at the chance rate here or in the file, in any of the
             # clocks tried: far below one in a hundred.
-            rate = min(0.95, max(chance, control / size))
-            tail = sum(
-                math.comb(size, k) * rate**k * (1.0 - rate) ** (size - k) for k in range(hits, size + 1)
-            )
+            tail = binomial_tail(size, hits, max(chance, control / size))
             if tail * len(proposals) > _SHORT_CLOCK_ALPHA:
                 continue
             if (
@@ -4638,6 +4585,42 @@ def _split_two_plateau_segments(
     return segments, boundaries, diagnostics
 
 
+def _segment_lines(
+    source_cues: list[tuple[float, float, str]] | None, source_onsets: list[float], start: float, end: float
+) -> list[tuple[float, float]]:
+    """(start, end) of the lines a clock covers."""
+    if not source_cues:
+        return [(onset, onset) for onset in source_onsets if start <= onset < end]
+    return [
+        (float(cue_start), float(cue_end))
+        for cue_start, cue_end, _text in source_cues
+        if start <= float(cue_start) < end and float(cue_end) > float(cue_start)
+    ]
+
+
+def _move_to_its_lines(
+    index: int,
+    offset: float,
+    lines: list[tuple[float, float]],
+    reference_onsets: list[float],
+    reference_ends: list[float] | None,
+) -> dict[str, Any] | None:
+    """The diagnostics row of a clock that its own lines put elsewhere (``clock_of_its_lines``)."""
+    own = clock_of_its_lines(lines, reference_onsets, reference_ends, offset)
+    if own is None:
+        return None
+    return {
+        "segment": index,
+        "offset_seconds": round(offset, 3),
+        "tuned_offset_seconds": own["offset_seconds"],
+        "cues": own["lines"],
+        "within_0_3_before": own["hits_before"],
+        "within_0_3_after": own["hits"],
+        "within_0_3_by_chance": own["hits_control"],
+        "applied": True,
+    }
+
+
 def _fine_tune_segment_offsets(
     segments: list[dict[str, object]],
     boundaries: list[float],
@@ -4653,7 +4636,9 @@ def _fine_tune_segment_offsets(
     median of a few windows: FX Senshi Kurumi-chan E03's last six minutes got +2.0 s from
     windows of +1.25/+2/+1/+2 while its cues matched the reference best at about +1.4 s,
     so every line there came half a second to a second late. A segment moves only when
-    many of its cues agree, by at most a second, and only when they then fit better.
+    many of its cues agree, by at most a second, and only when they then fit better. First
+    asked is the clock that clearly more of its lines start on (``clock_of_its_lines``): the
+    nearest lines pull a clock half a second off only part of the way.
     """
     tuned: list[dict[str, object]] = []
     diagnostics: list[dict[str, object]] = []
@@ -4673,18 +4658,38 @@ def _fine_tune_segment_offsets(
                 values.append(delta)
         return values
 
-    for index, segment in enumerate(segments):
-        start = boundaries[index - 1] if index > 0 else float("-inf")
-        end = boundaries[index] if index < len(boundaries) else float("inf")
-        offset = float(segment["offset_seconds"])
+    def precise_sees(start: float, end: float, offset: float, candidate: float) -> bool:
+        """Whether the precise pass below places the clock there by itself, from starts and ends.
+
+        Its lines within 0.5 s of the old clock agree with the move (Ansatsu Kyoushitsu E19,
+        Netflix: 0.0 -> -0.41 s there, -0.5 s here from the starts alone, 1.0 -> 0.84 of the
+        windows within 0.3 s). It moves a clock only when line ends vote too; where too few ends
+        sit near the reference's (Yojouhan Shinwa Taikei E10, Netflix CC on the BD's English
+        track: 28 ends, 231 starts 0.5 s off with 34 -> 185 within 0.3 s), it cannot, and the
+        clock stayed half a second off for the whole episode.
+        """
+        votes = residuals(start, end, offset, _PRECISE_RESIDUAL_LIMIT)
+        if (
+            len(votes) < _PRECISE_MIN_LINES
+            or abs(statistics.median(votes) - (candidate - offset)) > _FINE_TUNE_PRECISE_AGREEMENT
+        ):
+            return False
+        if source_cues is None or reference_ends is None:
+            return True
+        line_ends = sorted(
+            float(cue_end) for cue_start, cue_end, _text in source_cues if start <= cue_start < end
+        )
+        end_votes = _nearest_residuals(line_ends, reference_ends, offset, _PRECISE_RESIDUAL_LIMIT)
+        return len(end_votes) >= _PRECISE_MIN_END_LINES
+
+    def by_nearest_lines(index: int, start: float, end: float, offset: float) -> float:
+        """The clock moved by the median distance of its lines to the nearest reference line."""
         close = residuals(start, end, offset, 1.0)
         if len(close) < 12:
-            tuned.append(segment)
-            continue
+            return offset
         shift = float(statistics.median(close))
         if abs(shift) < 0.3:
-            tuned.append(segment)
-            continue
+            return offset
         candidate = round((offset + max(-1.0, min(1.0, shift))) * 20.0) / 20.0
         before = residuals(start, end, offset, 1.5)
         after = residuals(start, end, candidate, 1.5)
@@ -4708,24 +4713,7 @@ def _fine_tune_segment_offsets(
         # the error may lose up to one in twenty of them.
         tight_before = len(residuals(start, end, offset, _PRECISE_KEEP_TOLERANCE))
         tight_after = len(residuals(start, end, candidate, _PRECISE_KEEP_TOLERANCE))
-        # Only for a move the precise pass below cannot see: its lines within 0.5 s of the old
-        # clock point elsewhere. Where they agree with the move, that pass places the clock from
-        # starts and ends together (Ansatsu Kyoushitsu E19, Netflix: 0.0 -> -0.41 s there,
-        # -0.5 s here from the starts alone, 1.0 -> 0.84 of the windows within 0.3 s).
-        precise_votes = residuals(start, end, offset, _PRECISE_RESIDUAL_LIMIT)
-        precise_sees_it = len(precise_votes) >= _PRECISE_MIN_LINES and (
-            abs(statistics.median(precise_votes) - (candidate - offset)) <= _FINE_TUNE_PRECISE_AGREEMENT
-        )
-        # That pass moves a clock only when line ends vote too; where too few ends sit near
-        # the reference's (Yojouhan Shinwa Taikei E10, Netflix CC on the BD's English track:
-        # 28 ends, 231 starts 0.5 s off with 34 -> 185 within 0.3 s), it cannot, and the
-        # clock stayed half a second off for the whole episode.
-        if precise_sees_it and source_cues is not None and reference_ends is not None:
-            line_ends = sorted(
-                float(cue_end) for cue_start, cue_end, _text in source_cues if start <= cue_start < end
-            )
-            end_votes = _nearest_residuals(line_ends, reference_ends, offset, _PRECISE_RESIDUAL_LIMIT)
-            precise_sees_it = len(end_votes) >= _PRECISE_MIN_END_LINES
+        precise_sees_it = precise_sees(start, end, offset, candidate)
         if (
             len(close) >= _PRECISE_MIN_LINES
             and not precise_sees_it
@@ -4752,7 +4740,29 @@ def _fine_tune_segment_offsets(
                 "by_tight_lines": by_tight_lines,
             }
         )
-        tuned.append({**segment, "offset_seconds": candidate} if applied else segment)
+        return candidate if applied else offset
+
+    for index, segment in enumerate(segments):
+        start = boundaries[index - 1] if index > 0 else float("-inf")
+        end = boundaries[index] if index < len(boundaries) else float("inf")
+        offset = float(segment["offset_seconds"])
+        by_lines = _move_to_its_lines(
+            index,
+            offset,
+            _segment_lines(source_cues, source_onsets, start, end),
+            reference_onsets,
+            reference_ends,
+        )
+        if (
+            by_lines is not None
+            and abs(by_lines["tuned_offset_seconds"] - offset) >= 0.3
+            and not precise_sees(start, end, offset, by_lines["tuned_offset_seconds"])
+        ):
+            diagnostics.append({**by_lines, "pass": "own_lines"})
+            offset = by_lines["tuned_offset_seconds"]
+        else:
+            offset = by_nearest_lines(index, start, end, offset)
+        tuned.append({**segment, "offset_seconds": offset})
     return tuned, diagnostics
 
 
@@ -4822,23 +4832,6 @@ _PRECISE_FREE_MOVE_SECONDS = 0.3
 _PRECISE_FREE_MOVE_HALF_DISAGREEMENT = 0.08
 
 
-def _nearest_residuals(lines: list[float], targets: list[float], shift: float, limit: float) -> list[float]:
-    """For each line time moved by ``shift``: distance to the nearest target within ``limit``."""
-    deltas: list[float] = []
-    if not targets:
-        return deltas
-    for value in lines:
-        moved = value + shift
-        position = bisect.bisect_left(targets, moved)
-        delta = min(
-            (targets[i] - moved for i in (position - 1, position) if 0 <= i < len(targets)),
-            key=abs,
-        )
-        if abs(delta) <= limit:
-            deltas.append(delta)
-    return deltas
-
-
 def _precise_segment_offsets(
     segments: list[dict[str, object]],
     boundaries: list[float],
@@ -4861,13 +4854,15 @@ def _precise_segment_offsets(
     Line starts alone would also pull a clock onto the reference's own convention (a track
     that shows every line 0.2 s early moved a right clock by -0.2 s), so starts and ends
     vote separately: the clock moves by their mean only when both agree within 0.1 s.
-    It moves only when the shift is at least 0.1 s, at least 60 starts vote (a 30-line cold
-    open's nearest starts are too often other lines: Re:Zero E19's moved 0.34 s off its true
-    clock), both halves of the clock vote and agree within 0.15 s (a drifting clock must not
-    be moved by one half), the lines then sit closer (median distance down by a fifth or a
-    tenth more lines within 0.3 s, never fewer), and a move over 0.3 s needs halves that
-    agree within 0.08 s (else it is capped at 0.3 s). The caller keeps the window clocks
-    when the refined mapping does not hold (see ``align_subtitle_timelines``).
+    It moves only when the shift is at least 0.1 s, at least 60 starts vote (the nearest starts
+    of a 30-line cold open are too often other lines), both halves of the clock vote and agree
+    within 0.15 s (a drifting clock must not be moved by one half), the lines then sit closer
+    (median distance down by a fifth or a tenth more lines within 0.3 s, never fewer), and a
+    move over 0.3 s needs halves that agree within 0.08 s (else it is capped at 0.3 s). Where
+    none of this moves a clock and clearly more of its lines start on another one, it goes
+    there (``clock_of_its_lines``: Re:Zero E19's cold open, starts and ends 0.4 s from the
+    window clock). The caller keeps the window clocks when the refined mapping does not hold
+    (see ``align_subtitle_timelines``).
     """
     tuned: list[dict[str, object]] = []
     ends_by_start: dict[float, list[float]] = {}
@@ -4878,8 +4873,25 @@ def _precise_segment_offsets(
         end = boundaries[index] if index < len(boundaries) else float("inf")
         offset = float(segment["offset_seconds"])
         onsets = [onset for onset in _slice_sorted(source_onsets, start, end) if onset < end]
+        # Where the pass below keeps the clock although twice as many of its lines start on
+        # another one, the lines decide.
+        by_lines = _move_to_its_lines(
+            index,
+            offset,
+            _segment_lines(source_cues, source_onsets, start, end),
+            reference_onsets,
+            reference_ends,
+        )
+
+        def keep_or_follow_the_lines() -> None:
+            if by_lines is None or abs(by_lines["tuned_offset_seconds"] - offset) < _PRECISE_MIN_SHIFT:
+                tuned.append(segment)
+                return
+            diagnostics.append({**by_lines, "pass": "precise", "by": "own_lines"})
+            tuned.append({**segment, "offset_seconds": by_lines["tuned_offset_seconds"]})
+
         if len(onsets) < _PRECISE_MIN_LINES or not reference_onsets:
-            tuned.append(segment)
+            keep_or_follow_the_lines()
             continue
 
         def residuals(lines: list[float], shift: float, limit: float) -> list[float]:
@@ -4887,7 +4899,7 @@ def _precise_segment_offsets(
 
         close = residuals(onsets, 0.0, _PRECISE_RESIDUAL_LIMIT)
         if len(close) < max(_PRECISE_MIN_LINES, int(_PRECISE_MIN_LINE_SHARE * len(onsets))):
-            tuned.append(segment)
+            keep_or_follow_the_lines()
             continue
         start_shift = statistics.median(close)
         line_ends = sorted(value for onset in onsets for value in ends_by_start.get(onset, []))
@@ -4917,7 +4929,7 @@ def _precise_segment_offsets(
             ends_agree = True
             shift = round(math.copysign(min(abs(start_shift), abs(end_shift)), start_shift), 2)
         if abs(shift) < _PRECISE_MIN_SHIFT:
-            tuned.append(segment)
+            keep_or_follow_the_lines()
             continue
         middle = len(onsets) // 2
         half_shifts = []
@@ -4967,7 +4979,10 @@ def _precise_segment_offsets(
                 "applied": applied,
             }
         )
-        tuned.append({**segment, "offset_seconds": round(offset + shift, 3)} if applied else segment)
+        if applied:
+            tuned.append({**segment, "offset_seconds": round(offset + shift, 3)})
+        else:
+            keep_or_follow_the_lines()
     return tuned, diagnostics
 
 
@@ -6174,14 +6189,15 @@ def _align_subtitle_timelines(
     timeline_early_edit_audio_verification["dropped_weak_tail"] = dropped_tail_check
 
     def map_cues(
-        clock_segments: list[dict[str, object]],
+        clock_segments: list[dict[str, object]], cuts: list[float] | None = None
     ) -> tuple[list[tuple[float, float, str]], tuple[float, float] | None]:
+        cuts = boundaries if cuts is None else cuts
         mapped: list[tuple[float, float, str]] = []
         previous_start = -1.0
         for start, end, text in output_cues:
             long_cue = end - start > _MAX_TIMING_CUE_SECONDS
             midpoint = start if long_cue else (start + end) / 2.0
-            offset = _offset_for_time(midpoint, clock_segments, boundaries)
+            offset = _offset_for_time(midpoint, clock_segments, cuts)
             new_start = max(0.0, start + offset)
             new_end = max(new_start + 0.05, end + offset)
             if long_cue or _music_mark_only(text):
@@ -6207,6 +6223,31 @@ def _align_subtitle_timelines(
     # refined clocks are not validated again, so they are kept only when their mapping keeps
     # the line order and starts at least as many lines within 0.3 s of reference lines as
     # the window clocks did; else the accepted window clocks stay (never a rejected episode).
+    #
+    # The cuts are put between the lines that change clocks before it (a clock measured with
+    # another clock's lines among its own is off) and after it (with the clocks known to
+    # 0.01 s).
+    line_cuts: list[dict[str, object]] = []
+
+    def cut_by_lines() -> None:
+        nonlocal segments, boundaries, boundary_payload
+        cut_segments, cut_boundaries, moves = cuts_by_lines(
+            source_cues, reference_onsets, segments, boundaries
+        )
+        if not moves:
+            return
+        if map_cues(cut_segments, cut_boundaries)[1] is not None:
+            line_cuts.extend({**row, "applied": False, "reason": "reorders_lines"} for row in moves)
+            return
+        line_cuts.extend(moves)
+        found = {row["source_time"]: row["refinement"] for row in boundary_payload if "refinement" in row}
+        segments, boundaries = cut_segments, cut_boundaries
+        boundary_payload = _boundary_payload_from_mapping(segments, boundaries)
+        for row in boundary_payload:
+            if row["source_time"] in found:
+                row["refinement"] = found[row["source_time"]]
+
+    cut_by_lines()
     window_segments = segments
     refined_segments, fine_tuning = _precise_segment_offsets(
         segments,
@@ -6240,6 +6281,7 @@ def _align_subtitle_timelines(
                 row["left_offset_seconds"] = round(left_offset, 3)
                 row["right_offset_seconds"] = round(right_offset, 3)
                 row["jump_seconds"] = round(right_offset - left_offset, 3)
+    cut_by_lines()
     repaired, reorder = map_cues(segments)
     if reorder is not None:
         return source, _result(
@@ -6368,6 +6410,7 @@ def _align_subtitle_timelines(
         timeline_sparse_edge_guard=sparse_edge_guard,
         timeline_weak_tail_guard=weak_tail_guard,
         timeline_overshooting_tail=overshooting_tail,
+        timeline_cuts_by_lines=line_cuts,
         timeline_short_clocks=short_clocks,
         timeline_weak_post_opening_tail_guard=weak_post_opening_tail_guard,
         timeline_two_window_tail_check=two_window_tail_check,

@@ -186,6 +186,14 @@ public enum ReadFollow {
     /// The share of the screen kept free above and below the spoken text.
     public static let edge = 0.1
 
+    /// Where a volume opens while its audiobook is in the player: at the spoken place when it
+    /// plays or was heard (`heardAt`) after the volume was last read by eye (`readAt`), else at
+    /// the place read. A paused audiobook's older place took the reader back, and leaving it
+    /// kept that place as the one read.
+    public static func opensAtAudio(playing: Bool, heardAt: Double?, readAt: Double?) -> Bool {
+        playing || (readAt ?? 0) <= (heardAt ?? 0)
+    }
+
     /// The scroll anchor (0 top … 1 bottom) for a paragraph whose spoken part covers
     /// `start..<end` of its `length` characters. Scrolled with it, the spoken part stands as
     /// high on screen as it stands in its paragraph, kept between 10 % and 90 %; in a

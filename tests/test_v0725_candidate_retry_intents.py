@@ -200,7 +200,7 @@ def test_unchanged_candidate_probe_preserves_attempt_count(tmp_path: Path, monke
     # uses the same patched Popen object, so pmset commands may appear before
     # the actual subtitle worker command.
     monkeypatch.setattr("pudge.work_scheduler.sys.platform", "darwin")
-    monkeypatch.setattr("pudge.manager.subprocess.Popen", FakeProcess)
+    monkeypatch.setattr("pudge.prepare_worker.subprocess.Popen", FakeProcess)
     assert manager.process_subtitle_jobs(limit=1) == 0
 
     job = manager.db.subtitle_jobs()[0]
@@ -232,7 +232,7 @@ def test_new_candidate_set_resets_retry_backoff_before_failed_full_try(tmp_path:
                 "",
             )
 
-    monkeypatch.setattr("pudge.manager.subprocess.Popen", FakeProcess)
+    monkeypatch.setattr("pudge.prepare_worker.subprocess.Popen", FakeProcess)
     assert manager.process_subtitle_jobs(limit=1) == 0
 
     job = manager.db.subtitle_jobs()[0]

@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import sqlite3
@@ -16,6 +17,7 @@ import sys
 import time
 from importlib.resources import files
 from pathlib import Path
+from typing import Any
 
 from .anilist_tracking import (
     TrackingPayload,
@@ -27,6 +29,8 @@ from .anilist_tracking import (
     queue_pending_progress,
     read_tracking_file,
     save_mapping,
+    send_queued_first,
+    status_after_watch,
     update_tracking_media,
 )
 from .config import (
@@ -50,9 +54,9 @@ from .episode_numbering import (
 from .language import IMAGE_SUBTITLE_EXTENSIONS, TEXT_SUBTITLE_EXTENSIONS, is_japanese_subtitle
 from .llm import OllamaClient
 from .local_search import find_local_subtitles
-from .logging_utils import StageTimer, configure_logging, debug_log_dir, timed_step
+from .logging_utils import StageTimer, configure_logging, debug_log_dir, log_ignored, timed_step
 from .media import MediaProbeError, TEXT_CODECS, find_embedded_japanese_subtitles
-from .models import AniListAnime, JimakuEntry, SubtitleCandidate, VideoIdentity
+from .models import AniListAnime, EmbeddedSubtitle, JimakuEntry, SubtitleCandidate, VideoIdentity
 from .ocr import OCRConversionError, OCRUnavailableError, image_subtitle_to_srt
 from .foreground import clear_foreground, keep_foreground, mark_foreground
 from .i18n import catalog_path, err, message, t, tn
@@ -92,12 +96,6 @@ def optimize_candidates(*args, **kwargs):
 
 def optimize_subtitle(*args, **kwargs):
     from .subtitles.pipeline import optimize_subtitle as run
-
-    return run(*args, **kwargs)
-
-
-def rescue_single_candidate(*args, **kwargs):
-    from .subtitles.pipeline import rescue_single_candidate as run
 
     return run(*args, **kwargs)
 
@@ -184,6 +182,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--skip-airing-lookup", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--previous-candidate-outcome", default="unknown", help=argparse.SUPPRESS)
     parser.add_argument("--previous-candidate-fingerprint", default="", help=argparse.SUPPRESS)
+    # An upgrade check: the candidate set the current subtitles were already chosen from.
+    parser.add_argument("--evaluated-candidate-fingerprint", default="", help=argparse.SUPPRESS)
+    # The prepared subtitles in use: the new ones are read against them on the video's own track.
+    parser.add_argument("--compare-with", type=Path, default=None, help=argparse.SUPPRESS)
     parser.add_argument(
         "--anilist-correct",
         metavar="ID_OR_URL",
@@ -423,6 +425,7 @@ def _raw_timing_evidence(
             raw, _conversion = convert_to_plain_srt(raw, cache_dir, force=False, verbose=False)
         cues = parse_srt(raw) if raw.suffix.casefold() == ".srt" else []
     except Exception:  # best-effort evidence only
+        log_ignored()
         cues = []
     if cues and duration:
         evidence["overshoot"] = max(0.0, max(float(end) for _start, end, _text in cues) - float(duration))
@@ -437,7 +440,7 @@ def _raw_timing_evidence(
             if activity.get("available"):
                 evidence["activity"] = float(activity.get("weighted") or 0.0)
         except Exception:  # best-effort evidence only
-            pass
+            log_ignored()
     if video is not None:
         video_group = _RELEASE_GROUP_RE.match(video.name)
         candidate_group = _RELEASE_GROUP_RE.match(candidate.name)
@@ -473,6 +476,7 @@ def _rank_raw_fallback_candidates(
 
             duration = _probe_duration(video, ffprobe_path)
         except Exception:  # best-effort evidence only
+            log_ignored()
             duration = None
     evidence = [
         _raw_timing_evidence(
@@ -690,6 +694,7 @@ def _library_anilist_hint(video: Path, config: AppConfig) -> AniListAnime | None
             score=1000.0,
         )
     except Exception:
+        log_ignored()
         return None
 
 
@@ -800,6 +805,7 @@ def _episode_release_identity(config: AppConfig, row: object) -> str:
 
         group = parse_release_name(video.name).group
     except Exception:  # noqa: BLE001 - the name family is used instead
+        log_ignored()
         group = ""
     return release_identity(
         video.name,
@@ -944,6 +950,8 @@ def _count_watch_locally(
         try:
             database = Database(config.library.database_path, initialize=False)
             database.raise_anime_progress(payload.media_id, payload.episode)
+            if list_status:
+                database.set_anime_status(payload.media_id, list_status)
             evidence = database.playback_evidence(Path(payload.video))
             database.set_state(part_key, f"{float(evidence.get('active_seconds') or 0.0):.1f}")
         except Exception as part_exc:  # noqa: BLE001 - AniList is already updated or queued
@@ -956,7 +964,7 @@ def _count_watch_locally(
         if coverage_path:
             clear_coverage(Database(config.library.database_path, initialize=False), coverage_path)
     except Exception:  # noqa: BLE001 - never blocks counting
-        pass
+        log_ignored()
     try:
         cleanup_db = Database(config.library.database_path, initialize=False)
         scheduled = cleanup_db.schedule_cleanup(
@@ -986,7 +994,7 @@ def _coverage_path(config: AppConfig, video: Path) -> str:
             if episode is not None:
                 return str(episode.video_path)
     except Exception:  # noqa: BLE001 - the credit of this device alone still applies
-        pass
+        log_ignored()
     return ""
 
 
@@ -996,6 +1004,7 @@ def _watch_coverage(config: AppConfig, video_path: str) -> float:
 
         return coverage(Database(config.library.database_path, initialize=False), video_path)
     except Exception:  # noqa: BLE001
+        log_ignored()
         return 0.0
 
 
@@ -1010,7 +1019,7 @@ def _note_end_reached(config: AppConfig, video_path: str, duration: float) -> No
             end_reached=True,
         )
     except Exception:  # noqa: BLE001
-        pass
+        log_ignored()
 
 
 def _run_anilist_action(args: argparse.Namespace, config: AppConfig) -> int:
@@ -1104,6 +1113,7 @@ def _run_anilist_action(args: argparse.Namespace, config: AppConfig) -> int:
         # Queued before AniList is asked: if the request fails, or mpv closes
         # and kills this helper, the next list refresh still counts the episode.
         pending_db: Database | None = None
+        asked_at = time.time()
         try:
             pending_db = Database(config.library.database_path, initialize=False)
             queue_pending_progress(
@@ -1118,6 +1128,10 @@ def _run_anilist_action(args: argparse.Namespace, config: AppConfig) -> int:
             pending_db = None
             print(f"AniList pending queue warning: {pending_exc}", file=sys.stderr)
         try:
+            if pending_db is not None:
+                send_queued_first(
+                    pending_db, client, config, configure_logging(), payload.media_id, until=asked_at
+                )
             result = client.update_progress(
                 payload.media_id,
                 target_episode,
@@ -1144,7 +1158,9 @@ def _run_anilist_action(args: argparse.Namespace, config: AppConfig) -> int:
                 part_one=part_one,
                 double=double,
                 part_key=part_key,
-                list_status="",
+                list_status=status_after_watch(
+                    pending_db.get_anime(payload.media_id), target_episode, payload.total_episodes, config
+                ),
             )
             print("OSD:" + t("osd.anilistQueued", lang=lang, error=message(str(exc), lang)))
             print(str(exc), file=sys.stderr)
@@ -1330,6 +1346,7 @@ def _cached_relation_graph_episode_offset(
             allow_network=False,
         )
     except Exception:
+        log_ignored()
         return None
     return int(result.offset) if result.offset else None
 
@@ -2133,13 +2150,59 @@ def _print_sync_result(path: Path, result: dict[str, object]) -> None:
             )
 
 
-def _sync_one(
+def _print_jimaku_entry(candidate: SubtitleCandidate) -> None:
+    details = candidate.details
+    print(f"Jimaku entry: {details.get('entry_name', '-')} (id={details.get('entry_id', '-')})")
+
+
+def _print_rejected(candidates: list[SubtitleCandidate], result: dict[str, object]) -> None:
+    """Why no file was taken; for a single one its own reason."""
+    if len(candidates) > 1:
+        reason = str(result.get("candidate_quality_reason", err("sync.lowConfidence")))
+        print(t("cli.qualityRejected", reason=message(reason)))
+        return
+    rows = [
+        row
+        for key in ("guard_rejected_candidates", "quality_fallback_attempts")
+        for row in (result.get(key) or [])  # type: ignore[attr-defined]
+    ]
+    reason = next((str(row["reason"]) for row in rows if row.get("reason")), "")
+    reason = reason or str(result.get("reason") or err("sync.lowConfidence"))
+    print(t("cli.candidateRejected", name=candidates[0].name, reason=message(reason)))
+
+
+def _align_text(
     video: Path,
-    subtitle: Path,
+    candidates: list[SubtitleCandidate],
     args: argparse.Namespace,
     config: AppConfig,
     llm: OllamaClient | None,
+    *,
+    verbose: bool,
+) -> tuple[SubtitleCandidate | None, Path | None, dict[str, object]]:
+    """The one way text subtitles get their timing: one file or ten, found or chosen by hand."""
+    return optimize_candidates(
+        video,
+        candidates,
+        config.paths.cache_dir,
+        config.sync,
+        ffmpeg_path=config.tools.ffmpeg,
+        ffprobe_path=config.tools.ffprobe,
+        alass_path=config.tools.alass,
+        force=args.resync,
+        verbose=verbose,
+        prefer_srt=config.matching.prefer_srt,
+        srt_tolerance_ratio=config.matching.srt_alignment_tolerance_ratio,
+        srt_tolerance_absolute=config.matching.srt_alignment_tolerance_absolute,
+        llm=llm,
+        validate_embedded_reference_with_llm=config.llm.validate_embedded_reference,
+    )
+
+
+def _align_image(
+    video: Path, subtitle: Path, args: argparse.Namespace, config: AppConfig, llm: OllamaClient | None
 ) -> tuple[Path, dict[str, object]]:
+    """An image subtitle (PGS): only the video's own text track can time it."""
     return optimize_subtitle(
         video,
         subtitle,
@@ -2155,28 +2218,8 @@ def _sync_one(
     )
 
 
-def _rescue_rejected_single_candidate(
-    video: Path,
-    subtitle: Path,
-    candidate: SubtitleCandidate | None,
-    result: dict[str, object],
-    args: argparse.Namespace,
-    config: AppConfig,
-) -> tuple[Path, dict[str, object]] | None:
-    """The multi-candidate path's last-resort speech clock for the one file aligned alone."""
-    if candidate is None or candidate.path != subtitle:
-        candidate = SubtitleCandidate(path=subtitle, source="local", score=0.0, name=subtitle.name)
-    return rescue_single_candidate(
-        video,
-        candidate,
-        result,
-        config.paths.cache_dir,
-        config.sync,
-        ffmpeg_path=config.tools.ffmpeg,
-        ffprobe_path=config.tools.ffprobe,
-        alass_path=config.tools.alass,
-        verbose=args.verbose,
-    )
+def _is_image(subtitle: Path) -> bool:
+    return subtitle.suffix.casefold() in IMAGE_SUBTITLE_EXTENSIONS | {".pgs"}
 
 
 def _double_episode_span_from_args(args: argparse.Namespace) -> tuple[int, int] | None:
@@ -2335,22 +2378,7 @@ def _prepare_double_episode_subtitles(
         return None, {"reason": "double_episode_needs_sync"}, None
 
     def align(part: Path, candidates: list[SubtitleCandidate]):
-        return optimize_candidates(
-            part,
-            candidates,
-            config.paths.cache_dir,
-            config.sync,
-            ffmpeg_path=config.tools.ffmpeg,
-            ffprobe_path=config.tools.ffprobe,
-            alass_path=config.tools.alass,
-            force=args.resync,
-            verbose=args.verbose,
-            prefer_srt=config.matching.prefer_srt,
-            srt_tolerance_ratio=config.matching.srt_alignment_tolerance_ratio,
-            srt_tolerance_absolute=config.matching.srt_alignment_tolerance_absolute,
-            llm=llm,
-            validate_embedded_reference_with_llm=config.llm.validate_embedded_reference,
-        )
+        return _align_text(part, candidates, args, config, llm, verbose=args.verbose)
 
     def to_srt(path: Path) -> Path | None:
         converted, _result = convert_to_plain_srt(
@@ -2386,243 +2414,322 @@ def _prepare_double_episode_subtitles(
     return result.subtitle, result.alignment, result.boundary
 
 
-def process_video(
-    video: Path,
-    args: argparse.Namespace,
-    config: AppConfig,
-    llm: OllamaClient | None,
-) -> int:
-    video = video.expanduser().resolve()
-    if not video.is_file():
-        raise RuntimeError(err("cli.videoNotFound", path=video))
-    logger = configure_logging()
-    pipeline_timer = StageTimer(logger, video=video.name)
-    reporter = SubtitleJobReporter.from_environment()
-    reporter.update(SubtitleJobStage.DISCOVERING, video=video.name)
-    if not args.prepare_only:
-        mark_foreground(config.paths.cache_dir, video=video)
-    if args.resync:
-        # One resync is one run: what this process remembered (timeline alignments, a
-        # timing-reference timeout of this video) is recomputed; inside the run it is reused.
-        from .syncing import begin_forced_run
+class _VideoRun:
+    """One video given to ``pudge.cli``: its AniList entry, its subtitles, then the player, or with
+    ``--prepare-only`` the result printed for the manager (``PREPARE_STATUS=`` and the others).
 
-        begin_forced_run(video)
-        invalidate_final_pipeline_result(video, config)
-    if video.suffix.casefold() not in VIDEO_EXTENSIONS:
-        print(t("cli.unusualExtension", extension=video.suffix or t("cli.noExtension")))
+    ``run`` goes through the steps in order. A step leaves what it found in the attributes below;
+    one that returns a number ends the run with it.
+    """
 
-    identity = parse_anime_filename(video.name)
-    if llm is not None and (identity.episode is None or len(identity.title) < 4):
-        identity = llm.improve_identity(identity)
-    _print_identity(identity)
-    pipeline_timer.mark("identity")
+    def __init__(
+        self, video: Path, args: argparse.Namespace, config: AppConfig, llm: OllamaClient | None
+    ) -> None:
+        self.video, self.args, self.config, self.llm = video, args, config, llm
+        self.logger = configure_logging()
+        self.timer = StageTimer(self.logger, video=video.name)
+        self.reporter = SubtitleJobReporter.from_environment()
+        self.identity = VideoIdentity(title="")
+        self.anime_hint: AniListAnime | None = None
+        # Whose progress AniList gets for this video.
+        self.tracking_anime: AniListAnime | None = None
+        self.tracking_episode: int | None = None
+        self.tracking_mapping_key = ""
+        self.tracking_auto = False
+        # The subtitles: a file, or a track of the video.
+        self.subtitle: Path | None = None
+        self.subtitle_id: int | None = None
+        self.source = ""
+        self.candidate: SubtitleCandidate | None = None
+        self.synced = False
+        self.alignment: dict[str, object] = {}
+        self.from_cache = False
+        # What is left when no text subtitles pass: images, or a file that did not synchronize.
+        self.embedded_bitmap: EmbeddedSubtitle | None = None
+        self.image_candidate: SubtitleCandidate | None = None
+        self.raw_candidate: SubtitleCandidate | None = None
+        self.generated_by_ocr = False
+        self.ocr_source_path: Path | None = None
+        self.ocr_source_stream: int | None = None
+        # Two episodes in one file: subtitles per episode, and where the second one starts.
+        self.two_episode_file = False
+        self.part_boundary: float | None = None
 
-    anime_hint = _anime_hint_from_args(args)
+    @property
+    def has_subtitles(self) -> bool:
+        return self.subtitle is not None or self.subtitle_id is not None
 
-    tracking_anime: AniListAnime | None = None
-    tracking_episode: int | None = None
-    tracking_mapping_key = ""
-    tracking_available = (
-        config.anilist.enabled
-        and bool(config.anilist.access_token)
-        and not args.offline
-        and not args.no_anilist_progress
-    )
-    tracking_auto = tracking_available and config.anilist.auto_update_progress
+    @property
+    def sync_enabled(self) -> bool:
+        return self.config.sync.enabled and not self.args.no_sync
 
-    if args.fast_play and anime_hint is not None and tracking_available:
-        tracking_anime = anime_hint
-        tracking_mapping_key = mapping_key(video, identity)
+    def run(self) -> int:
+        self._begin()
+        self._find_anilist_entry()
+        for step in (
+            self._take_ready_subtitles,
+            self._prepare_two_episodes,
+            self._find_and_align,
+            self._align_given_file,
+            self._fall_back_to_images,
+            self._read_images,
+            self._convert_to_srt,
+            self._repair_known_source,
+            self._clean_for_playback,
+            self._fall_back_to_embedded_images,
+            self._stop_without_subtitles,
+        ):
+            status = step()
+            if status is not None:
+                return status
+        self._remember_result()
+        return self._report_prepared() if self.args.prepare_only else self._play()
+
+    def _begin(self) -> None:
+        video, args, config = self.video, self.args, self.config
+        self.reporter.update(SubtitleJobStage.DISCOVERING, video=video.name)
+        if not args.prepare_only:
+            mark_foreground(config.paths.cache_dir, video=video)
+        if args.resync:
+            # One resync is one run: what this process remembered (timeline alignments, a
+            # timing-reference timeout of this video) is recomputed; inside the run it is reused.
+            from .syncing import begin_forced_run
+
+            begin_forced_run(video)
+            invalidate_final_pipeline_result(video, config)
+        if video.suffix.casefold() not in VIDEO_EXTENSIONS:
+            print(t("cli.unusualExtension", extension=video.suffix or t("cli.noExtension")))
+
+        self.identity = parse_anime_filename(video.name)
+        if self.llm is not None and (self.identity.episode is None or len(self.identity.title) < 4):
+            self.identity = self.llm.improve_identity(self.identity)
+        _print_identity(self.identity)
+        self.timer.mark("identity")
+        self.anime_hint = _anime_hint_from_args(args)
+
+    # ------------------------------------------------------------------ the AniList entry
+    def _find_anilist_entry(self) -> None:
+        """The title and episode whose progress the player updates."""
+        args, config = self.args, self.config
+        available = (
+            config.anilist.enabled
+            and bool(config.anilist.access_token)
+            and not args.offline
+            and not args.no_anilist_progress
+        )
+        self.tracking_auto = available and config.anilist.auto_update_progress
+        if args.fast_play and self.anime_hint is not None and available:
+            self._entry_from_the_manager(self.anime_hint)
+        elif args.offline:
+            print(t("cli.anilistOffline"))
+        elif args.no_anilist_progress:
+            print(t("cli.anilistProgressDisabled"))
+        elif not config.anilist.enabled:
+            print(t("cli.anilistIntegrationDisabled"))
+        elif not config.anilist.access_token:
+            print(t("cli.anilistTokenMissing"))
+        else:
+            self._search_anilist_entry()
+        self.timer.mark("anilist_tracking")
+
+    def _entry_from_the_manager(self, hint: AniListAnime) -> None:
+        args, config = self.args, self.config
+        self.tracking_anime = hint
+        self.tracking_mapping_key = mapping_key(self.video, self.identity)
         if args.episode_hint is not None:
-            resolved_hint = _tracking_episode_from_hint(anime_hint, args.episode_hint, config, logger)
+            resolved_hint = _tracking_episode_from_hint(hint, args.episode_hint, config, self.logger)
             if resolved_hint is not None:
-                tracking_anime, tracking_episode = resolved_hint
+                self.tracking_anime, self.tracking_episode = resolved_hint
             else:
-                tracking_episode = None
+                self.tracking_episode = None
                 print(
                     tn(
                         "cli.anilistEpisodeOutOfRange",
-                        anime_hint.episodes or "?",
+                        hint.episodes or "?",
                         episode=args.episode_hint,
                     )
                 )
         else:
-            tracking_episode = _anilist_episode(identity, anime_hint)
-        title = tracking_anime.titles[0] if tracking_anime.titles else str(tracking_anime.id)
-        print(t("cli.anilistUsingPrepared", title=repr(title), id=anime_hint.id))
-        if tracking_episode is not None:
+            self.tracking_episode = _anilist_episode(self.identity, hint)
+        title = self.tracking_anime.titles[0] if self.tracking_anime.titles else str(self.tracking_anime.id)
+        print(t("cli.anilistUsingPrepared", title=repr(title), id=hint.id))
+        if self.tracking_episode is not None:
             print(
                 t(
                     "cli.anilistWillUpdate",
                     percent=f"{config.anilist.watched_threshold * 100:.1f}",
-                    episode=tracking_episode,
+                    episode=self.tracking_episode,
                 )
             )
-    elif args.offline:
-        print(t("cli.anilistOffline"))
-    elif args.no_anilist_progress:
-        print(t("cli.anilistProgressDisabled"))
-    elif not config.anilist.enabled:
-        print(t("cli.anilistIntegrationDisabled"))
-    elif not config.anilist.access_token:
-        print(t("cli.anilistTokenMissing"))
-    else:
+
+    def _search_anilist_entry(self) -> None:
+        args, config, identity = self.args, self.config, self.identity
         if not config.anilist.auto_update_progress:
             print(t("cli.anilistAutoCountOff"))
 
-        tracking_anime, tracking_mapping_key = _resolve_tracking_anilist(
-            video, identity, config, llm, args.verbose
+        anime, self.tracking_mapping_key = _resolve_tracking_anilist(
+            self.video, identity, config, self.llm, args.verbose
         )
-        if tracking_anime is not None:
-            tracking_episode = _anilist_episode(identity, tracking_anime)
-            if (
-                tracking_episode is None
-                and identity.episode is not None
-                and tracking_anime.episodes is not None
-                and identity.episode > tracking_anime.episodes
-            ):
-                local_aliases = _jimaku_episode_aliases(tracking_anime, identity.episode, config, logger)
-                local_relative = next(
-                    (value for value in local_aliases if 1 <= value <= int(tracking_anime.episodes or 0)),
-                    None,
-                )
-                if local_relative is not None:
-                    tracking_episode = int(local_relative)
-                    title = tracking_anime.titles[0] if tracking_anime.titles else str(tracking_anime.id)
-                    print(
-                        t(
-                            "cli.anilistAbsoluteLocal",
-                            absolute=identity.episode,
-                            title=repr(title),
-                            episode=tracking_episode,
-                        )
-                    )
-                else:
-                    print(
-                        t(
-                            "cli.anilistAbsoluteSearching",
-                            absolute=identity.episode,
-                            episodes=tracking_anime.episodes,
-                        )
-                    )
-                    client = AniListClient(
-                        config.anilist.endpoint,
-                        access_token=config.anilist.access_token,
-                    )
-                    try:
-                        resolved = client.resolve_absolute_episode(tracking_anime, identity.episode)
-                    except AniListError as exc:
-                        print(t("cli.anilistAbsoluteFailed", error=message(str(exc))))
-                        resolved = None
-                    finally:
-                        client.close()
-
-                    if resolved is not None:
-                        tracking_anime, tracking_episode, chain = resolved
-                        chain_text = " → ".join(
-                            (item.titles[0] if item.titles else str(item.id)) for item in chain
-                        )
-                        target_title = (
-                            tracking_anime.titles[0] if tracking_anime.titles else str(tracking_anime.id)
-                        )
-                        print(
-                            t(
-                                "cli.anilistAbsoluteResolved",
-                                absolute=identity.episode,
-                                title=repr(target_title),
-                                episode=tracking_episode,
-                            )
-                        )
-                        if args.verbose:
-                            print(f"AniList cour chain: {chain_text}")
-
-            if tracking_episode is None:
-                print(t("cli.anilistNoEntry"))
-            else:
-                title = tracking_anime.titles[0] if tracking_anime.titles else str(tracking_anime.id)
-                if tracking_auto:
-                    percent = config.anilist.watched_threshold * 100
-                    print(
-                        t(
-                            "cli.anilistWillUpdateTitle",
-                            percent=f"{percent:.1f}",
-                            title=repr(title),
-                            episode=tracking_episode,
-                        )
-                    )
-                else:
-                    print(t("cli.anilistManualFor", title=repr(title), episode=tracking_episode))
-                print(t("cli.anilistHotkeys"))
-        else:
+        self.tracking_anime = anime
+        if anime is None:
             print(t("cli.anilistNoMatch"))
+            return
+        self.tracking_episode = _anilist_episode(identity, anime)
+        if (
+            self.tracking_episode is None
+            and identity.episode is not None
+            and anime.episodes is not None
+            and identity.episode > anime.episodes
+        ):
+            self._resolve_absolute_episode(anime, identity.episode)
+        if self.tracking_episode is None:
+            print(t("cli.anilistNoEntry"))
+            return
+        title = self.tracking_anime.titles[0] if self.tracking_anime.titles else str(self.tracking_anime.id)
+        if self.tracking_auto:
+            percent = config.anilist.watched_threshold * 100
+            print(
+                t(
+                    "cli.anilistWillUpdateTitle",
+                    percent=f"{percent:.1f}",
+                    title=repr(title),
+                    episode=self.tracking_episode,
+                )
+            )
+        else:
+            print(t("cli.anilistManualFor", title=repr(title), episode=self.tracking_episode))
+        print(t("cli.anilistHotkeys"))
 
-    pipeline_timer.mark("anilist_tracking")
-
-    subtitle: Path | None = None
-    subtitle_id: int | None = None
-    embedded_bitmap_fallback = None
-    bitmap_candidate_fallback: SubtitleCandidate | None = None
-    selected_candidate: SubtitleCandidate | None = None
-    raw_unsynced_candidate: SubtitleCandidate | None = None
-    selected_source = ""
-    alignment_result: dict[str, object] = {}
-    generated_by_ocr = False
-    ocr_source_path: Path | None = None
-    ocr_source_embedded_stream_index: int | None = None
-    already_synced = False
-    pipeline_cache_hit = False
-    pipeline_cache_allowed = (
-        not args.resync
-        and args.sub is None
-        and args.embedded_sid is None
-        and not args.force_search
-        and not args.fast_play
-        and not args.text_only
-    )
-    cached_pipeline = load_final_pipeline_result(video, config) if pipeline_cache_allowed else None
-
-    if cached_pipeline is not None:
-        cached_subtitle = str(cached_pipeline.get("subtitle") or "").strip()
-        subtitle = Path(cached_subtitle) if cached_subtitle else None
-        raw_subtitle_id = cached_pipeline.get("subtitle_id")
-        subtitle_id = int(raw_subtitle_id) if raw_subtitle_id is not None else None
-        already_synced = True
-        pipeline_cache_hit = True
-        selected_source = "pipeline_cache"
-        generated_by_ocr = str(cached_pipeline.get("source") or "").casefold() == "ocr"
-        print(t("cli.cachedResult", subtitle=subtitle or t("cli.embeddedSid", sid=subtitle_id)))
-        logger.info(
-            "RESULT step=pipeline.final_cache video=%s cache=hit subtitle=%s embedded_sid=%s",
-            video.name,
-            subtitle or "",
-            subtitle_id,
+    def _resolve_absolute_episode(self, anime: AniListAnime, absolute: int) -> None:
+        """A number above the entry's last episode counts from an earlier part: the entry and
+        its own number, from the local relations or from AniList."""
+        args, config = self.args, self.config
+        local_relative = next(
+            (
+                value
+                for value in _jimaku_episode_aliases(anime, absolute, config, self.logger)
+                if 1 <= value <= int(anime.episodes or 0)
+            ),
+            None,
         )
-        pipeline_timer.mark("final_cache", cache="hit")
-    elif args.sub:
-        subtitle = _validate_explicit_subtitle(args.sub)
-        selected_source = "manual"
-        if args.fast_play:
-            already_synced = True
-            print(t("cli.preparedSubtitles", path=subtitle))
-    elif args.prepared_bitmap_sub is not None:
-        subtitle = _validate_explicit_subtitle(args.prepared_bitmap_sub)
-        if subtitle.suffix.casefold() not in IMAGE_SUBTITLE_EXTENSIONS | {".pgs"}:
-            raise RuntimeError(f"Prepared bitmap subtitle is not PGS/SUP: {subtitle}")
-        selected_source = "prepared_bitmap_cache"
-        # The manager stores the synchronized bitmap path after the first
-        # preparation attempt. Re-synchronizing that file would compound the
-        # timing correction; v38 feeds it directly into OCR instead.
-        already_synced = True
-        logger.info("CACHE step=subtitle.prepared_bitmap video=%s path=%s", video.name, subtitle)
-        pipeline_timer.mark("prepared_bitmap_cache", cache="hit")
-    elif args.embedded_sid is not None:
-        subtitle_id = int(args.embedded_sid)
-        selected_source = "embedded"
-        print(t("cli.preparedEmbeddedTrack", sid=subtitle_id))
-    elif not args.force_search:
+        if local_relative is not None:
+            self.tracking_episode = int(local_relative)
+            title = anime.titles[0] if anime.titles else str(anime.id)
+            print(
+                t(
+                    "cli.anilistAbsoluteLocal",
+                    absolute=absolute,
+                    title=repr(title),
+                    episode=self.tracking_episode,
+                )
+            )
+            return
+        print(
+            t(
+                "cli.anilistAbsoluteSearching",
+                absolute=absolute,
+                episodes=anime.episodes,
+            )
+        )
+        client = AniListClient(
+            config.anilist.endpoint,
+            access_token=config.anilist.access_token,
+        )
+        try:
+            resolved = client.resolve_absolute_episode(anime, absolute)
+        except AniListError as exc:
+            print(t("cli.anilistAbsoluteFailed", error=message(str(exc))))
+            resolved = None
+        finally:
+            client.close()
+        if resolved is None:
+            return
+        self.tracking_anime, self.tracking_episode, chain = resolved
+        chain_text = " → ".join((item.titles[0] if item.titles else str(item.id)) for item in chain)
+        target_title = (
+            self.tracking_anime.titles[0] if self.tracking_anime.titles else str(self.tracking_anime.id)
+        )
+        print(
+            t(
+                "cli.anilistAbsoluteResolved",
+                absolute=absolute,
+                title=repr(target_title),
+                episode=self.tracking_episode,
+            )
+        )
+        if args.verbose:
+            print(f"AniList cour chain: {chain_text}")
+
+    # ------------------------------------------------------------------ the subtitles
+    def _take_ready_subtitles(self) -> int | None:
+        """What needs no search: the result of an earlier run, a file or track given on the
+        command line, or a text track of the video."""
+        video, args, config = self.video, self.args, self.config
+        cache_allowed = (
+            not args.resync
+            and args.sub is None
+            and args.embedded_sid is None
+            and not args.force_search
+            and not args.fast_play
+            and not args.text_only
+        )
+        cached = load_final_pipeline_result(video, config) if cache_allowed else None
+        if cached is not None:
+            self._take_cached(cached)
+        elif args.sub:
+            self.subtitle = _validate_explicit_subtitle(args.sub)
+            self.source = "manual"
+            if args.fast_play:
+                self.synced = True
+                print(t("cli.preparedSubtitles", path=self.subtitle))
+        elif args.prepared_bitmap_sub is not None:
+            self.subtitle = _validate_explicit_subtitle(args.prepared_bitmap_sub)
+            if self.subtitle.suffix.casefold() not in IMAGE_SUBTITLE_EXTENSIONS | {".pgs"}:
+                raise RuntimeError(f"Prepared bitmap subtitle is not PGS/SUP: {self.subtitle}")
+            self.source = "prepared_bitmap_cache"
+            # The manager stores the synchronized bitmap path after the first
+            # preparation attempt. Re-synchronizing that file would compound the
+            # timing correction; v38 feeds it directly into OCR instead.
+            self.synced = True
+            self.logger.info(
+                "CACHE step=subtitle.prepared_bitmap video=%s path=%s", video.name, self.subtitle
+            )
+            self.timer.mark("prepared_bitmap_cache", cache="hit")
+        elif args.embedded_sid is not None:
+            self.subtitle_id = int(args.embedded_sid)
+            self.source = "embedded"
+            print(t("cli.preparedEmbeddedTrack", sid=self.subtitle_id))
+        elif not args.force_search:
+            status = self._look_inside_the_video()
+            if status is not None:
+                return status
+        if not self.from_cache:
+            self.timer.mark("embedded_probe")
+        return None
+
+    def _take_cached(self, cached: dict[str, Any]) -> None:
+        cached_subtitle = str(cached.get("subtitle") or "").strip()
+        self.subtitle = Path(cached_subtitle) if cached_subtitle else None
+        raw_subtitle_id = cached.get("subtitle_id")
+        self.subtitle_id = int(raw_subtitle_id) if raw_subtitle_id is not None else None
+        self.synced = True
+        self.from_cache = True
+        self.source = "pipeline_cache"
+        self.generated_by_ocr = str(cached.get("source") or "").casefold() == "ocr"
+        print(t("cli.cachedResult", subtitle=self.subtitle or t("cli.embeddedSid", sid=self.subtitle_id)))
+        self.logger.info(
+            "RESULT step=pipeline.final_cache video=%s cache=hit subtitle=%s embedded_sid=%s",
+            self.video.name,
+            self.subtitle or "",
+            self.subtitle_id,
+        )
+        self.timer.mark("final_cache", cache="hit")
+
+    def _look_inside_the_video(self) -> int | None:
+        args, config = self.args, self.config
         try:
             embedded_candidates = find_embedded_japanese_subtitles(
-                video,
+                self.video,
                 config.tools.ffprobe,
                 config.tools.ffmpeg,
                 verbose=args.verbose,
@@ -2639,14 +2746,14 @@ def process_video(
             (candidate for candidate in embedded_candidates if candidate.codec in TEXT_CODECS),
             None,
         )
-        embedded_bitmap_fallback = next(
+        self.embedded_bitmap = next(
             (candidate for candidate in embedded_candidates if candidate.codec not in TEXT_CODECS),
             None,
         )
 
         if embedded_text is not None:
-            subtitle_id = embedded_text.subtitle_id
-            selected_source = "embedded"
+            self.subtitle_id = embedded_text.subtitle_id
+            self.source = "embedded"
             print(
                 t(
                     "cli.embeddedTextSubtitles",
@@ -2656,55 +2763,89 @@ def process_video(
                     title=embedded_text.title or "-",
                 )
             )
-        elif embedded_bitmap_fallback is not None:
+        elif self.embedded_bitmap is not None:
             print(
                 t(
                     "cli.embeddedImageOnly",
-                    sid=embedded_bitmap_fallback.subtitle_id,
-                    codec=embedded_bitmap_fallback.codec,
+                    sid=self.embedded_bitmap.subtitle_id,
+                    codec=self.embedded_bitmap.codec,
                 )
             )
 
-    if not pipeline_cache_hit:
-        pipeline_timer.mark("embedded_probe")
+        return None
 
-    double_span = _double_episode_span_from_args(args)
-    double_boundary: float | None = None
-    double_handled = False
-    if double_span is not None and subtitle is None and subtitle_id is None and not args.fast_play:
+    def _prepare_two_episodes(self) -> int | None:
+        span = _double_episode_span_from_args(self.args)
+        if span is None or self.has_subtitles or self.args.fast_play:
+            return None
         # Never align one episode's subtitles to the whole two-episode file.
-        double_handled = True
+        self.two_episode_file = True
         outcome = _prepare_double_episode_subtitles(
-            video,
-            identity,
-            double_span,
-            args,
-            config,
-            llm,
-            anime_hint or tracking_anime,
-            logger,
+            self.video,
+            self.identity,
+            span,
+            self.args,
+            self.config,
+            self.llm,
+            self.anime_hint or self.tracking_anime,
+            self.logger,
         )
         if isinstance(outcome, int):
             return outcome
-        subtitle, double_alignment, double_boundary = outcome
-        alignment_result = dict(double_alignment or {})
-        if subtitle is not None:
-            already_synced = True
-            selected_source = "double-episode"
-        pipeline_timer.mark("double_episode", ready=subtitle is not None)
+        self.subtitle, double_alignment, self.part_boundary = outcome
+        self.alignment = dict(double_alignment or {})
+        if self.subtitle is not None:
+            self.synced = True
+            self.source = "double-episode"
+        self.timer.mark("double_episode", ready=self.subtitle is not None)
+        return None
 
-    if subtitle is None and subtitle_id is None and not args.fast_play and not double_handled:
+    def _find_and_align(self) -> int | None:
+        """The best subtitle file of this Mac and of Jimaku, synchronized with the video."""
+        if self.has_subtitles or self.args.fast_play or self.two_episode_file:
+            return None
+        found, duplicates = self._find_candidates()
+        candidates = self._text_first(found)
+        if duplicates and self.args.verbose:
+            print(f"  Removed SRT/ASS duplicates by content: {duplicates}")
+        self.timer.mark("candidate_discovery", candidates=len(candidates), duplicates=duplicates)
+        if self._compared_before(found):
+            return 4
+        self._align_candidates(candidates)
+        args, config = self.args, self.config
+        self.raw_candidate = _confident_raw_unsynced_candidate(
+            candidates,
+            expected_episode=(
+                int(args.episode_hint) if args.episode_hint is not None else self.identity.episode
+            ),
+            manually_selected=bool(args.sub is not None),
+            minimum_score=max(
+                float(config.matching.local_min_score),
+                float(config.matching.jimaku_min_score),
+            ),
+            alignment_result=self.alignment,
+            video=self.video,
+            cache_dir=config.paths.cache_dir,
+            ffprobe_path=config.tools.ffprobe,
+        )
+        self.timer.mark("candidate_selection", selected=self.subtitle or "")
+        return None
+
+    def _find_candidates(self) -> tuple[list[SubtitleCandidate], int]:
+        """Every subtitle file found for the episode, once per content, and how many were
+        dropped as another copy of the same text."""
+        video, args, config = self.video, self.args, self.config
         candidates: list[SubtitleCandidate] = []
         local_candidates = find_local_subtitles(
             video=video,
-            identity=identity,
+            identity=self.identity,
             subtitle_dirs=config.paths.subtitle_dirs,
             cache_dir=config.paths.cache_dir,
             max_files=config.paths.max_scanned_files,
             prefer_srt=config.matching.prefer_srt,
             verbose=args.verbose,
             min_score=config.matching.local_min_score,
-            titles=_anime_title_names(anime_hint or tracking_anime),
+            titles=_anime_title_names(self.anime_hint or self.tracking_anime),
         )
         candidates.extend(
             candidate for candidate in local_candidates if candidate.score >= config.matching.local_min_score
@@ -2715,14 +2856,16 @@ def process_video(
         # numbering (Seihantai S2: local 7 == release 19). Keep local-file
         # matching on the raw filename identity, but give Jimaku the
         # authoritative episode so its alias resolver can include both 7 and 19.
-        authoritative_anime = anime_hint or tracking_anime
-        online_identity = _authoritative_online_identity(identity, args.episode_hint, authoritative_anime)
-        if online_identity is not identity:
-            logger.info(
+        authoritative_anime = self.anime_hint or self.tracking_anime
+        online_identity = _authoritative_online_identity(
+            self.identity, args.episode_hint, authoritative_anime
+        )
+        if online_identity is not self.identity:
+            self.logger.info(
                 "RESULT step=jimaku.authoritative_episode video=%s filename_episode=%s "
                 "media_episode=%s anilist_id=%s",
                 video.name,
-                identity.episode,
+                self.identity.episode,
                 online_identity.episode,
                 authoritative_anime.id,
             )
@@ -2730,41 +2873,45 @@ def process_video(
         # When full comparison is enabled, a merely acceptable local subtitle
         # should not block a substantially better Jimaku release.
         if not args.offline and (config.matching.evaluate_all_jimaku or not candidates):
-            reporter.update(SubtitleJobStage.DOWNLOADING_CANDIDATES, video=video.name)
+            self.reporter.update(SubtitleJobStage.DOWNLOADING_CANDIDATES, video=video.name)
             candidates.extend(
                 _find_online_subtitles(
                     video,
                     online_identity,
                     config,
-                    llm,
+                    self.llm,
                     args.verbose,
                     anime_hint=authoritative_anime,
                     skip_airing_lookup=args.skip_airing_lookup,
                 )
             )
 
-        _keep_original_subtitles(video, candidates, config, logger)
+        _keep_original_subtitles(video, candidates, config, self.logger)
         original_candidate_count = len(candidates)
-        candidates, content_duplicates = _deduplicate_subtitle_candidates(
+        candidates, duplicates = _deduplicate_subtitle_candidates(
             candidates,
             config.paths.cache_dir,
             ffmpeg_path=config.tools.ffmpeg,
         )
-        reporter.update(
+        self.reporter.update(
             SubtitleJobStage.NORMALIZING,
             video=video.name,
             candidates=len(candidates),
         )
-        logger.info(
+        self.logger.info(
             "RESULT step=subtitle.deduplicate video=%s before=%s after=%s removed=%s",
             video.name,
             original_candidate_count,
             len(candidates),
-            content_duplicates,
+            duplicates,
         )
-        candidate_fingerprint_inputs = list(candidates)
-        candidates = _webvtt_candidates_as_srt(candidates, config.paths.cache_dir)
-        candidates = _drop_machine_translated(candidates, logger, video.name)
+        return candidates, duplicates
+
+    def _text_first(self, found: list[SubtitleCandidate]) -> list[SubtitleCandidate]:
+        """The files to compare: text ones when there are any, else images."""
+        config = self.config
+        candidates = _webvtt_candidates_as_srt(found, config.paths.cache_dir)
+        candidates = _drop_machine_translated(candidates, self.logger, self.video.name)
         text_candidates = [
             candidate
             for candidate in candidates
@@ -2779,291 +2926,218 @@ def process_video(
             # Text subtitles always win, even when a bitmap release has a
             # numerically higher filename/source score. Keep one bitmap only as
             # a final fallback if every text candidate fails validation.
-            bitmap_candidate_fallback = _choose_with_optional_llm(
+            self.image_candidate = _choose_with_optional_llm(
                 bitmap_candidates,
-                identity,
-                llm,
+                self.identity,
+                self.llm,
                 config.llm.ambiguity_margin,
                 allow_llm=False,
             )
-            candidates = text_candidates
-            logger.info(
+            self.logger.info(
                 "RESULT step=subtitle.prefer_text video=%s text=%s bitmap_deferred=%s",
-                video.name,
+                self.video.name,
                 len(text_candidates),
                 len(bitmap_candidates),
             )
-        elif bitmap_candidates:
-            candidates = bitmap_candidates
-        if content_duplicates and args.verbose:
-            print(f"  Removed SRT/ASS duplicates by content: {content_duplicates}")
-        pipeline_timer.mark(
-            "candidate_discovery",
-            candidates=len(candidates),
-            duplicates=content_duplicates,
-        )
-        candidate_fingerprint = _subtitle_candidate_set_fingerprint(candidate_fingerprint_inputs)
-        print(f"SUBTITLE_CANDIDATE_FINGERPRINT={candidate_fingerprint}")
-        print(f"SUBTITLE_CANDIDATE_COUNT={len(candidate_fingerprint_inputs)}")
-        previous_candidate_fingerprint = str(
-            getattr(args, "previous_candidate_fingerprint", "") or ""
-        ).strip()
+            return text_candidates
+        return bitmap_candidates or candidates
+
+    def _compared_before(self, found: list[SubtitleCandidate]) -> bool:
+        """The very files an earlier run looked at: its verdict stands (the manager's runs)."""
         from .subtitles.verification import unchanged_candidates_can_skip
 
-        if (
-            args.prepare_only
-            and unchanged_candidates_can_skip(
-                previous_candidate_fingerprint,
-                candidate_fingerprint,
-                getattr(args, "previous_candidate_outcome", "unknown"),
+        args = self.args
+        fingerprint = _subtitle_candidate_set_fingerprint(found)
+        print(f"SUBTITLE_CANDIDATE_FINGERPRINT={fingerprint}")
+        print(f"SUBTITLE_CANDIDATE_COUNT={len(found)}")
+        evaluated = str(getattr(args, "evaluated_candidate_fingerprint", "") or "").strip()
+        previous = str(getattr(args, "previous_candidate_fingerprint", "") or "").strip()
+        unchanged = fingerprint == evaluated or (
+            unchanged_candidates_can_skip(
+                previous, fingerprint, getattr(args, "previous_candidate_outcome", "unknown")
             )
             and not args.force_search
-            and not args.resync
-            and args.sub is None
-        ):
-            logger.info(
-                "SKIP step=subtitle.alignment video=%s reason=candidate_set_unchanged fingerprint=%s candidates=%s",
-                video.name,
-                candidate_fingerprint[:12],
-                len(candidate_fingerprint_inputs),
-            )
-            print(t("cli.candidatesUnchanged"))
-            print("PREPARE_STATUS=waiting_unchanged_candidates")
-            return 4
+        )
+        if not (args.prepare_only and unchanged and not args.resync and args.sub is None):
+            return False
+        self.logger.info(
+            "SKIP step=subtitle.alignment video=%s reason=candidate_set_unchanged fingerprint=%s candidates=%s",
+            self.video.name,
+            fingerprint[:12],
+            len(found),
+        )
+        print(t("cli.candidatesUnchanged"))
+        print("PREPARE_STATUS=waiting_unchanged_candidates")
+        return True
 
-        if (
-            config.matching.evaluate_all_jimaku
-            and len(candidates) > 1
-            and config.sync.enabled
-            and not args.no_sync
-        ):
-            reporter.update(
-                SubtitleJobStage.ALIGNING,
-                video=video.name,
-                candidates=len(candidates),
+    def _align_candidates(self, candidates: list[SubtitleCandidate]) -> None:
+        video, args, config, llm = self.video, self.args, self.config, self.llm
+        compare = self.sync_enabled and config.matching.evaluate_all_jimaku and len(candidates) > 1
+        to_align = candidates
+        if not compare:
+            chosen = _choose_with_optional_llm(
+                candidates, self.identity, llm, config.llm.ambiguity_margin, allow_llm=False
             )
-            print(tn("cli.comparingCandidates", len(candidates)))
-            best, optimized_path, result = optimize_candidates(
-                video,
-                candidates,
-                config.paths.cache_dir,
-                config.sync,
-                ffmpeg_path=config.tools.ffmpeg,
-                ffprobe_path=config.tools.ffprobe,
-                alass_path=config.tools.alass,
-                force=args.resync,
-                verbose=True,
-                prefer_srt=config.matching.prefer_srt,
-                srt_tolerance_ratio=config.matching.srt_alignment_tolerance_ratio,
-                srt_tolerance_absolute=config.matching.srt_alignment_tolerance_absolute,
-                llm=llm,
-                validate_embedded_reference_with_llm=config.llm.validate_embedded_reference,
+            to_align = [chosen] if chosen is not None else []
+            if chosen is not None and chosen.source == "jimaku":
+                _print_jimaku_entry(chosen)
+                print(t("cli.downloadedSubtitles", path=chosen.path))
+            elif chosen is not None:
+                print(t("cli.localSubtitles", path=chosen.path, score=f"{chosen.score:.1f}"))
+            if chosen is not None and (_is_image(chosen.path) or not self.sync_enabled):
+                self.candidate, self.source, self.subtitle = chosen, chosen.source, chosen.path
+                to_align = []
+        if to_align:
+            self.reporter.update(SubtitleJobStage.ALIGNING, video=video.name, candidates=len(to_align))
+            print(tn("cli.comparingCandidates", len(to_align)) if compare else t("cli.syncAnalyzing"))
+            best, aligned_path, result = _align_text(
+                video, to_align, args, config, llm, verbose=compare or args.verbose
             )
-            alignment_result = dict(result)
-            reporter.update(SubtitleJobStage.VALIDATING, video=video.name)
-            if best is not None and optimized_path is not None:
-                selected_candidate = best
-                selected_source = best.source
-                subtitle = optimized_path
-                already_synced = True
-                print(t("cli.selectedCandidate", name=best.name, source=best.source))
-                if best.source == "jimaku":
-                    print(
-                        f"Jimaku entry: {best.details.get('entry_name', '-')} "
-                        f"(id={best.details.get('entry_id', '-')})"
-                    )
-                _print_sync_result(subtitle, result)
+            self.alignment = dict(result)
+            self.reporter.update(SubtitleJobStage.VALIDATING, video=video.name)
+            if best is not None and aligned_path is not None:
+                self.candidate = best
+                self.source = best.source
+                self.subtitle = aligned_path
+                self.synced = True
+                if compare:
+                    print(t("cli.selectedCandidate", name=best.name, source=best.source))
+                    if best.source == "jimaku":
+                        _print_jimaku_entry(best)
+                _print_sync_result(self.subtitle, result)
             elif result.get("candidate_quality_accepted") is False:
-                print(
-                    t(
-                        "cli.qualityRejected",
-                        reason=message(
-                            str(result.get("candidate_quality_reason", err("sync.lowConfidence")))
-                        ),
-                    )
-                )
-            if (
-                subtitle is None
-                and candidates
-                and all(
-                    candidate.path.suffix.casefold() in IMAGE_SUBTITLE_EXTENSIONS | {".pgs"}
-                    for candidate in candidates
-                )
-            ):
+                _print_rejected(to_align, result)
+            if self.subtitle is None and all(_is_image(candidate.path) for candidate in to_align):
                 chosen = _choose_with_optional_llm(
-                    candidates,
-                    identity,
-                    llm,
-                    config.llm.ambiguity_margin,
-                    allow_llm=False,
+                    to_align, self.identity, llm, config.llm.ambiguity_margin, allow_llm=False
                 )
                 if chosen is not None:
-                    selected_candidate = chosen
-                    selected_source = chosen.source
-                    subtitle = chosen.path
-                    print(t("cli.imageCandidate", path=subtitle))
-        else:
-            chosen = _choose_with_optional_llm(
-                candidates,
-                identity,
-                llm,
-                config.llm.ambiguity_margin,
-                allow_llm=False,
-            )
-            if chosen is not None:
-                selected_candidate = chosen
-                selected_source = chosen.source
-                subtitle = chosen.path
-                if chosen.source == "jimaku":
-                    print(
-                        f"Jimaku entry: {chosen.details.get('entry_name', '-')} "
-                        f"(id={chosen.details.get('entry_id', '-')})"
-                    )
-                    print(t("cli.downloadedSubtitles", path=subtitle))
-                else:
-                    print(t("cli.localSubtitles", path=subtitle, score=f"{chosen.score:.1f}"))
+                    self.candidate = chosen
+                    self.source = chosen.source
+                    self.subtitle = chosen.path
+                    print(t("cli.imageCandidate", path=self.subtitle))
 
-        raw_unsynced_candidate = _confident_raw_unsynced_candidate(
-            candidates,
-            expected_episode=(int(args.episode_hint) if args.episode_hint is not None else identity.episode),
-            manually_selected=bool(args.sub is not None),
-            minimum_score=max(
-                float(config.matching.local_min_score),
-                float(config.matching.jimaku_min_score),
-            ),
-            alignment_result=alignment_result,
-            video=video,
-            cache_dir=config.paths.cache_dir,
-            ffprobe_path=config.tools.ffprobe,
-        )
-
-        pipeline_timer.mark("candidate_selection", selected=subtitle or "")
-
-    if subtitle is not None and not args.no_sync and not already_synced:
-        reporter.update(SubtitleJobStage.ALIGNING, video=video.name, candidates=1)
+    def _align_given_file(self) -> None:
+        """A file given on the command line, or an image subtitle found alone."""
+        if self.subtitle is None or not self.sync_enabled or self.synced:
+            return
+        video, args, config, llm = self.video, self.args, self.config, self.llm
+        self.reporter.update(SubtitleJobStage.ALIGNING, video=video.name, candidates=1)
         print(t("cli.syncAnalyzing"))
-        candidate_path = subtitle
-        synchronized_path, result = _sync_one(video, subtitle, args, config, llm)
-        alignment_result = dict(result)
-        if selected_candidate is not None:
-            alignment_result.setdefault(
-                "candidate_context",
-                {
-                    "source": selected_candidate.source,
-                    "filename_score": selected_candidate.score,
-                    **selected_candidate.details,
-                },
-            )
-        reporter.update(SubtitleJobStage.VALIDATING, video=video.name)
-        _print_sync_result(synchronized_path, result)
-        is_bitmap_candidate = candidate_path.suffix.casefold() in (IMAGE_SUBTITLE_EXTENSIONS | {".pgs"})
-        if is_bitmap_candidate:
+        if _is_image(self.subtitle):
+            synchronized_path, result = _align_image(video, self.subtitle, args, config, llm)
             # OCR can still use the original PGS when optional onset-based
             # synchronization has no suitable embedded text reference.
-            accepted = True
-            subtitle = synchronized_path if bool(result.get("sync_was_successful")) else candidate_path
+            self.subtitle = synchronized_path if bool(result.get("sync_was_successful")) else self.subtitle
         else:
-            accepted, quality_reason = subtitle_quality_accepted(result)
-            subtitle = synchronized_path
-            if not accepted:
-                print(t("cli.candidateRejected", name=candidate_path.name, reason=message(quality_reason)))
-                subtitle = None
-                rescued = _rescue_rejected_single_candidate(
-                    video, candidate_path, selected_candidate, result, args, config
-                )
-                if rescued is not None:
-                    subtitle, result = rescued
-                    alignment_result = dict(result)
-                    accepted = True
-                    _print_sync_result(subtitle, result)
-        pipeline_timer.mark("single_candidate_sync", accepted=accepted)
+            given = SubtitleCandidate(path=self.subtitle, source="manual", score=0.0, name=self.subtitle.name)
+            _best, self.subtitle, result = _align_text(
+                video, [given], args, config, llm, verbose=args.verbose
+            )
+            if self.subtitle is None:
+                _print_rejected([given], result)
+        self.alignment = dict(result)
+        self.reporter.update(SubtitleJobStage.VALIDATING, video=video.name)
+        if self.subtitle is not None:
+            _print_sync_result(self.subtitle, result)
+        self.timer.mark("single_candidate_sync", accepted=self.subtitle is not None)
 
-    if subtitle is None and bitmap_candidate_fallback is not None:
-        selected_candidate = bitmap_candidate_fallback
-        selected_source = bitmap_candidate_fallback.source
-        subtitle = bitmap_candidate_fallback.path
-        already_synced = False
-        print(t("cli.usingImageFallback", path=subtitle))
-        if not args.no_sync:
-            reporter.update(SubtitleJobStage.ALIGNING, video=video.name, candidates=1)
-            synchronized_path, result = _sync_one(video, subtitle, args, config, llm)
-            alignment_result = dict(result)
+    def _fall_back_to_images(self) -> None:
+        """No text subtitles passed: the image subtitles found next to them."""
+        if self.subtitle is not None or self.image_candidate is None:
+            return
+        video, args, config, llm = self.video, self.args, self.config, self.llm
+        chosen = self.image_candidate
+        self.candidate = chosen
+        self.source = chosen.source
+        self.subtitle = chosen.path
+        self.synced = False
+        print(t("cli.usingImageFallback", path=self.subtitle))
+        if self.sync_enabled:
+            self.reporter.update(SubtitleJobStage.ALIGNING, video=video.name, candidates=1)
+            synchronized_path, result = _align_image(video, self.subtitle, args, config, llm)
+            self.alignment = dict(result)
             _print_sync_result(synchronized_path, result)
             if bool(result.get("sync_was_successful")):
-                subtitle = synchronized_path
+                self.subtitle = synchronized_path
 
-    if config.matching.ocr_image_subtitles and not args.fast_play and not args.text_only:
+    def _read_images(self) -> None:
+        """Image subtitles turned into text (OCR), when Settings allow it."""
+        video, args, config = self.video, self.args, self.config
+        if not config.matching.ocr_image_subtitles or args.fast_play or args.text_only:
+            return
         image_path = (
-            subtitle
-            if subtitle is not None and subtitle.suffix.casefold() in IMAGE_SUBTITLE_EXTENSIONS | {".pgs"}
+            self.subtitle
+            if self.subtitle is not None
+            and self.subtitle.suffix.casefold() in IMAGE_SUBTITLE_EXTENSIONS | {".pgs"}
             else None
         )
         embedded_stream_index = (
-            embedded_bitmap_fallback.stream_index
+            self.embedded_bitmap.stream_index
             if image_path is None
-            and subtitle is None
-            and subtitle_id is None
-            and embedded_bitmap_fallback is not None
+            and self.subtitle is None
+            and self.subtitle_id is None
+            and self.embedded_bitmap is not None
             else None
         )
-        if image_path is not None or embedded_stream_index is not None:
-            print(t("cli.ocrStarting"))
-            try:
-                ocr_subtitle, ocr_result = image_subtitle_to_srt(
-                    video,
-                    config.paths.cache_dir,
-                    subtitle_path=image_path,
-                    embedded_stream_index=embedded_stream_index,
-                    embedded_codec=(
-                        embedded_bitmap_fallback.codec
-                        if embedded_stream_index is not None and embedded_bitmap_fallback is not None
-                        else None
-                    ),
-                    ffmpeg_path=config.tools.ffmpeg,
-                    ffprobe_path=config.tools.ffprobe,
-                    force=args.resync,
-                )
-            except (OCRUnavailableError, OCRConversionError, OSError, ValueError) as exc:
-                ocr_subtitle = None
-                ocr_result = {"reason": "ocr_error", "error": str(exc)}
-            logger.info(
-                "RESULT step=subtitle.ocr_prepare video=%s source=%s embedded_stream=%s result=%s",
-                video.name,
-                image_path or "",
-                embedded_stream_index,
-                ocr_result,
+        if image_path is None and embedded_stream_index is None:
+            return
+        print(t("cli.ocrStarting"))
+        try:
+            ocr_subtitle, ocr_result = image_subtitle_to_srt(
+                video,
+                config.paths.cache_dir,
+                subtitle_path=image_path,
+                embedded_stream_index=embedded_stream_index,
+                embedded_codec=(
+                    self.embedded_bitmap.codec
+                    if embedded_stream_index is not None and self.embedded_bitmap is not None
+                    else None
+                ),
+                ffmpeg_path=config.tools.ffmpeg,
+                ffprobe_path=config.tools.ffprobe,
+                force=args.resync,
             )
-            ocr_quality = ocr_result.get("quality", {}) if isinstance(ocr_result, dict) else {}
-            ocr_accepted = bool(ocr_quality.get("accepted", True))
-            if ocr_subtitle is not None and ocr_accepted:
-                generated_by_ocr = True
-                ocr_source_path = image_path
-                ocr_source_embedded_stream_index = embedded_stream_index
-                subtitle = ocr_subtitle
-                subtitle_id = None
-                embedded_bitmap_fallback = None
-                already_synced = True
-                print(tn("cli.ocrDone", ocr_result.get("cue_count", 0), path=ocr_subtitle))
-                pipeline_timer.mark(
-                    "subtitle_ocr",
-                    reason=ocr_result.get("reason"),
-                    cues=ocr_result.get("cue_count", 0),
-                )
-            else:
-                reason = ocr_result.get("error", ocr_result.get("reason", "unknown"))
-                if ocr_subtitle is not None and not ocr_accepted:
-                    reason = "quality_review:" + ",".join(ocr_quality.get("warnings", []))
-                print(t("cli.ocrFailed", reason=str(reason)))
-
-    if (
-        subtitle is not None
-        and not args.fast_play
-        and (
-            (config.matching.convert_ass_to_srt and subtitle.suffix.casefold() in {".ass", ".ssa"})
-            # WebVTT always: the sync engines take no .vtt.
-            or subtitle.suffix.casefold() == ".vtt"
+        except (OCRUnavailableError, OCRConversionError, OSError, ValueError) as exc:
+            ocr_subtitle = None
+            ocr_result = {"reason": "ocr_error", "error": str(exc)}
+        self.logger.info(
+            "RESULT step=subtitle.ocr_prepare video=%s source=%s embedded_stream=%s result=%s",
+            video.name,
+            image_path or "",
+            embedded_stream_index,
+            ocr_result,
         )
-    ):
+        ocr_quality = ocr_result.get("quality", {}) if isinstance(ocr_result, dict) else {}
+        ocr_accepted = bool(ocr_quality.get("accepted", True))
+        if ocr_subtitle is not None and ocr_accepted:
+            self.generated_by_ocr = True
+            self.ocr_source_path = image_path
+            self.ocr_source_stream = embedded_stream_index
+            self.subtitle = ocr_subtitle
+            self.subtitle_id = None
+            self.embedded_bitmap = None
+            self.synced = True
+            print(tn("cli.ocrDone", ocr_result.get("cue_count", 0), path=ocr_subtitle))
+            self.timer.mark(
+                "subtitle_ocr",
+                reason=ocr_result.get("reason"),
+                cues=ocr_result.get("cue_count", 0),
+            )
+        else:
+            reason = ocr_result.get("error", ocr_result.get("reason", "unknown"))
+            if ocr_subtitle is not None and not ocr_accepted:
+                reason = "quality_review:" + ",".join(ocr_quality.get("warnings", []))
+            print(t("cli.ocrFailed", reason=str(reason)))
+
+    def _convert_to_srt(self) -> None:
+        subtitle, args, config = self.subtitle, self.args, self.config
+        if subtitle is None or args.fast_play:
+            return
+        suffix = subtitle.suffix.casefold()
+        # WebVTT always: the sync engines take no .vtt.
+        if suffix != ".vtt" and not (config.matching.convert_ass_to_srt and suffix in {".ass", ".ssa"}):
+            return
         converted, conversion_result = convert_to_plain_srt(
             subtitle,
             config.paths.cache_dir,
@@ -3072,8 +3146,8 @@ def process_video(
             verbose=args.verbose,
         )
         if converted != subtitle:
-            subtitle = converted
-            print(t("cli.assConverted", path=subtitle))
+            self.subtitle = converted
+            print(t("cli.assConverted", path=self.subtitle))
         else:
             print(
                 t(
@@ -3081,224 +3155,236 @@ def process_video(
                     error=message(str(conversion_result.get("error", conversion_result.get("reason")))),
                 )
             )
-        pipeline_timer.mark("subtitle_conversion", reason=conversion_result.get("reason"))
+        self.timer.mark("subtitle_conversion", reason=conversion_result.get("reason"))
 
-    if (
-        subtitle is not None
-        and subtitle.suffix.casefold() == ".srt"
-        and selected_candidate is not None
-        and not args.fast_play
-    ):
-        timing_reference_raw = str(alignment_result.get("timing_reference") or "").strip()
+    def _repair_known_source(self) -> None:
+        """A release whose file is known to be shifted or cut (source_repairs)."""
+        subtitle, candidate, args = self.subtitle, self.candidate, self.args
+        if subtitle is None or subtitle.suffix.casefold() != ".srt" or candidate is None or args.fast_play:
+            return
+        timing_reference_raw = str(self.alignment.get("timing_reference") or "").strip()
         timing_reference = Path(timing_reference_raw).expanduser() if timing_reference_raw else None
         repaired_subtitle, source_repair = apply_known_source_repair(
             subtitle,
-            config.paths.cache_dir,
+            self.config.paths.cache_dir,
             media_id=(int(args.media_id) if args.media_id is not None else None),
             episode=(int(args.episode_hint) if args.episode_hint is not None else None),
-            candidate_name=selected_candidate.name,
+            candidate_name=candidate.name,
             timing_reference=timing_reference,
             force=args.resync,
         )
         if repaired_subtitle != subtitle:
-            subtitle = repaired_subtitle
-            alignment_result["source_repair"] = source_repair
-            logger.info(
+            self.subtitle = repaired_subtitle
+            self.alignment["source_repair"] = source_repair
+            self.logger.info(
                 "REPAIR step=subtitle.known_source source=%s rule=%s output=%s",
-                selected_candidate.name,
+                candidate.name,
                 source_repair.get("rule"),
-                subtitle,
+                self.subtitle,
             )
             if not args.prepare_only:
                 print(t("cli.knownSourceRepaired"))
 
-    if subtitle is not None and subtitle.suffix.casefold() == ".srt":
-        reporter.update(SubtitleJobStage.SELECTING, video=video.name)
-        source_subtitle = subtitle
+    def _clean_for_playback(self) -> None:
+        subtitle, args = self.subtitle, self.args
+        if subtitle is None or subtitle.suffix.casefold() != ".srt":
+            return
+        self.reporter.update(SubtitleJobStage.SELECTING, video=self.video.name)
         cleaned_subtitle, cleanup_result = clean_srt_for_playback(
             subtitle,
-            config.paths.cache_dir,
+            self.config.paths.cache_dir,
             force=args.resync,
         )
         if cleaned_subtitle != subtitle:
-            subtitle = cleaned_subtitle
+            self.subtitle = cleaned_subtitle
             if not args.fast_play:
-                print(t("cli.srtCleaned", path=subtitle))
+                print(t("cli.srtCleaned", path=self.subtitle))
         elif args.verbose and cleanup_result.get("reason") not in {"already_clean", "cached"}:
             print(f"SRT cleanup skipped: {cleanup_result.get('reason')}")
-        configure_logging().info(
+        self.logger.info(
             "RESULT step=subtitle.playback_clean source=%s output=%s reason=%s cues=%s conflicts=%s",
-            source_subtitle,
             subtitle,
+            self.subtitle,
             cleanup_result.get("reason"),
             cleanup_result.get("cue_count"),
             cleanup_result.get("conflict_count"),
         )
-        pipeline_timer.mark(
+        self.timer.mark(
             "playback_clean",
             reason=cleanup_result.get("reason"),
             conflicts=cleanup_result.get("conflict_count"),
         )
 
-    if subtitle is None and subtitle_id is None and embedded_bitmap_fallback is not None:
-        selected_source = "embedded_bitmap"
-        subtitle_id = embedded_bitmap_fallback.subtitle_id
-        print(t("cli.usingEmbeddedImageTrack", sid=subtitle_id, codec=embedded_bitmap_fallback.codec))
+    def _fall_back_to_embedded_images(self) -> None:
+        if self.has_subtitles or self.embedded_bitmap is None:
+            return
+        self.source = "embedded_bitmap"
+        self.subtitle_id = self.embedded_bitmap.subtitle_id
+        print(t("cli.usingEmbeddedImageTrack", sid=self.subtitle_id, codec=self.embedded_bitmap.codec))
 
-    if subtitle is None and subtitle_id is None:
-        if args.prepare_only:
-            from .subtitles.verification import verification_failure
+    # ------------------------------------------------------------------ the result for the manager
+    def _stop_without_subtitles(self) -> int | None:
+        if self.has_subtitles:
+            return None
+        if not self.args.prepare_only:
+            print(t("cli.subtitlesNotFound"))
+            return None
+        from .subtitles.verification import verification_failure
 
-            failure = verification_failure(alignment_result)
-            if failure and (failure["retryable"] or raw_unsynced_candidate is None):
-                metadata = {
-                    "alignment": alignment_result,
-                    "verification_failure": failure,
-                    "quality": {"accepted": False, "reason": failure["reason"]},
-                }
-                reporter.update(SubtitleJobStage.WAITING_VERIFICATION, video=video.name, **failure)
-                print(t("cli.speechCheckIncomplete", reason=failure["reason"]))
-                print("PREPARED_SUBTITLE_META=" + json.dumps(metadata, ensure_ascii=False, default=str))
-                print("PREPARE_STATUS=waiting_verification")
-                return 4
-            if raw_unsynced_candidate is not None:
-                metadata = {
-                    "source": raw_unsynced_candidate.source,
-                    "name": raw_unsynced_candidate.name,
-                    "filename_score": raw_unsynced_candidate.score,
-                    "candidate_path": str(raw_unsynced_candidate.path),
-                    "raw_unsynced_path": str(raw_unsynced_candidate.path),
-                    "final_path": "",
-                    "details": raw_unsynced_candidate.details,
-                    "alignment": alignment_result,
-                    "quality": {"accepted": False, "reason": "couldnt_sync"},
-                }
-                if failure:
-                    metadata["verification_failure"] = failure
-                reporter.update(SubtitleJobStage.WAITING_SOURCE, video=video.name)
-                print(t("cli.confidentButUnsynced"))
-                print("PREPARED_RAW_SUBTITLE=" + str(raw_unsynced_candidate.path))
-                print("PREPARED_SUBTITLE_META=" + json.dumps(metadata, ensure_ascii=False, default=str))
-                print("PREPARE_STATUS=couldnt_sync")
-                return 4
-            reporter.update(SubtitleJobStage.WAITING_SOURCE, video=video.name)
-            print(t("cli.subtitlesNotFoundYet"))
-            print("PREPARE_STATUS=waiting_subtitles")
+        video, raw = self.video, self.raw_candidate
+        failure = verification_failure(self.alignment)
+        if failure and (failure["retryable"] or raw is None):
+            metadata = {
+                "alignment": self.alignment,
+                "verification_failure": failure,
+                "quality": {"accepted": False, "reason": failure["reason"]},
+            }
+            self.reporter.update(SubtitleJobStage.WAITING_VERIFICATION, video=video.name, **failure)
+            print(t("cli.speechCheckIncomplete", reason=failure["reason"]))
+            print("PREPARED_SUBTITLE_META=" + json.dumps(metadata, ensure_ascii=False, default=str))
+            print("PREPARE_STATUS=waiting_verification")
             return 4
-        print(t("cli.subtitlesNotFound"))
+        if raw is not None:
+            metadata = {
+                "source": raw.source,
+                "name": raw.name,
+                "filename_score": raw.score,
+                "candidate_path": str(raw.path),
+                "raw_unsynced_path": str(raw.path),
+                "final_path": "",
+                "details": raw.details,
+                "alignment": self.alignment,
+                "quality": {"accepted": False, "reason": "couldnt_sync"},
+            }
+            if failure:
+                metadata["verification_failure"] = failure
+            self.reporter.update(SubtitleJobStage.WAITING_SOURCE, video=video.name)
+            print(t("cli.confidentButUnsynced"))
+            print("PREPARED_RAW_SUBTITLE=" + str(raw.path))
+            print("PREPARED_SUBTITLE_META=" + json.dumps(metadata, ensure_ascii=False, default=str))
+            print("PREPARE_STATUS=couldnt_sync")
+            return 4
+        self.reporter.update(SubtitleJobStage.WAITING_SOURCE, video=video.name)
+        print(t("cli.subtitlesNotFoundYet"))
+        print("PREPARE_STATUS=waiting_subtitles")
+        return 4
 
-    selected_image_subtitle = bool(
-        (subtitle is not None and subtitle.suffix.casefold() in IMAGE_SUBTITLE_EXTENSIONS)
-        or (
-            subtitle is None
-            and embedded_bitmap_fallback is not None
-            and subtitle_id == embedded_bitmap_fallback.subtitle_id
-        )
-    )
+    @property
+    def _image_subtitle(self) -> bool:
+        """What was chosen is pictures of text: it plays, but text is still looked for."""
+        if self.subtitle is not None:
+            return self.subtitle.suffix.casefold() in IMAGE_SUBTITLE_EXTENSIONS
+        return self.embedded_bitmap is not None and self.subtitle_id == self.embedded_bitmap.subtitle_id
 
-    if (
-        (subtitle is not None or subtitle_id is not None)
-        and not selected_image_subtitle
-        and args.sub is None
-        and args.embedded_sid is None
-        and not args.force_search
-        and not args.fast_play
-        and not pipeline_cache_hit
-    ):
+    def _remember_result(self) -> None:
+        """The next run of this video takes the same subtitles without looking again."""
+        video, args, config = self.video, self.args, self.config
+        if (
+            not self.has_subtitles
+            or self._image_subtitle
+            or args.sub is not None
+            or args.embedded_sid is not None
+            or args.force_search
+            or args.fast_play
+            or self.from_cache
+        ):
+            return
         try:
             manifest = save_final_pipeline_result(
                 video,
                 config,
-                subtitle=subtitle,
-                subtitle_id=subtitle_id,
-                dependency=subtitle,
-                source=("ocr" if generated_by_ocr else "external" if subtitle is not None else "embedded"),
-                raw_source=(selected_candidate.path if selected_candidate is not None else None),
-                alignment=alignment_result if isinstance(alignment_result, dict) else None,
+                subtitle=self.subtitle,
+                subtitle_id=self.subtitle_id,
+                dependency=self.subtitle,
+                source=(
+                    "ocr"
+                    if self.generated_by_ocr
+                    else "external"
+                    if self.subtitle is not None
+                    else "embedded"
+                ),
+                raw_source=(self.candidate.path if self.candidate is not None else None),
+                alignment=self.alignment if isinstance(self.alignment, dict) else None,
                 candidate_details=(
-                    selected_candidate.details
-                    if selected_candidate is not None and isinstance(selected_candidate.details, dict)
+                    self.candidate.details
+                    if self.candidate is not None and isinstance(self.candidate.details, dict)
                     else None
                 ),
             )
         except OSError as exc:
             # Only the shortcut for the next run is lost (a full disk, a removed video):
             # the subtitles prepared just now are still used.
-            logger.warning(
+            self.logger.warning(
                 "SKIP step=pipeline.final_cache video=%s cache=write_failed error=%r", video.name, str(exc)
             )
-            pipeline_timer.mark("final_cache", cache="write_failed")
-        else:
-            logger.info(
-                "RESULT step=pipeline.final_cache video=%s cache=write manifest=%s subtitle=%s embedded_sid=%s",
-                video.name,
-                manifest,
-                subtitle or "",
-                subtitle_id,
-            )
-            pipeline_timer.mark("final_cache", cache="write")
+            self.timer.mark("final_cache", cache="write_failed")
+            return
+        self.logger.info(
+            "RESULT step=pipeline.final_cache video=%s cache=write manifest=%s subtitle=%s embedded_sid=%s",
+            video.name,
+            manifest,
+            self.subtitle or "",
+            self.subtitle_id,
+        )
+        self.timer.mark("final_cache", cache="write")
 
-    if args.prepare_only:
-        quality_input = dict(alignment_result)
-        if subtitle_id is not None and not quality_input:
-            quality_input = {
+    def _report_prepared(self) -> int:
+        """Print what the manager reads: the metadata, then the file or track and the status."""
+        video, args, config = self.video, self.args, self.config
+        evidence = dict(self.alignment)
+        if self.subtitle_id is not None and not evidence:
+            evidence = {
                 "sync_was_successful": True,
                 "reference_alignment_reliable": True,
                 "engine": "embedded-exact",
                 "reason": "embedded_exact_video_clock",
             }
-        quality_accepted = bool(
-            not selected_image_subtitle and (subtitle is not None or subtitle_id is not None)
-        )
-        quality_reason = str(
-            quality_input.get("candidate_quality_reason")
-            or quality_input.get("reason")
-            or ("embedded exact video clock" if subtitle_id is not None else "prepared")
-        )
         quality = quality_from_result(
-            quality_input,
-            accepted=quality_accepted,
-            reason=quality_reason,
+            evidence,
+            accepted=not self._image_subtitle and self.has_subtitles,
+            reason=str(
+                evidence.get("candidate_quality_reason")
+                or evidence.get("reason")
+                or ("embedded exact video clock" if self.subtitle_id is not None else "prepared")
+            ),
         )
-        metadata = {
-            "source": selected_source or (selected_candidate.source if selected_candidate else ""),
-            "name": selected_candidate.name
-            if selected_candidate
-            else (subtitle.name if subtitle else "embedded" if subtitle_id is not None else ""),
-            # The public score is final prepared quality. Filename ranking is
-            # retained only as discovery evidence and never drives upgrades.
-            "score": quality.score,
-            "filename_score": selected_candidate.score if selected_candidate else None,
-            "candidate_path": str(selected_candidate.path) if selected_candidate else str(subtitle or ""),
-            "final_path": str(subtitle or ""),
-            "embedded_sid": subtitle_id,
-            "details": selected_candidate.details if selected_candidate else {},
-            "generated_by_ocr": bool(generated_by_ocr),
-            "ocr_source_path": str(ocr_source_path or ""),
-            "ocr_source_embedded_stream_index": ocr_source_embedded_stream_index,
-            "alignment": quality_input,
-            "quality": quality.as_dict(),
-        }
+        metadata = self._metadata(evidence, quality)
+        if args.compare_with is not None and self.subtitle is not None and not self.generated_by_ocr:
+            from .subtitles import agreement
+
+            metadata["timing_agreement"] = agreement.compare_files(
+                video,
+                args.compare_with,
+                self.subtitle,
+                config.paths.cache_dir,
+                ffmpeg=config.tools.ffmpeg,
+                ffprobe=config.tools.ffprobe,
+            )
+            self.logger.info(
+                "RESULT step=subtitle.timing_agreement video=%s %s",
+                video.name,
+                json.dumps(metadata["timing_agreement"], ensure_ascii=False, sort_keys=True),
+            )
         print("PREPARED_SUBTITLE_META=" + json.dumps(metadata, ensure_ascii=False, default=str))
-        if selected_image_subtitle:
-            reporter.update(SubtitleJobStage.WAITING_SOURCE, video=video.name, bitmap=True)
+        if self._image_subtitle:
+            self.reporter.update(SubtitleJobStage.WAITING_SOURCE, video=video.name, bitmap=True)
             # Bitmap PGS/SUP is a Library-only fallback, never a completed
             # background preparation result. Remove a manifest written by an
             # older release so future retries continue searching for text.
             invalidate_final_pipeline_result(video, config)
-            if subtitle is not None:
-                print(f"PREPARED_SUBTITLE={subtitle}")
-            elif embedded_bitmap_fallback is not None:
-                print(f"PREPARED_EMBEDDED_SID={subtitle_id or embedded_bitmap_fallback.subtitle_id}")
+            if self.subtitle is not None:
+                print(f"PREPARED_SUBTITLE={self.subtitle}")
+            elif self.embedded_bitmap is not None:
+                print(f"PREPARED_EMBEDDED_SID={self.subtitle_id or self.embedded_bitmap.subtitle_id}")
             print("PREPARE_STATUS=waiting_text_subtitles")
             return 4
-        if double_boundary is not None:
-            print(f"PREPARED_PART_BOUNDARY={double_boundary:.3f}")
-        print(f"PREPARED_SUBTITLE={subtitle or ''}")
-        if subtitle_id is not None:
-            print(f"PREPARED_EMBEDDED_SID={subtitle_id}")
+        if self.part_boundary is not None:
+            print(f"PREPARED_PART_BOUNDARY={self.part_boundary:.3f}")
+        print(f"PREPARED_SUBTITLE={self.subtitle or ''}")
+        if self.subtitle_id is not None:
+            print(f"PREPARED_EMBEDDED_SID={self.subtitle_id}")
         print("PREPARE_STATUS=ready")
-        reporter.update(
+        self.reporter.update(
             SubtitleJobStage.READY,
             video=video.name,
             confidence=quality.confidence.value,
@@ -3306,235 +3392,293 @@ def process_video(
         )
         return 0
 
-    tracking_file: Path | None = None
-    tracker_script: Path | None = Path(str(files("pudge").joinpath("mpv_scripts/pudge_anilist.lua")))
-    tracker_env: dict[str, str] = {
-        "PUDGE_PYTHON": python_executable(),
-        "PUDGE_CONFIG": str(config.config_path),
-        "PUDGE_UI_LANGUAGE": config.ui.language,
-        # The mpv scripts read their OSD texts from the interface catalog.
-        "PUDGE_LOCALE_FILE": str(catalog_path(config.ui.language)),
-        "PUDGE_APP_NAME": APP_NAME,
-        "PUDGE_PLAYBACK_ENABLED": "1" if config.playback.enabled else "0",
-        "PUDGE_PLAYBACK_VIDEO": str(video),
-        "PUDGE_PLAYBACK_INTERVAL": str(config.playback.save_interval_seconds),
-        "PUDGE_SHORTCUT_MARK_WATCHED": config.shortcuts.mpv_mark_watched,
-        "PUDGE_SHORTCUT_TRANSLATE_SUBTITLE": config.shortcuts.mpv_translate_subtitle,
-        "PUDGE_SHORTCUT_EXPLAIN_SUBTITLE": config.shortcuts.mpv_explain_subtitle,
-        # Line keys (pudge_line_keys.lua) and the carried-delay reset; "" leaves a key unbound.
-        **mpv_line_shortcut_env(config.shortcuts),
-        "PUDGE_LLM_CONFIGURED": "1"
-        if config.llm.enabled and config.llm.base_url and config.llm.model
-        else "0",
-        "PUDGE_SUBTITLE_PATH": str(subtitle or ""),
-        # The embedded track Pudge chose (no external file): the mpv script saves
-        # the z/x delay only while this track or the prepared file is shown.
-        "PUDGE_SUBTITLE_SID": str(subtitle_id) if subtitle is None and subtitle_id is not None else "",
-    }
-    if subtitle is not None or subtitle_id is not None:
-        # Every original file found for the episode, as extra tracks beside the prepared ones.
-        originals = _original_subtitles_for_playback(video, subtitle, config)
-        if originals:
-            tracker_env["PUDGE_SUBTITLE_ORIGINALS"] = json.dumps(
-                [str(path) for path in originals], ensure_ascii=False
+    def _metadata(self, evidence: dict[str, Any], quality: Any) -> dict[str, Any]:
+        subtitle, candidate = self.subtitle, self.candidate
+        return {
+            "source": self.source or (candidate.source if candidate else ""),
+            "name": candidate.name
+            if candidate
+            else (subtitle.name if subtitle else "embedded" if self.subtitle_id is not None else ""),
+            # The public score is final prepared quality. Filename ranking is
+            # retained only as discovery evidence and never drives upgrades.
+            "score": quality.score,
+            "filename_score": candidate.score if candidate else None,
+            "candidate_path": str(candidate.path) if candidate else str(subtitle or ""),
+            "final_path": str(subtitle or ""),
+            "embedded_sid": self.subtitle_id,
+            "details": candidate.details if candidate else {},
+            "generated_by_ocr": bool(self.generated_by_ocr),
+            "ocr_source_path": str(self.ocr_source_path or ""),
+            "ocr_source_embedded_stream_index": self.ocr_source_stream,
+            "alignment": evidence,
+            "quality": quality.as_dict(),
+        }
+
+    # ------------------------------------------------------------------ the player
+    def _play(self) -> int:
+        """mpv with the subtitles found; returns its exit code when it is closed."""
+        from .private_files import private_socket_dir
+
+        video, args, config = self.video, self.args, self.config
+        env = self._script_environment()
+        self._tell_the_progress_script(env)
+        # Replay / previous / next line and auto-pause at line end.
+        scripts = [_mpv_script("pudge_line_keys.lua")]
+        segments_file = self._skip_session(env, scripts)
+        segments_pending = segments_file is not None and _session_pending(segments_file)
+        arguments = self._player_arguments(env, scripts)
+        # Never in a shared /tmp: whoever connects to mpv's socket can run commands as this user.
+        ipc_socket = private_socket_dir() / f"pudge-mpv-{secrets.token_hex(10)}.sock"
+        command = build_mpv_command(
+            config.tools.mpv,
+            video,
+            self.subtitle,
+            self.subtitle_id,
+            arguments,
+            script=_mpv_script("pudge_anilist.lua"),
+            ipc_socket=ipc_socket,
+            extra_scripts=scripts,
+        )
+        self.timer.mark("ready_to_launch", subtitle=self.subtitle or "", embedded_sid=self.subtitle_id)
+        self.logger.info(
+            "EVENT mpv.launch video=%s subtitle=%s embedded_sid=%s sub_fix_timing=%s skip_segments=%s",
+            video,
+            self.subtitle or "",
+            self.subtitle_id,
+            next((arg for arg in command if arg.startswith("--sub-fix-timing")), ""),
+            ("pending" if segments_pending else "session") if segments_file is not None else "none",
+        )
+        stop_marker = None
+        if not args.dry_run:
+            # Kept for as long as mpv runs: background subtitle work stops for it (without it the
+            # scheduled agent started ffmpeg/ffsubsync while the user was watching).
+            # The marker names mpv's socket: the OP/ED detection may run while it is paused.
+            # Refreshed while mpv runs: a 6-hour-old marker of a long session is not "stale".
+            mark_foreground(config.paths.cache_dir, video=video, mpv_ipc=ipc_socket)
+            stop_marker = keep_foreground(config.paths.cache_dir)
+        playback_detection = None
+        if segments_pending and segments_file is not None:
+            playback_detection = _start_playback_intro_detection(config, video, segments_file)
+        try:
+            return run_mpv(
+                command,
+                dry_run=args.dry_run,
+                env_overrides=env,
+                focus=args.fullscreen,
             )
-    if tracking_anime is not None and tracking_episode is not None and config.anilist.access_token:
+        finally:
+            if playback_detection is not None:
+                playback_detection.stop()
+            if stop_marker is not None:
+                stop_marker()
+            ipc_socket.unlink(missing_ok=True)
+            # The tracking file stays: deleting it here beat the detached "count on
+            # close" helper (started as mpv exits) to it, so the episode was never
+            # counted. create_tracking_file removes old ones at the next launch.
+            if segments_file is not None:
+                try:
+                    segments_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _script_environment(self) -> dict[str, str]:
+        """What every script of Pudge in mpv is told about the video and Settings."""
+        from .mpv_assistant import llm_configured
+
+        video, config = self.video, self.config
+        env = {
+            "PUDGE_PYTHON": python_executable(),
+            "PUDGE_CONFIG": str(config.config_path),
+            "PUDGE_UI_LANGUAGE": config.ui.language,
+            # The mpv scripts read their OSD texts from the interface catalog.
+            "PUDGE_LOCALE_FILE": str(catalog_path(config.ui.language)),
+            "PUDGE_APP_NAME": APP_NAME,
+            "PUDGE_PLAYBACK_ENABLED": "1" if config.playback.enabled else "0",
+            "PUDGE_PLAYBACK_VIDEO": str(video),
+            "PUDGE_PLAYBACK_INTERVAL": str(config.playback.save_interval_seconds),
+            "PUDGE_SHORTCUT_MARK_WATCHED": config.shortcuts.mpv_mark_watched,
+            "PUDGE_SHORTCUT_TRANSLATE_SUBTITLE": config.shortcuts.mpv_translate_subtitle,
+            "PUDGE_SHORTCUT_EXPLAIN_SUBTITLE": config.shortcuts.mpv_explain_subtitle,
+            # Line keys (pudge_line_keys.lua) and the carried-delay reset; "" leaves a key unbound.
+            **mpv_line_shortcut_env(config.shortcuts),
+            "PUDGE_LLM_CONFIGURED": "1" if llm_configured(config) else "0",
+            "PUDGE_SUBTITLE_PATH": str(self.subtitle or ""),
+            # The embedded track Pudge chose (no external file): the mpv script saves
+            # the z/x delay only while this track or the prepared file is shown.
+            "PUDGE_SUBTITLE_SID": str(self.subtitle_id)
+            if self.subtitle is None and self.subtitle_id is not None
+            else "",
+        }
+        if self.has_subtitles:
+            # Every original file found for the episode, as extra tracks beside the prepared ones.
+            originals = _original_subtitles_for_playback(video, self.subtitle, config)
+            if originals:
+                env["PUDGE_SUBTITLE_ORIGINALS"] = json.dumps(
+                    [str(path) for path in originals], ensure_ascii=False
+                )
+        return env
+
+    def _tell_the_progress_script(self, env: dict[str, str]) -> None:
+        """The AniList entry whose progress pudge_anilist.lua updates near the end."""
+        config, anime = self.config, self.tracking_anime
+        if anime is None or self.tracking_episode is None or not config.anilist.access_token:
+            return
         threshold = max(0.1, min(0.99, config.anilist.watched_threshold))
-        title = tracking_anime.titles[0] if tracking_anime.titles else str(tracking_anime.id)
-        tracking_episode_end: int | None = None
-        tracking_boundary: float | None = None
-        double_hint = _double_episode_span_from_args(args)
-        if double_hint is not None and anime_hint is not None:
-            resolved_end = _tracking_episode_from_hint(anime_hint, double_hint[1], config, logger)
-            if (
-                resolved_end is not None
-                and resolved_end[0].id == tracking_anime.id
-                and resolved_end[1] == tracking_episode + 1
-            ):
-                tracking_episode_end = resolved_end[1]
-                # The boundary worked out in this run when none was passed (a run without
-                # --fast-play counted episode 1 at half the file).
-                boundary_value = getattr(args, "part_boundary", None) or double_boundary
-                tracking_boundary = float(boundary_value) if boundary_value and boundary_value > 0 else None
+        title = anime.titles[0] if anime.titles else str(anime.id)
+        episode_end, boundary = self._second_episode(anime, self.tracking_episode)
         tracking_file = create_tracking_file(
             config.paths.cache_dir,
             TrackingPayload(
-                video=str(video),
+                video=str(self.video),
                 title=title,
-                media_id=tracking_anime.id,
-                episode=tracking_episode,
-                total_episodes=tracking_anime.episodes,
+                media_id=anime.id,
+                episode=self.tracking_episode,
+                total_episodes=anime.episodes,
                 threshold=threshold,
-                mapping_key=tracking_mapping_key,
-                episode_end=tracking_episode_end,
-                part_boundary=tracking_boundary,
+                mapping_key=self.tracking_mapping_key,
+                episode_end=episode_end,
+                part_boundary=boundary,
             ),
         )
-        tracker_env.update(
+        env.update(
             {
                 "PUDGE_ANILIST_TRACKING_FILE": str(tracking_file),
                 "PUDGE_ANILIST_THRESHOLD": str(threshold),
                 "PUDGE_ANILIST_MAX_REMAINING_MINUTES": str(
                     max(0.0, config.anilist.watched_max_remaining_minutes)
                 ),
-                "PUDGE_ANILIST_MEDIA_ID": str(tracking_anime.id),
+                "PUDGE_ANILIST_MEDIA_ID": str(anime.id),
                 "PUDGE_ANILIST_TITLE": title,
-                "PUDGE_ANILIST_AUTO_UPDATE": "1" if tracking_auto else "0",
-                "PUDGE_PYTHON": python_executable(),
-                "PUDGE_CONFIG": str(config.config_path),
+                "PUDGE_ANILIST_AUTO_UPDATE": "1" if self.tracking_auto else "0",
             }
         )
-        if tracking_episode_end is not None:
+        if episode_end is not None:
             # Episode one of a two-episode file counts where episode two starts
             # (half the file when subtitles have not found the boundary).
-            tracker_env["PUDGE_ANILIST_PART_BOUNDARY"] = (
-                f"{tracking_boundary:.3f}" if tracking_boundary is not None else "half"
+            env["PUDGE_ANILIST_PART_BOUNDARY"] = f"{boundary:.3f}" if boundary is not None else "half"
+
+    def _second_episode(self, anime: AniListAnime, episode: int) -> tuple[int | None, float | None]:
+        """The second episode of a two-episode file and where it starts, when known."""
+        args = self.args
+        span = _double_episode_span_from_args(args)
+        if span is None or self.anime_hint is None:
+            return None, None
+        resolved = _tracking_episode_from_hint(self.anime_hint, span[1], self.config, self.logger)
+        if resolved is None or resolved[0].id != anime.id or resolved[1] != episode + 1:
+            return None, None
+        # The boundary worked out in this run when none was passed (a run without
+        # --fast-play counted episode 1 at half the file).
+        boundary = getattr(args, "part_boundary", None) or self.part_boundary
+        return resolved[1], float(boundary) if boundary and boundary > 0 else None
+
+    def _skip_session(self, env: dict[str, str], scripts: list[Path]) -> Path | None:
+        """The OP/ED skip button: only already detected segments; never analysed here. A file
+        without them gets a pending session that a background step fills while mpv plays."""
+        config = self.config
+        if not getattr(config.playback, "skip_segments_enabled", True):
+            return None
+        scripts.append(_mpv_script("pudge_skip_segments.lua"))
+        env["PUDGE_SHORTCUT_SKIP_SEGMENT"] = config.shortcuts.mpv_skip_segment
+        if self.args.dry_run:
+            return None
+        try:
+            from .intro_skipper import detection_enabled, write_playback_session
+
+            session = write_playback_session(
+                config.paths.cache_dir, self.video, pending=detection_enabled(config)
             )
+        except Exception as exc:  # noqa: BLE001 - skipping is optional
+            self.logger.warning("FAIL step=intro_skipper.session error=%r", str(exc)[:200])
+            return None
+        if session is not None:
+            env["PUDGE_SEGMENTS_FILE"] = str(session)
+        return session
 
-    # OP/ED skip button: only already detected segments; never analyse here. A file without
-    # them gets a pending session that a background step fills while mpv plays (below).
-    segments_file: Path | None = None
-    segments_pending = False
-    # Replay / previous / next line and auto-pause at line end.
-    skip_scripts: list[Path] = [Path(str(files("pudge").joinpath("mpv_scripts/pudge_line_keys.lua")))]
-    if getattr(config.playback, "skip_segments_enabled", True):
-        skip_scripts.append(Path(str(files("pudge").joinpath("mpv_scripts/pudge_skip_segments.lua"))))
-        tracker_env.update(
-            {
-                "PUDGE_SHORTCUT_SKIP_SEGMENT": config.shortcuts.mpv_skip_segment,
-            }
-        )
-        if not args.dry_run:
-            try:
-                from .intro_skipper import detection_enabled, write_playback_session
-
-                segments_file = write_playback_session(
-                    config.paths.cache_dir, video, pending=detection_enabled(config)
+    def _player_arguments(self, env: dict[str, str], scripts: list[Path]) -> list[str]:
+        args, config = self.args, self.config
+        arguments = list(config.tools.mpv_extra_args)
+        self._study_plugin(arguments, scripts)
+        if args.start_at and args.start_at > 0:
+            arguments.append(f"--start={max(0.0, float(args.start_at)):.3f}")
+        if not any(arg.startswith("--sub-delay") for arg in arguments):
+            remembered_delay = _remembered_subtitle_delay_for_launch(
+                config, self.video, self.subtitle, self.subtitle_id
+            )
+            if remembered_delay is not None:
+                # The z/x delay set last time for this same prepared subtitle.
+                arguments.append(f"--sub-delay={remembered_delay:.3f}")
+            elif not args.dry_run:
+                carried_delay = _carried_subtitle_delay_for_launch(
+                    config, self.video, self.subtitle, self.subtitle_id
                 )
-                segments_pending = segments_file is not None and _session_pending(segments_file)
-            except Exception as exc:  # noqa: BLE001 - skipping is optional
-                configure_logging().warning("FAIL step=intro_skipper.session error=%r", str(exc)[:200])
-                segments_file = None
-        if segments_file is not None:
-            tracker_env["PUDGE_SEGMENTS_FILE"] = str(segments_file)
-
-    mpv_extra_args = list(config.tools.mpv_extra_args)
-    try:
-        from .first_experience import mpv_study_script_plan
-        from .light_novels import LightNovelService
-
-        study_settings = LightNovelService(config).settings()
-        study_plan = mpv_study_script_plan(
-            config.tools.mpv_study_plugin,
-            jiten_api_key=study_settings.jiten_api_key,
-            jpdb_api_token=study_settings.jpdb_api_token,
-        )
-        if (
-            sys.platform == "darwin"
-            and study_plan.get("selected") == "jiten"
-            and not config.ui.jiten_developer_tools_confirmed
+                if carried_delay is not None:
+                    # Set by hand on other episodes of this release; the mpv script says so and
+                    # offers the reset key.
+                    arguments.append(f"--sub-delay={carried_delay:.3f}")
+                    env["PUDGE_SUBTITLE_DELAY_CARRIED"] = f"{carried_delay:.3f}"
+        # No spatial audio: surround is downmixed by mpv (an explicit --audio-channels wins).
+        if getattr(config.playback, "stereo_downmix", False) and not any(
+            arg.startswith("--audio-channels") for arg in arguments
         ):
-            configure_logging().warning(
-                "ACTION_REQUIRED step=jiten.developer_tools "
-                "detail='Enable both Pudge and mpv in Privacy & Security > Developer Tools'"
+            arguments.append("--audio-channels=stereo")
+        if args.fullscreen and not any(
+            arg in {"--fs", "--fullscreen"} or arg.startswith("--fs=") for arg in arguments
+        ):
+            arguments.append("--fs")
+        return arguments
+
+    def _study_plugin(self, arguments: list[str], scripts: list[Path]) -> None:
+        """The study plugin chosen in Settings (JitenMPV or jpdb-mpv-plugin), and only it."""
+        config = self.config
+        try:
+            from .first_experience import mpv_study_script_plan
+            from .light_novels import LightNovelService
+
+            study_settings = LightNovelService(config).settings()
+            study_plan = mpv_study_script_plan(
+                config.tools.mpv_study_plugin,
+                jiten_api_key=study_settings.jiten_api_key,
+                jpdb_api_token=study_settings.jpdb_api_token,
             )
-        if study_plan["exclusive"]:
-            # Explicit loading keeps all ordinary user scripts while ensuring
-            # JitenMPV and jpdb-mpv-plugin never run together in Pudge's mpv.
-            mpv_extra_args.append("--load-scripts=no")
-            mpv_extra_args.extend(f"--script={path}" for path in study_plan["scripts"])
-        if study_plan.get("selected") == "jiten":
-            # JitenMPV's program can crash right after mpv opens; this starts it again.
-            skip_scripts.append(Path(str(files("pudge").joinpath("mpv_scripts/pudge_jiten_restart.lua"))))
-    except (OSError, ValueError):
-        # Playback remains available if a third-party plugin is being changed
-        # on disk while the command is constructed.
-        pass
-    if args.start_at and args.start_at > 0:
-        mpv_extra_args.append(f"--start={max(0.0, float(args.start_at)):.3f}")
-    if not any(arg.startswith("--sub-delay") for arg in mpv_extra_args):
-        remembered_delay = _remembered_subtitle_delay_for_launch(config, video, subtitle, subtitle_id)
-        if remembered_delay is not None:
-            # The z/x delay set last time for this same prepared subtitle.
-            mpv_extra_args.append(f"--sub-delay={remembered_delay:.3f}")
-        elif not args.dry_run:
-            carried_delay = _carried_subtitle_delay_for_launch(config, video, subtitle, subtitle_id)
-            if carried_delay is not None:
-                # Set by hand on other episodes of this release; the mpv script says so and
-                # offers the reset key.
-                mpv_extra_args.append(f"--sub-delay={carried_delay:.3f}")
-                tracker_env["PUDGE_SUBTITLE_DELAY_CARRIED"] = f"{carried_delay:.3f}"
-    # No spatial audio: surround is downmixed by mpv (an explicit --audio-channels wins).
-    if getattr(config.playback, "stereo_downmix", False) and not any(
-        arg.startswith("--audio-channels") for arg in mpv_extra_args
-    ):
-        mpv_extra_args.append("--audio-channels=stereo")
-    if args.fullscreen and not any(
-        arg in {"--fs", "--fullscreen"} or arg.startswith("--fs=") for arg in mpv_extra_args
-    ):
-        mpv_extra_args.append("--fs")
+            if (
+                sys.platform == "darwin"
+                and study_plan.get("selected") == "jiten"
+                and not config.ui.jiten_developer_tools_confirmed
+            ):
+                self.logger.warning(
+                    "ACTION_REQUIRED step=jiten.developer_tools "
+                    "detail='Enable both Pudge and mpv in Privacy & Security > Developer Tools'"
+                )
+            if study_plan["exclusive"]:
+                # Explicit loading keeps all ordinary user scripts while ensuring
+                # JitenMPV and jpdb-mpv-plugin never run together in Pudge's mpv.
+                arguments.append("--load-scripts=no")
+                arguments.extend(f"--script={path}" for path in study_plan["scripts"])
+            if study_plan.get("selected") == "jiten":
+                # JitenMPV's program can crash right after mpv opens; this starts it again.
+                scripts.append(_mpv_script("pudge_jiten_restart.lua"))
+        except (OSError, ValueError):
+            # Playback remains available if a third-party plugin is being changed
+            # on disk while the command is constructed.
+            pass
 
-    import secrets
 
-    from .private_files import private_socket_dir
+def _mpv_script(name: str) -> Path:
+    return Path(str(files("pudge").joinpath(f"mpv_scripts/{name}")))
 
-    # Never in a shared /tmp: whoever connects to mpv's socket can run commands as this user.
-    ipc_socket = private_socket_dir() / f"pudge-mpv-{secrets.token_hex(10)}.sock"
-    from .mpv_assistant import llm_configured
 
-    tracker_env["PUDGE_LLM_CONFIGURED"] = "1" if llm_configured(config) else "0"
-    command = build_mpv_command(
-        config.tools.mpv,
-        video,
-        subtitle,
-        subtitle_id,
-        mpv_extra_args,
-        script=tracker_script,
-        ipc_socket=ipc_socket,
-        extra_scripts=skip_scripts,
-    )
-    pipeline_timer.mark("ready_to_launch", subtitle=subtitle or "", embedded_sid=subtitle_id)
-    # Keep the foreground marker alive for the full mpv lifetime. Background
-    # subtitle workers use it as a preemption signal; clearing it here allowed
-    # the scheduled agent to start ffmpeg/ffsubsync while the user was watching.
-    configure_logging().info(
-        "EVENT mpv.launch video=%s subtitle=%s embedded_sid=%s sub_fix_timing=%s skip_segments=%s",
-        video,
-        subtitle or "",
-        subtitle_id,
-        next((arg for arg in command if arg.startswith("--sub-fix-timing")), ""),
-        ("pending" if segments_pending else "session") if segments_file is not None else "none",
-    )
-    stop_marker = None
-    if not args.dry_run:
-        # The marker names mpv's socket: the OP/ED detection may run while it is paused.
-        # Refreshed while mpv runs: a 6-hour-old marker of a long session is not "stale".
-        mark_foreground(config.paths.cache_dir, video=video, mpv_ipc=ipc_socket)
-        stop_marker = keep_foreground(config.paths.cache_dir)
-    playback_detection = None
-    if segments_pending and segments_file is not None:
-        playback_detection = _start_playback_intro_detection(config, video, segments_file)
-    try:
-        return run_mpv(
-            command,
-            dry_run=args.dry_run,
-            env_overrides=tracker_env,
-            focus=args.fullscreen,
-        )
-    finally:
-        if playback_detection is not None:
-            playback_detection.stop()
-        if stop_marker is not None:
-            stop_marker()
-        ipc_socket.unlink(missing_ok=True)
-        # The tracking file stays: deleting it here beat the detached "count on
-        # close" helper (started as mpv exits) to it, so the episode was never
-        # counted. create_tracking_file removes old ones at the next launch.
-        if segments_file is not None:
-            try:
-                segments_file.unlink(missing_ok=True)
-            except OSError:
-                pass
+def process_video(
+    video: Path,
+    args: argparse.Namespace,
+    config: AppConfig,
+    llm: OllamaClient | None,
+) -> int:
+    """Find and check the subtitles of ``video``, then play it (or, with ``--prepare-only``, print
+    what was found)."""
+    video = video.expanduser().resolve()
+    if not video.is_file():
+        raise RuntimeError(err("cli.videoNotFound", path=video))
+    return _VideoRun(video, args, config, llm).run()
 
 
 def _session_pending(path: Path) -> bool:

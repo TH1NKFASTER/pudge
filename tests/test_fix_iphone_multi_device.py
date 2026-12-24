@@ -193,8 +193,8 @@ def test_a_place_read_earlier_and_sent_late_never_takes_a_newer_one_back(service
         conn.execute("ALTER TABLE ln_books ADD COLUMN position_updated_at REAL NOT NULL DEFAULT 0")
         conn.execute("UPDATE ln_books SET position_updated_at=2000")
     service.api = SimpleNamespace(
-        light_novel_position=lambda book, chapter, offset: calls.append((book, chapter, offset)),
-        manga_set_position=lambda book, page: calls.append(("manga", book, page)),
+        light_novel_position=lambda book, chapter, offset, read_at: calls.append((book, chapter, offset)),
+        manga_set_position=lambda book, page, read_at: calls.append(("manga", book, page)),
         manga_mark_read=lambda book, page: None,
     )
     media = service.media

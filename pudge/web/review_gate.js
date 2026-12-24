@@ -34,7 +34,6 @@
   let prefetchTimer = null;
   let unknownCheckTimer = null;
   let unknownCheckSince = 0;
-  let warmSyncTimer = null;
   const PREFETCH_INTERVAL_MS = 60_000;
   const WARM_SYNC_INTERVAL_MS = 250;
   const WARM_SYNC_MAX_MS = 15_000;
@@ -449,7 +448,6 @@
     const unknownCount = Array.isArray(view?.unknown_card_keys) ? view.unknown_card_keys.length : 0;
     let body = '';
     if (card) {
-      const frontWord = String(card.wordTextPlain || card.wordText || selectedReading(card)?.text || '').trim();
       const frontMarkup = frontWordHtml(card, revealed);
       const frontConfusable = confusableReadings(card);
       body = `
@@ -565,12 +563,11 @@
     if (prefetchTimer) return;
     const deadline = Date.now() + WARM_SYNC_MAX_MS;
     const syncWarm = async () => {
-      warmSyncTimer = null;
       const snapshot = await prefetch(false);
       const ready = Array.isArray(snapshot?.cards) && snapshot.cards.length > 0;
       const noTarget = snapshot?.reason === 'no_ready_anime' || Number(snapshot?.target || 0) <= 0;
       if (!ready && !noTarget && Date.now() < deadline) {
-        warmSyncTimer = setTimeout(syncWarm, WARM_SYNC_INTERVAL_MS);
+        setTimeout(syncWarm, WARM_SYNC_INTERVAL_MS);
       }
     };
     void syncWarm();

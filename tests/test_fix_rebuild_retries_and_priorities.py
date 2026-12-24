@@ -21,8 +21,8 @@ from pathlib import Path
 import pytest
 
 from pudge.i18n import err
-from pudge.manager import SUBTITLE_FAILURE_STREAK_CAP
 from pudge.manager_models import LibraryEpisode
+from pudge.subtitle_retry import FAILURE_STREAK_CAP
 from subtitle_rebuild_support import assert_not_prepared_again, assert_rebuilding_with_subtitles_kept
 from t71g08_support import subtitle_library
 
@@ -87,7 +87,7 @@ class _Run:
 def library(tmp_path: Path, monkeypatch):
     manager, video, _commands = subtitle_library(tmp_path, monkeypatch)
     _Run.instances, _Run.result, _Run.start_error, _Run.on_poll = [], None, None, None
-    monkeypatch.setattr("pudge.manager.subprocess.Popen", _Run)
+    monkeypatch.setattr("pudge.prepare_worker.subprocess.Popen", _Run)
     monkeypatch.setattr("pudge.manager.time.sleep", lambda *_a: None)
     return manager, video
 
@@ -192,12 +192,12 @@ def test_the_same_passing_failure_waits_longer_each_time_and_ends_at_the_cap(
     _fail(monkeypatch, tmp_path, "jimaku_timed_out")
     poll = manager.config.agent.subtitle_poll_minutes * 60.0
     delays = []
-    for _ in range(SUBTITLE_FAILURE_STREAK_CAP - 1):
+    for _ in range(FAILURE_STREAK_CAP - 1):
         _due_again(manager, video)
         started = time.time()
         manager.process_subtitle_jobs(limit=1)
         delays.append(float(_job(manager, video)["next_check"]) - started)
-    assert [round(delay / poll) for delay in delays] == [2**n for n in range(SUBTITLE_FAILURE_STREAK_CAP - 1)]
+    assert [round(delay / poll) for delay in delays] == [2**n for n in range(FAILURE_STREAK_CAP - 1)]
 
     _due_again(manager, video)
     manager.process_subtitle_jobs(limit=1)  # the same failure once more: the rebuild ends

@@ -159,6 +159,7 @@ def _kana_to_romaji(value: Any) -> str:
             roma = _KANA_ROMAJI.get(ch)
             i += 1
         if roma is None:
+            geminate = False  # "あっ！かわいい": the small tsu doubles nothing past the mark
             if ch == "ー" and out:
                 last = out[-1]
                 vowel = next((v for v in reversed(last) if v in "aeiou"), "")

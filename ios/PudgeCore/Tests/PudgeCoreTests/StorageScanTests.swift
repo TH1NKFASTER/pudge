@@ -75,6 +75,17 @@ final class StorageScanTests: XCTestCase {
         XCTAssertEqual(StorageScan.launchCleanup(files, idle, now: now).count, files.count)
     }
 
+    /// What iOS brought of an episode while Pudge was not in front is taken in at the next start.
+    func testWhatIOSBroughtOfACutDownloadStaysAsLongAsItsPart() {
+        let names = ["12.part", "12.part.json", "12.part.rest", "12.part.rest.json"]
+        let idle = StorageReferences()
+        let recent = names.map { file("store/video/" + $0, 10, age: 2 * 86_400) }
+        XCTAssertTrue(StorageScan.launchCleanup(recent, idle, now: now).isEmpty)
+        XCTAssertEqual(StorageScan.summarize(recent, idle, now: now).clearable.count, names.count)
+        let stale = names.map { file("store/video/" + $0, 10, age: 4 * 86_400) }
+        XCTAssertEqual(StorageScan.launchCleanup(stale, idle, now: now).count, names.count)
+    }
+
     func testBackgroundSessionFilesStayWhileAnAudiobookCanResume() {
         let files = [file("sessions/Downloads/app.pudge/CFNetworkDownload_1.tmp", 300), file("store/resources/old.mp3", 200)]
         let resumable = StorageReferences(audioResumable: true)

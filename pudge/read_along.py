@@ -19,16 +19,19 @@ from bisect import bisect_left
 from pathlib import Path
 from typing import Any
 
+from .logging_utils import log_ignored
+
 SENTENCE_END = frozenset("。！？!?…")
 SENTENCE_CLOSE = frozenset("」』）)】〉》\"'")
 
 # Bumped when the document of the same alignment changes (the iPhone fetches it again).
-DOCUMENT_VERSION = 2
+DOCUMENT_VERSION = 3
 # Narration runs ~6-10 spoken characters a second; an anchor step faster than this beside a
 # held anchor is the aligner's guess, not the narrator.
 BURST_CHARS_PER_SECOND = 16.0
 SPREAD_CHARS_PER_SECOND = 9.0
 HOLD_MS = 1500
+PAUSE_MS = 180
 
 
 def spoken_gaps(line: str, group: list[list[int]]) -> list[list[int]]:
@@ -68,6 +71,27 @@ def spoken_gaps(line: str, group: list[list[int]]) -> list[list[int]]:
     if start is not None:
         extra.append([start, end, 0, 0, 0])
     return sorted([*group, *extra], key=lambda row: (row[0], row[1]))
+
+
+def thin_anchors(points: list[list[int]]) -> list[list[int]]:
+    """``[ms, offset]`` points in order, without those close to the one before. Both ends of a
+    pause stay: with one of them gone the next sentence lit up before the narrator said it."""
+    ordered: list[list[int]] = []
+    for point in points:
+        if not ordered or (point[0] >= ordered[-1][0] and point[1] >= ordered[-1][1]):
+            ordered.append(point)  # the phone interpolates on a monotonic clock
+    held = {
+        index
+        for left, (before, after) in enumerate(zip(ordered, ordered[1:]))
+        if before[1] == after[1] and after[0] - before[0] >= PAUSE_MS
+        for index in (left, left + 1)
+    }
+    kept: list[list[int]] = []
+    for index, point in enumerate(ordered):
+        close = kept and point[0] - kept[-1][0] < 400 and point[1] - kept[-1][1] < 4
+        if index in held or not close:
+            kept.append(point)
+    return kept
 
 
 def smooth_anchors(anchors: list[list[int]]) -> list[list[int]]:
@@ -166,6 +190,7 @@ def light_novel_document(db: Any, reader: Any, ln_id: int, alignment: dict[str, 
                 )
             }
         except Exception:  # noqa: BLE001 - older schema without hashes: sentences only
+            log_ignored()
             hashes = {}
         title_row = conn.execute("SELECT title FROM ln_books WHERE id=?", (int(ln_id),)).fetchone()
     chapters = []
@@ -180,6 +205,7 @@ def light_novel_document(db: Any, reader: Any, ln_id: int, alignment: dict[str, 
             try:
                 parsed = reader._cached_parse(hashes[index], provider="jiten")
             except Exception:  # noqa: BLE001 - words are optional
+                log_ignored()
                 parsed = None
         groups = (parsed or {}).get("tokens") or []
         vocabulary = (parsed or {}).get("vocabulary") or []
@@ -226,17 +252,12 @@ def light_novel_document(db: Any, reader: Any, ln_id: int, alignment: dict[str, 
                 cursor += length
                 begin += len(piece)
             paragraph += 1
-        anchors = []
-        for anchor in row["anchors"]:
-            point = [
-                max(0, round(float(anchor["time"]) * 1000)),
-                max(0, int(round(float(anchor["offset"])))),
+        anchors = thin_anchors(
+            [
+                [max(0, round(float(anchor["time"]) * 1000)), max(0, int(round(float(anchor["offset"]))))]
+                for anchor in row["anchors"]
             ]
-            if anchors and (point[0] < anchors[-1][0] or point[1] < anchors[-1][1]):
-                continue  # the phone interpolates on a monotonic clock
-            if anchors and point[0] - anchors[-1][0] < 400 and point[1] - anchors[-1][1] < 4:
-                continue
-            anchors.append(point)
+        )
         if not sentences or len(anchors) < 2:
             continue
         anchors = smooth_anchors(anchors)
@@ -262,8 +283,17 @@ def linked_light_novel(db: Any, book_id: int) -> int | None:
                 (int(book_id),),
             ).fetchone()
     except Exception:  # noqa: BLE001 - no light-novel tables yet
+        log_ignored()
         return None
     return int(row["ln_book_id"]) if row is not None else None
+
+
+def alignment_file(audiobooks: Any, ln_id: int, book_id: int) -> Path | None:
+    """The alignment that ``audiobooks`` reads for this pair (it may not be there yet)."""
+    find = getattr(audiobooks, "_readable_alignment_path", None) or getattr(
+        audiobooks, "_alignment_path", None
+    )
+    return Path(find(int(ln_id), int(book_id))) if callable(find) else None
 
 
 def audiobook_document(db: Any, audiobooks: Any, book_id: int) -> tuple[str, dict[str, Any] | None]:
@@ -277,8 +307,8 @@ def audiobook_document(db: Any, audiobooks: Any, book_id: int) -> tuple[str, dic
         )
     if audiobooks is None or not callable(getattr(audiobooks, "_load_alignment", None)):
         return "", None
-    path = getattr(audiobooks, "_alignment_path", None)
-    if callable(path) and not Path(path(ln_id, int(book_id))).is_file():
+    path = alignment_file(audiobooks, ln_id, int(book_id))
+    if path is not None and not path.is_file():
         return "", None  # not aligned yet (loading would only miss)
     alignment = audiobooks._load_alignment(ln_id, int(book_id))
     if not alignment:

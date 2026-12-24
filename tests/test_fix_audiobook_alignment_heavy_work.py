@@ -33,7 +33,7 @@ def _quiet_alignment(audio, monkeypatch, fake_align) -> None:
         "_load_transcript",
         lambda _audio_id: {"segments": [{"start": 0.0, "end": 2.0, "text": "狼と商人"}]},
     )
-    monkeypatch.setattr(audio, "_load_or_analyze_activity", lambda *_args, **_kwargs: ([], "test"))
+    monkeypatch.setattr(audio, "_activity_plan", lambda _audio_id: None)
     monkeypatch.setattr(audio, "_cached_chapter_start_reading_hints", lambda _ln_id: {})
     monkeypatch.setattr(audio, "_alignment_chapter_needs_precision", lambda _row: False)
     monkeypatch.setattr(audio, "_transcript_fingerprint", lambda _audio_id: "transcript")

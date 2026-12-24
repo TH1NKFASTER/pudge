@@ -151,7 +151,7 @@ def test_manager_ready_commit_carries_claim_generation_and_owner(tmp_path: Path,
         def communicate(self):
             return f"PREPARED_SUBTITLE={prepared}\nPREPARE_STATUS=ready\n", ""
 
-    monkeypatch.setattr("pudge.manager.subprocess.Popen", FakeProcess)
+    monkeypatch.setattr("pudge.prepare_worker.subprocess.Popen", FakeProcess)
     commits: list[dict[str, object]] = []
     original = manager.db.set_subtitle_ready
 

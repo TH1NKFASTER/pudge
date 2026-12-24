@@ -15,6 +15,7 @@ from .archive_limits import (
     ArchiveBudget,
     ArchiveTooLargeError,
     extract_member,
+    open_archive,
 )
 from .filename import normalize_title, parse_anime_filename, release_tokens, title_similarity
 from .language import (
@@ -184,7 +185,7 @@ def _extract_best_from_zip(
     titles: tuple[str, ...] = (),
 ) -> SubtitleCandidate | None:
     try:
-        with zipfile.ZipFile(archive) as zf:
+        with open_archive(archive) as zf:
             names = [
                 name
                 for name in zf.namelist()
@@ -224,7 +225,8 @@ def _extract_best_from_zip(
                             limit=IMAGE_MEMBER_LIMIT if image else TEXT_MEMBER_LIMIT,
                             budget=budget,
                         )
-                    except ArchiveTooLargeError:
+                    except (ArchiveTooLargeError, zipfile.BadZipFile, RuntimeError):
+                        # Too large, damaged or password-protected: the next best one.
                         continue
                 verified = (
                     is_japanese_subtitle(output)

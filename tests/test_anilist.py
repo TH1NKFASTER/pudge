@@ -197,6 +197,29 @@ def test_update_progress_starts_rewatching_in_two_mutations():
     assert result["status"] == "REPEATING"
 
 
+def test_a_completed_movie_watched_again_is_completed_again():
+    """It went back to Rewatching with its only episode counted and stayed there."""
+    entry = {"id": 99, "progress": 1, "status": "COMPLETED"}
+    mutations = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        if "SaveMediaListEntry" not in payload["query"]:
+            media = {"id": 10, "episodes": 1, "format": "MOVIE", "mediaListEntry": dict(entry)}
+            return httpx.Response(200, json={"data": {"Media": media}})
+        mutations.append(payload["variables"])
+        entry.update({key: value for key, value in payload["variables"].items() if key != "mediaId"})
+        return httpx.Response(200, json={"data": {"SaveMediaListEntry": dict(entry)}})
+
+    client = _client(handler)
+    try:
+        result = client.update_progress(10, 1, 1, completed_to_rewatching_on_episode_one=True)
+    finally:
+        client.close()
+    assert [row["status"] for row in mutations] == ["REPEATING", "COMPLETED"]
+    assert (result["status"], result["progress"], result["reason"]) == ("COMPLETED", 1, "started_rewatching")
+
+
 def test_update_progress_does_not_revive_dropped_entry():
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(

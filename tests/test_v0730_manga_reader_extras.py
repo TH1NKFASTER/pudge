@@ -528,7 +528,7 @@ def test_adding_a_manga_word_attaches_the_page_and_sentence(tmp_path: Path) -> N
         media_filename="pudge-manga-1-page-3.jpg",
     )
     assert result["ok"] is True
-    assert calls[0][0] == "add" and calls[0][2]["sentence"] == "あ" * 150
+    assert calls[0][0] == "add" and calls[0][2]["sentence"] == "あ" * 72 + "猫" + "あ" * 73
     assert ("sentence", "あ" * 72 + "**猫**" + "あ" * 73) in calls and (
         "image",
         "pudge-manga-1-page-3.jpg",

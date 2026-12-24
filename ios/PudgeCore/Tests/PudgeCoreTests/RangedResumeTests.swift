@@ -83,6 +83,22 @@ final class RangedResumeTests: XCTestCase {
         XCTAssertEqual(StorageScan.launchCleanup(stale, refs, now: now).count, 2)
         XCTAssertTrue(StorageScan.launchCleanup(stale, StorageReferences(downloading: true), now: now).isEmpty)
     }
+
+    func testDownloadRunsKeepACancelledDownloadFromGoingOnBesideTheNewOne() {
+        var runs = DownloadRuns<Int>()
+        let first = runs.begin(7), other = runs.begin(8)
+        XCTAssertTrue(runs.isCurrent(7, first)); XCTAssertFalse(runs.isReplaced(7, first))
+        // Cancelled: it stops, and may still clean up after itself.
+        runs.cancel(7)
+        XCTAssertFalse(runs.isCurrent(7, first)); XCTAssertFalse(runs.isReplaced(7, first))
+        // Started again before the old one woke up: that one touches nothing any more.
+        let second = runs.begin(7)
+        XCTAssertFalse(runs.isCurrent(7, first)); XCTAssertTrue(runs.isReplaced(7, first))
+        runs.end(7, first)
+        XCTAssertTrue(runs.isCurrent(7, second)); XCTAssertTrue(runs.isCurrent(8, other))
+        runs.end(7, second)
+        XCTAssertFalse(runs.isCurrent(7, second)); XCTAssertFalse(runs.isReplaced(7, first))
+    }
 }
 
 private struct MacRefusedStub: Error {}

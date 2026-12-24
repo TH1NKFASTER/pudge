@@ -2717,6 +2717,715 @@
     ],
     "promoted_from": "X:head clock of a cold open wrong by 8 s, flagged for audio (with the full parameters this case also had unsorted cuts, now kept in order) (short clocks, timeline-v6.28)"
    }
+  },
+  {
+   "family": "const",
+   "seed": 1920,
+   "params": {
+    "family": "const",
+    "duration": 1380.465827586189,
+    "cold_open": 142.0705472942638,
+    "preview": 0.0,
+    "eyecatch": 0.0,
+    "src_jitter": 0.05,
+    "src_split": 0.20133720899346558,
+    "src_end_policy": "raw",
+    "ref_end_policy": "raw",
+    "signs": 0,
+    "song_src": "op",
+    "song_ref": "none",
+    "silences": 0,
+    "base_offset": 77.64
+   },
+   "baseline": {
+    "p95": 0.01,
+    "max": 0.01,
+    "segments": [
+     [
+      0.0,
+      77.65,
+      19,
+      "stable"
+     ]
+    ],
+    "promoted_from": "E:easy case lost: one-sided JP OP lyric lines after a cold open give a false head clock (was accepted 58 s off and flagged for audio, then rejected)"
+   }
+  },
+  {
+   "family": "sparse",
+   "seed": 431,
+   "params": {
+    "family": "sparse",
+    "duration": 1405.8761741984563,
+    "cold_open": 0.0,
+    "preview": 0.0,
+    "eyecatch": 4.979632280441264,
+    "src_jitter": 0.08020529777452949,
+    "src_split": 0.16508758270161888,
+    "src_end_policy": "extend",
+    "ref_end_policy": "extend",
+    "signs": 37,
+    "song_src": "both",
+    "song_ref": "none",
+    "silences": 3,
+    "base_offset": 39.22,
+    "mode": "sparse",
+    "edits": [
+     {
+      "at": 0.5535211589368014,
+      "len": 9.64,
+      "side": "src",
+      "dialogue": false
+     }
+    ]
+   },
+   "baseline": {
+    "p95": 0.22,
+    "max": 0.22,
+    "segments": [
+     [
+      0.0,
+      39.0,
+      10,
+      "stable"
+     ],
+     [
+      791.043,
+      29.55,
+      9,
+      "stable"
+     ]
+    ]
+   }
+  },
+  {
+   "family": "sparse",
+   "seed": 411,
+   "params": {
+    "family": "sparse",
+    "duration": 1444.5171662932562,
+    "cold_open": 70.88878069149894,
+    "preview": 19.088888975926213,
+    "eyecatch": 0.0,
+    "src_jitter": 0.17792680336018102,
+    "src_split": 0.19809590659925413,
+    "src_end_policy": "extend",
+    "ref_end_policy": "raw",
+    "signs": 0,
+    "song_src": "ed",
+    "song_ref": "none",
+    "silences": 1,
+    "base_offset": -36.87,
+    "mode": "sparse",
+    "edits": [
+     {
+      "at": 0.600283032465803,
+      "len": 24.25,
+      "side": "src",
+      "dialogue": false
+     }
+    ]
+   },
+   "baseline": {
+    "p95": 0.13,
+    "max": 0.13,
+    "segments": [
+     [
+      0.0,
+      -37.0,
+      11,
+      "stable"
+     ],
+     [
+      938.263,
+      -61.0,
+      5,
+      "stable"
+     ]
+    ]
+   }
+  },
+  {
+   "family": "sparse",
+   "seed": 671,
+   "params": {
+    "family": "sparse",
+    "duration": 1397.992219752748,
+    "cold_open": 153.82897314701876,
+    "preview": 0.0,
+    "eyecatch": 4.009681815967452,
+    "src_jitter": 0.13827732705019835,
+    "src_split": 0.1913297180881416,
+    "src_end_policy": "raw",
+    "ref_end_policy": "raw",
+    "signs": 0,
+    "song_src": "both",
+    "song_ref": "none",
+    "silences": 1,
+    "base_offset": -31.44,
+    "mode": "sparse",
+    "edits": [
+     {
+      "at": 0.29900406399150514,
+      "len": 29.53,
+      "side": "ref",
+      "dialogue": false
+     }
+    ]
+   },
+   "baseline": {
+    "p95": 0.09,
+    "max": 0.27,
+    "segments": [
+     [
+      0.0,
+      -31.71,
+      1,
+      "cold_start"
+     ],
+     [
+      51.846,
+      -31.35,
+      3,
+      "stable"
+     ],
+     [
+      472.021,
+      -2.0,
+      12,
+      "stable"
+     ]
+    ]
+   }
+  },
+  {
+   "family": "recap",
+   "seed": 245,
+   "params": {
+    "family": "recap",
+    "duration": 1392.5033903011845,
+    "cold_open": 157.69457473711174,
+    "preview": 0.0,
+    "eyecatch": 8.76890453842989,
+    "src_jitter": 0.2207543327837289,
+    "src_split": 0.1274702085090732,
+    "src_end_policy": "extend",
+    "ref_end_policy": "extend",
+    "signs": 21,
+    "song_src": "op",
+    "song_ref": "none",
+    "silences": 1,
+    "base_offset": 68.36,
+    "recap": {
+     "side": "src",
+     "len": 87.69294597761822
+    }
+   },
+   "baseline": {
+    "p95": 0.11,
+    "max": 49.36,
+    "segments": [
+     [
+      0.0,
+      19.0,
+      3,
+      "stable"
+     ],
+     [
+      14.077,
+      68.25,
+      18,
+      "stable"
+     ]
+    ]
+   }
+  },
+  {
+   "family": "head_fake",
+   "seed": 179,
+   "params": {
+    "family": "head_fake",
+    "duration": 1437.4408011791813,
+    "cold_open": 100.48434580043902,
+    "preview": 0.0,
+    "eyecatch": 0.0,
+    "src_jitter": 0.2761479723741868,
+    "src_split": 0.19904448067125285,
+    "src_end_policy": "raw",
+    "ref_end_policy": "raw",
+    "signs": 0,
+    "song_src": "both",
+    "song_ref": "none",
+    "silences": 0,
+    "base_offset": 38.18,
+    "head_signs": 22
+   },
+   "baseline": {
+    "p95": 0.07,
+    "max": 0.07,
+    "segments": [
+     [
+      0.0,
+      38.25,
+      22,
+      "stable"
+     ]
+    ]
+   }
+  },
+  {
+   "family": "head_fake",
+   "seed": 1079,
+   "params": {
+    "family": "head_fake",
+    "duration": 1442.9333336863356,
+    "cold_open": 72.22000274441254,
+    "preview": 31.084475846288846,
+    "eyecatch": 9.605214566439056,
+    "src_jitter": 0.0647570796427691,
+    "src_split": 0.22875249989935503,
+    "src_end_policy": "chain",
+    "ref_end_policy": "extend",
+    "signs": 0,
+    "song_src": "both",
+    "song_ref": "none",
+    "silences": 0,
+    "base_offset": 48.57,
+    "head_signs": 14
+   },
+   "baseline": {
+    "p95": 0.0,
+    "max": 0,
+    "segments": [
+     [
+      0.0,
+      48.57,
+      23,
+      "stable"
+     ]
+    ]
+   }
+  },
+  {
+   "family": "edit1",
+   "seed": 622,
+   "params": {
+    "family": "edit1",
+    "duration": 1430.5952527458549,
+    "cold_open": 141.32388556961408,
+    "preview": 26.485365643349077,
+    "eyecatch": 7.393768946250411,
+    "src_jitter": 0.07462912943771798,
+    "src_split": 0.05387616777171329,
+    "src_end_policy": "chain",
+    "ref_end_policy": "raw",
+    "signs": 32,
+    "song_src": "op",
+    "song_ref": "none",
+    "silences": 1,
+    "base_offset": 43.63,
+    "edits": [
+     {
+      "at": 0.8800225375777666,
+      "len": 28.31,
+      "side": "ref",
+      "dialogue": false
+     }
+    ]
+   },
+   "baseline": {
+    "p95": 0.13,
+    "max": 28.37,
+    "segments": [
+     [
+      0.0,
+      43.5,
+      21,
+      "stable"
+     ],
+     [
+      1239.5,
+      72.0,
+      1,
+      "stable"
+     ]
+    ]
+   }
+  },
+  {
+   "family": "const",
+   "seed": 20,
+   "params": {
+    "family": "const",
+    "duration": 1385.0453350454854,
+    "cold_open": 118.76974863732696,
+    "preview": 27.252991986756143,
+    "eyecatch": 8.19086820796851,
+    "src_jitter": 0.05388159146879763,
+    "src_split": 0.12082012242609574,
+    "src_end_policy": "raw",
+    "ref_end_policy": "raw",
+    "signs": 0,
+    "song_src": "both",
+    "song_ref": "none",
+    "silences": 1,
+    "base_offset": 59.02
+   },
+   "baseline": {
+    "p95": 0.02,
+    "max": 0.02,
+    "segments": [
+     [
+      0.0,
+      59.0,
+      21,
+      "stable"
+     ]
+    ]
+   }
+  },
+  {
+   "family": "head_fake",
+   "seed": 899,
+   "params": {
+    "family": "head_fake",
+    "duration": 1395.3769730137788,
+    "cold_open": 117.85024407473259,
+    "preview": 32.36850984634634,
+    "eyecatch": 9.009668944077852,
+    "src_jitter": 0.07371094858494555,
+    "src_split": 0.16947512259336361,
+    "src_end_policy": "raw",
+    "ref_end_policy": "raw",
+    "signs": 0,
+    "song_src": "op",
+    "song_ref": "none",
+    "silences": 0,
+    "base_offset": 53.03,
+    "head_signs": 14
+   },
+   "baseline": {
+    "p95": 0.03,
+    "max": 0.03,
+    "segments": [
+     [
+      0.0,
+      53.0,
+      21,
+      "stable"
+     ]
+    ]
+   }
+  },
+  {
+   "family": "edit2",
+   "seed": 723,
+   "params": {
+    "family": "edit2",
+    "duration": 1436.3079047621663,
+    "cold_open": 88.8871067882518,
+    "preview": 0.0,
+    "eyecatch": 9.627710218229598,
+    "src_jitter": 0.11391317466000582,
+    "src_split": 0.2318128118437987,
+    "src_end_policy": "raw",
+    "ref_end_policy": "raw",
+    "signs": 0,
+    "song_src": "op",
+    "song_ref": "none",
+    "silences": 0,
+    "base_offset": 24.55,
+    "edits": [
+     {
+      "at": 0.48973353556152266,
+      "len": 2.34,
+      "side": "ref",
+      "dialogue": false
+     },
+     {
+      "at": 0.7101085750365818,
+      "len": 4.87,
+      "side": "ref",
+      "dialogue": false
+     }
+    ]
+   },
+   "baseline": {
+    "p95": 0.05,
+    "max": 0.05,
+    "segments": [
+     [
+      0.0,
+      24.5,
+      11,
+      "stable"
+     ],
+     [
+      675.0,
+      26.89,
+      3,
+      "stable"
+     ],
+     [
+      991.5,
+      31.77,
+      7,
+      "stable"
+     ]
+    ]
+   }
+  },
+  {
+   "family": "ed_songs",
+   "seed": 788,
+   "params": {
+    "family": "ed_songs",
+    "duration": 1468.8524471063852,
+    "cold_open": 138.96063676730228,
+    "preview": 24.50232147668214,
+    "eyecatch": 0.0,
+    "src_jitter": 0.07719966464136728,
+    "src_split": 0.1310847368567195,
+    "src_end_policy": "extend",
+    "ref_end_policy": "raw",
+    "signs": 0,
+    "song_src": "both",
+    "song_ref": "none",
+    "silences": 1,
+    "base_offset": 77.17
+   },
+   "baseline": {
+    "p95": 0.17,
+    "max": 0.17,
+    "segments": [
+     [
+      0.0,
+      77.0,
+      23,
+      "stable"
+     ]
+    ]
+   }
+  },
+  {
+   "family": "recap",
+   "seed": 225,
+   "params": {
+    "family": "recap",
+    "duration": 1386.7283092712182,
+    "cold_open": 67.20107709002161,
+    "preview": 0.0,
+    "eyecatch": 0.0,
+    "src_jitter": 0.2358534991589124,
+    "src_split": 0.1420950906529675,
+    "src_end_policy": "extend",
+    "ref_end_policy": "extend",
+    "signs": 19,
+    "song_src": "both",
+    "song_ref": "none",
+    "silences": 0,
+    "base_offset": 63.07,
+    "recap": {
+     "side": "ref",
+     "len": 77.01275353841598
+    }
+   },
+   "baseline": {
+    "p95": 0.07,
+    "max": 0.07,
+    "segments": [
+     [
+      0.0,
+      63.0,
+      21,
+      "stable"
+     ]
+    ]
+   }
+  },
+  {
+   "family": "edit1",
+   "seed": 102,
+   "params": {
+    "family": "edit1",
+    "duration": 1373.174965282713,
+    "cold_open": 105.52034244158463,
+    "preview": 0.0,
+    "eyecatch": 8.429165227028914,
+    "src_jitter": 0.2743441201303743,
+    "src_split": 0.10831432645777982,
+    "src_end_policy": "chain",
+    "ref_end_policy": "raw",
+    "signs": 0,
+    "song_src": "both",
+    "song_ref": "none",
+    "silences": 1,
+    "base_offset": 61.68,
+    "edits": [
+     {
+      "at": 0.694498753477759,
+      "len": 17.46,
+      "side": "ref",
+      "dialogue": true
+     }
+    ]
+   },
+   "baseline": {
+    "p95": 0.18,
+    "max": 0.18,
+    "segments": [
+     [
+      0.0,
+      61.5,
+      15,
+      "stable"
+     ],
+     [
+      938.597,
+      79.25,
+      6,
+      "stable"
+     ]
+    ]
+   }
+  },
+  {
+   "family": "ed_songs",
+   "seed": 28,
+   "params": {
+    "family": "ed_songs",
+    "duration": 1361.6609785252756,
+    "cold_open": 186.54315997806123,
+    "preview": 21.22964830749646,
+    "eyecatch": 4.129107024011913,
+    "src_jitter": 0.23311235764134913,
+    "src_split": 0.07411046278397995,
+    "src_end_policy": "chain",
+    "ref_end_policy": "raw",
+    "signs": 0,
+    "song_src": "both",
+    "song_ref": "none",
+    "silences": 1,
+    "base_offset": -26.68
+   },
+   "baseline": {
+    "p95": 0.03,
+    "max": 0.03,
+    "segments": [
+     [
+      0.0,
+      -26.65,
+      21,
+      "stable"
+     ]
+    ]
+   }
+  },
+  {
+   "family": "eyecatch",
+   "seed": 146,
+   "params": {
+    "family": "eyecatch",
+    "duration": 1461.3633070887013,
+    "cold_open": 71.98181175201002,
+    "preview": 21.669510990583955,
+    "eyecatch": 9.259115233189462,
+    "src_jitter": 0.1293991625878841,
+    "src_split": 0.22770311513826585,
+    "src_end_policy": "chain",
+    "ref_end_policy": "raw",
+    "signs": 0,
+    "song_src": "both",
+    "song_ref": "none",
+    "silences": 0,
+    "base_offset": -42.33,
+    "eyecatch_only": "src"
+   },
+   "baseline": {
+    "p95": 0.17,
+    "max": 0.17,
+    "segments": [
+     [
+      0.0,
+      -42.5,
+      11,
+      "stable"
+     ],
+     [
+      733.5,
+      -51.5,
+      12,
+      "stable"
+     ]
+    ]
+   }
+  },
+  {
+   "family": "tail_fake",
+   "seed": 457,
+   "params": {
+    "family": "tail_fake",
+    "duration": 1378.2663697516405,
+    "cold_open": 0.0,
+    "preview": 33.14760702598042,
+    "eyecatch": 0.0,
+    "src_jitter": 0.28959071454063484,
+    "src_split": 0.16573767945103268,
+    "src_end_policy": "chain",
+    "ref_end_policy": "raw",
+    "signs": 0,
+    "song_src": "both",
+    "song_ref": "none",
+    "silences": 0,
+    "base_offset": -59.1,
+    "preview_side": "ref_only_sub",
+    "tail_signs": 24
+   },
+   "baseline": {
+    "p95": 0.1,
+    "max": 0.1,
+    "segments": [
+     [
+      0.0,
+      -59.0,
+      22,
+      "stable"
+     ]
+    ]
+   }
+  },
+  {
+   "family": "head_fake",
+   "seed": 499,
+   "params": {
+    "family": "head_fake",
+    "duration": 1425.179513703572,
+    "cold_open": 90.4768340372585,
+    "preview": 0.0,
+    "eyecatch": 0.0,
+    "src_jitter": 0.07061505671733385,
+    "src_split": 0.24442007348559597,
+    "src_end_policy": "chain",
+    "ref_end_policy": "raw",
+    "signs": 0,
+    "song_src": "both",
+    "song_ref": "none",
+    "silences": 0,
+    "base_offset": 59.13,
+    "head_signs": 20
+   },
+   "baseline": {
+    "p95": 0.02,
+    "max": 0.02,
+    "segments": [
+     [
+      0.0,
+      59.11,
+      23,
+      "stable"
+     ]
+    ]
+   }
   }
  ],
  "reject": [
@@ -2868,52 +3577,6 @@
      [
       62.007,
       -60.35
-     ]
-    ]
-   }
-  },
-  {
-   "family": "const",
-   "seed": 1920,
-   "params": {
-    "family": "const",
-    "duration": 1380.465827586189,
-    "cold_open": 142.0705472942638,
-    "preview": 0.0,
-    "eyecatch": 0.0,
-    "src_jitter": 0.05,
-    "src_split": 0.20133720899346558,
-    "src_end_policy": "raw",
-    "ref_end_policy": "raw",
-    "signs": 0,
-    "song_src": "op",
-    "song_ref": "none",
-    "silences": 0,
-    "base_offset": 77.64
-   },
-   "class": "E:easy case lost: one-sided JP OP lyric lines after a cold open give a false head clock (was accepted 58 s off and flagged for audio, now rejected)",
-   "baseline": {
-    "status": "FAIL_FLAGGED",
-    "frac_bad": 0.0797,
-    "max": 58.64,
-    "segments": [
-     [
-      0.0,
-      19.0,
-      2,
-      "stable"
-     ],
-     [
-      128.152,
-      78.0,
-      19,
-      "stable"
-     ]
-    ],
-    "true_clocks": [
-     [
-      -75.952,
-      77.64
      ]
     ]
    }

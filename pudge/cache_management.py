@@ -119,6 +119,13 @@ IPHONE_CACHE_POLICIES: dict[str, FolderPolicy] = {
     # AAC copies of audiobooks: only copies whose source is gone or changed can go.
     "iphone-prepared": FolderPolicy("prepared", 20 * _GB, 30 * _DAY, min_age_seconds=_DAY),
     "iphone-cover-sources": FolderPolicy("cover-sources", 256 * _MB, 90 * _DAY),
+    # Episode copies: one whose episode left the library (watched and cleaned up) only serves a
+    # download a phone began before; 13 GB of them stayed until the copies' own budget was full
+    # (iphone_media._prune_videos, which knows what a phone uses now, keeps the others in it).
+    "iphone-video": FolderPolicy("video", 1 << 50, 3 * _DAY, pattern="*.mp4", min_age_seconds=3 * _DAY),
+    # The episodes' subtitles split into words, and tracks taken out of their files: made again.
+    "iphone-cues": FolderPolicy("video", 64 * _MB, 90 * _DAY, pattern="cues-*.json"),
+    "iphone-embedded-subs": FolderPolicy("video", 64 * _MB, 90 * _DAY, pattern="embedded-*.srt"),
 }
 # Audiobook speech-to-text, its unfinished chunks and speech maps, named by the audio's
 # content: they stay when a book is deleted, so adding the same files again reuses hours
@@ -136,11 +143,19 @@ AUDIOBOOK_CACHE_POLICIES: dict[str, FolderPolicy] = {
         min_age_seconds=_DAY,
         entries="dirs",
     ),
+    # Audio cut for Whisper by earlier versions, left by runs that were killed: no version
+    # makes or reads these folders any more.
+    "audiobook-stt-work": FolderPolicy(
+        "audiobook-transcripts", 0, _DAY, pattern=".*-work-*", min_age_seconds=_DAY, entries="dirs"
+    ),
     "audiobook-activity": FolderPolicy(
         "audiobook-activity", 1 << 50, 180 * _DAY, pattern="*.json", min_age_seconds=_DAY
     ),
 }
 DERIVED_CACHE_ENFORCE_INTERVAL_SECONDS = 60 * 60
+# When the caches were last bounded (library state): the background agent is a new process every
+# few minutes, and each walked every cache folder again (3-4 s of disk work, 120 times a day).
+DERIVED_ENFORCED_AT_KEY = "derived_caches_enforced_at"
 
 _cleanup_lock = threading.Lock()
 _active_segment_audio: set[Path] = set()
@@ -435,6 +450,36 @@ def _iphone_prepared_in_use(db: Any) -> set[Path]:
     return in_use
 
 
+def _iphone_videos_in_use(db: Any) -> set[Path] | None:
+    """Prepared copies of the episodes still in the library (None: not known now)."""
+    try:
+        with db.connect() as conn:
+            episodes = {int(row[0]) for row in conn.execute("SELECT id FROM episodes")}
+            rows = conn.execute(
+                "SELECT source,result FROM iphone_prepared WHERE source>='video:' AND source<'video;'"
+            ).fetchall()
+    except sqlite3.Error:
+        return None
+    in_use: set[Path] = set()
+    for row in rows:
+        try:
+            if int(str(row["source"]).split(":")[1]) not in episodes:
+                continue
+            path = _resolved(json.loads(row["result"]).get("path"))
+        except (AttributeError, IndexError, TypeError, ValueError):
+            continue
+        if path is not None:
+            in_use.add(path)
+    return in_use
+
+
+def _enforced_at(db: Any) -> float:
+    try:
+        return float(db.get_state(DERIVED_ENFORCED_AT_KEY, "0") or 0.0)
+    except (TypeError, ValueError, sqlite3.Error):
+        return 0.0
+
+
 def enforce_derived_caches(
     db: Any,
     cache_dir: Path,
@@ -451,10 +496,15 @@ def enforce_derived_caches(
     root = Path(cache_dir).expanduser()
     current = float(time.time() if now is None else now)
     with _cleanup_lock:
-        previous = float(_derived_enforced_at.get(root, 0.0))
-        if not force and current - previous < DERIVED_CACHE_ENFORCE_INTERVAL_SECONDS:
+        previous = max(float(_derived_enforced_at.get(root, 0.0)), 0.0 if force else _enforced_at(db))
+        # A clock set back never holds the next run off for longer than the interval.
+        if not force and 0 <= current - previous < DERIVED_CACHE_ENFORCE_INTERVAL_SECONDS:
             return {"skipped": True}
         _derived_enforced_at[root] = current
+        try:
+            db.set_state(DERIVED_ENFORCED_AT_KEY, str(current))
+        except sqlite3.Error:
+            pass  # busy: the next process looks again
     live, protected = _library_references(db)
     orphaned = _orphaned_derived_references(db, root, live, protected)
     purged = sum(purge_derived_files(root, paths, protected) for paths in orphaned.values())
@@ -473,10 +523,15 @@ def enforce_derived_caches(
             )
         )
     if iphone_root is not None and Path(iphone_root).expanduser().is_dir():
+        videos = _iphone_videos_in_use(db)
         report.update(
             CacheRegistry(db, Path(iphone_root)).enforce_folders(
-                IPHONE_CACHE_POLICIES,
-                protected_paths=_iphone_prepared_in_use(db),
+                {
+                    name: policy
+                    for name, policy in IPHONE_CACHE_POLICIES.items()
+                    if videos is not None or name != "iphone-video"
+                },
+                protected_paths=_iphone_prepared_in_use(db) | (videos or set()),
                 now=current,
             )
         )

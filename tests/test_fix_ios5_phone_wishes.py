@@ -70,7 +70,7 @@ def test_anime_title_screen_has_a_download_button_top_left() -> None:
     # One episode: the same download as its own Download button (Settings' quality).
     assert (
         "case .download(let id): if let item = value.episodes.first(where: { $0.id == id }) "
-        "{ Task { await media.download(item) } }" in toolbar
+        "{ media.downloadNext(item) }" in toolbar
     )
     assert "case .choose: picking = true" in toolbar
     assert (
@@ -103,9 +103,9 @@ def test_the_sheet_queues_through_download_all() -> None:
     # The download queue keeps its nearest-first order (downloadAll arranges it).
     assert "let chosen = EpisodeDownloadPicker.chosen(selection, in: rows)" in sheet
     assert "media.downloadAll(items)" in sheet
-    assert "await media.download(" not in sheet
+    assert "media.downloadNext(" not in sheet
     media = _flat("ios/Pudge/Features/Media/MediaModel.swift", "func downloadAll(", "func nextToWatchNumber(")
-    assert "EpisodeDownloadOrder.arrange(waiting" in media
+    assert "EpisodeDownloadOrder.arrange(others" in media
 
 
 def test_the_player_touch_filter_uses_the_layers_window() -> None:

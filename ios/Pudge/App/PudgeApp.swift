@@ -4,10 +4,17 @@ import PudgeCore
 
 @MainActor
 final class PudgeAppDelegate: NSObject, UIApplicationDelegate {
-    static var backgroundCompletion: (() -> Void)?
+    /// By the session's identifier: audiobooks and episodes have one each.
+    private static var backgroundCompletions: [String: () -> Void] = [:]
+    /// iOS woke (or started) Pudge because downloads it carried on are over.
+    static var downloadsCarried: (() -> Void)?
     func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String,
                      completionHandler: @escaping () -> Void) {
-        Self.backgroundCompletion = completionHandler
+        Self.backgroundCompletions[identifier] = completionHandler
+        Self.downloadsCarried?()
+    }
+    static func backgroundEventsDone(_ identifier: String) {
+        backgroundCompletions.removeValue(forKey: identifier)?()
     }
     /// The video player on the iPhone follows the phone, or the side its own lock keeps
     /// (PlayerOrientationGate).
